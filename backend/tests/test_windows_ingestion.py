@@ -1,4 +1,5 @@
 import json
+from unittest.mock import Mock, call
 from uuid import uuid4
 
 import pytest
@@ -73,6 +74,14 @@ def registered_test_device(monkeypatch):
         lambda value: device,
     )
 
+
+@pytest.fixture
+def update_last_seen(monkeypatch):
+    update = Mock(return_value=True)
+    monkeypatch.setattr(events, "update_device_last_seen", update)
+    return update
+
+
 @pytest.fixture
 def fake_queue(monkeypatch):
     redis_client = FakeRedis()
@@ -98,7 +107,7 @@ def sample_record():
     }
 
 
-def test_windows_event_is_queued(fake_queue):
+def test_windows_event_is_queued(fake_queue, update_last_seen):
     response = client.post(
         "/api/v1/events/windows",
         json=[sample_record()],
@@ -115,8 +124,9 @@ def test_windows_event_is_queued(fake_queue):
     assert payload["source"] == "windows_eventlog"
     assert payload["hostname"] == "LAB-PC"
     assert payload["device_id"] == str(TEST_DEVICE_ID)
+    update_last_seen.assert_called_once_with(TEST_DEVICE_ID)
 
-def test_invalid_batch_is_rejected(fake_queue):
+def test_invalid_batch_is_rejected(fake_queue, update_last_seen):
     valid = sample_record()
     invalid = sample_record()
     del invalid["TimeCreated"]
@@ -128,9 +138,10 @@ def test_invalid_batch_is_rejected(fake_queue):
 
     assert response.status_code == 422
     assert len(fake_queue.entries) == 0
+    update_last_seen.assert_not_called()
 
 
-def test_repeated_event_has_same_id(fake_queue):
+def test_repeated_event_has_same_id(fake_queue, update_last_seen):
     record = sample_record()
 
     first = client.post(
@@ -154,8 +165,9 @@ def test_repeated_event_has_same_id(fake_queue):
     )
 
     assert first_payload["event_id"] == second_payload["event_id"]
+    assert update_last_seen.call_args_list == [call(TEST_DEVICE_ID), call(TEST_DEVICE_ID)]
 
-def test_large_windows_batch_has_compact_response(fake_queue):
+def test_large_windows_batch_has_compact_response(fake_queue, update_last_seen):
     records = []
 
     for i in range(100):
@@ -176,8 +188,9 @@ def test_large_windows_batch_has_compact_response(fake_queue):
 
     assert len(response.content) < 512
     assert len(fake_queue.entries) == 100
+    update_last_seen.assert_called_once_with(TEST_DEVICE_ID)
 
-def test_large_windows_security_event_is_queued(fake_queue):
+def test_large_windows_security_event_is_queued(fake_queue, update_last_seen):
     record = sample_record()
 
     record["Channel"] = "Security"
@@ -200,6 +213,7 @@ def test_large_windows_security_event_is_queued(fake_queue):
     assert payload["event_type"] == "windows_security_event"
     assert payload["message"].endswith(record["Message"].strip())
     assert len(payload["message"]) > 2048
+    update_last_seen.assert_called_once_with(TEST_DEVICE_ID)
 
 @pytest.mark.parametrize(
     "event_id,channel,provider",
@@ -224,6 +238,7 @@ def test_approved_windows_telemetry_is_accepted(
     event_id,
     channel,
     provider,
+    update_last_seen,
 ):
     record = sample_record()
 
@@ -256,26 +271,21 @@ def test_approved_windows_telemetry_is_accepted(
     assert payload["raw_event"]["ProviderName"] == provider
 
     assert f"EventID={event_id}" in payload["message"]
+    update_last_seen.assert_called_once_with(TEST_DEVICE_ID)
 
 
-def test_windows_batch_queue_failure_is_all_or_nothing(monkeypatch):
+def test_windows_batch_queue_failure_is_all_or_nothing(monkeypatch, update_last_seen):
     class FailingRedis(FakeRedis):
         class Pipeline(FakeRedis.Pipeline):
             def execute(self):
                 raise redis.exceptions.ConnectionError("Redis unavailable")
 
     failing = FailingRedis()
-    last_seen = []
 
     monkeypatch.setattr(
         events.redis,
         "Redis",
         lambda **kwargs: failing,
-    )
-    monkeypatch.setattr(
-        events,
-        "update_device_last_seen",
-        lambda device_id: last_seen.append(device_id),
     )
 
     records = [sample_record(), sample_record()]
@@ -288,4 +298,4 @@ def test_windows_batch_queue_failure_is_all_or_nothing(monkeypatch):
 
     assert response.status_code == 503
     assert failing.entries == []
-    assert last_seen == []
+    update_last_seen.assert_not_called()

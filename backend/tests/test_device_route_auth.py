@@ -1,5 +1,7 @@
-﻿from uuid import uuid4
+﻿from unittest.mock import Mock
+from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api import security
@@ -13,6 +15,13 @@ client = TestClient(
         "X-IntelSOC-Key": "intelsoc-test-only-key",
     },
 )
+
+
+@pytest.fixture
+def update_last_seen(monkeypatch):
+    update = Mock(return_value=True)
+    monkeypatch.setattr(events, "update_device_last_seen", update)
+    return update
 
 
 def sample_windows_record():
@@ -78,16 +87,17 @@ def make_fake_redis():
     return FakeRedis()
 
 
-def test_windows_ingestion_rejects_missing_device_id():
+def test_windows_ingestion_rejects_missing_device_id(update_last_seen):
     response = client.post(
         "/api/v1/events/windows",
         json=[sample_windows_record()],
     )
 
     assert response.status_code == 401
+    update_last_seen.assert_not_called()
 
 
-def test_windows_ingestion_rejects_unknown_device(monkeypatch):
+def test_windows_ingestion_rejects_unknown_device(monkeypatch, update_last_seen):
     from app.api import security
 
     monkeypatch.setattr(
@@ -105,9 +115,10 @@ def test_windows_ingestion_rejects_unknown_device(monkeypatch):
     )
 
     assert response.status_code == 401
+    update_last_seen.assert_not_called()
 
 
-def test_windows_ingestion_accepts_active_device(monkeypatch):
+def test_windows_ingestion_accepts_active_device(monkeypatch, update_last_seen):
     from app.api import security
     from app.api.routes import events
 
@@ -145,18 +156,20 @@ def test_windows_ingestion_accepts_active_device(monkeypatch):
     assert response.status_code == 202
     assert response.json()["accepted"] == 1
     assert len(fake_redis.entries) == 1
+    update_last_seen.assert_called_once_with(device_id)
 
 
-def test_linux_ingestion_rejects_missing_device_id():
+def test_linux_ingestion_rejects_missing_device_id(update_last_seen):
     response = client.post(
         "/api/v1/events/linux",
         json=[sample_linux_record()],
     )
 
     assert response.status_code == 401
+    update_last_seen.assert_not_called()
 
 
-def test_linux_ingestion_rejects_unknown_device(monkeypatch):
+def test_linux_ingestion_rejects_unknown_device(monkeypatch, update_last_seen):
     from app.api import security
 
     monkeypatch.setattr(
@@ -174,9 +187,10 @@ def test_linux_ingestion_rejects_unknown_device(monkeypatch):
     )
 
     assert response.status_code == 401
+    update_last_seen.assert_not_called()
 
 
-def test_linux_ingestion_accepts_active_device(monkeypatch):
+def test_linux_ingestion_accepts_active_device(monkeypatch, update_last_seen):
     from app.api import security
     from app.api.routes import events
 
@@ -214,9 +228,10 @@ def test_linux_ingestion_accepts_active_device(monkeypatch):
     assert response.status_code == 202
     assert response.json()["accepted"] == 1
     assert len(fake_redis.entries) == 1
+    update_last_seen.assert_called_once_with(device_id)
 
 
-def test_successful_windows_ingestion_updates_last_seen(monkeypatch):
+def test_successful_windows_ingestion_updates_last_seen(monkeypatch, update_last_seen):
     from uuid import uuid4
 
     from app.api import security
@@ -245,14 +260,6 @@ def test_successful_windows_ingestion_updates_last_seen(monkeypatch):
         lambda **kwargs: fake_redis,
     )
 
-    seen = []
-
-    monkeypatch.setattr(
-        events,
-        "update_device_last_seen",
-        lambda value: seen.append(value) or True,
-    )
-
     response = client.post(
         "/api/v1/events/windows",
         headers={
@@ -262,7 +269,7 @@ def test_successful_windows_ingestion_updates_last_seen(monkeypatch):
     )
 
     assert response.status_code == 202
-    assert seen == [device_id]
+    update_last_seen.assert_called_once_with(device_id)
 
 def sample_linux_audit_record():
     return {
@@ -277,6 +284,7 @@ def sample_linux_audit_record():
 
 def test_linux_audit_event_is_accepted(
     monkeypatch,
+    update_last_seen,
 ):
     device_id = uuid4()
 
@@ -305,12 +313,6 @@ def test_linux_audit_event_is_accepted(
         fake_queue_events,
     )
 
-    monkeypatch.setattr(
-        events,
-        "update_device_last_seen",
-        lambda value: None,
-    )
-
     response = client.post(
         "/api/v1/events/linux",
         headers={
@@ -332,6 +334,7 @@ def test_linux_audit_event_is_accepted(
     )
     assert event.hostname == "LAB-LINUX-01"
     assert event.device_id == device_id
+    update_last_seen.assert_called_once_with(device_id)
 
     assert (
         event.raw_event
@@ -341,6 +344,7 @@ def test_linux_audit_event_is_accepted(
 
 def test_linux_unsupported_audit_type_is_rejected(
     monkeypatch,
+    update_last_seen,
 ):
     device_id = uuid4()
 
@@ -374,10 +378,11 @@ def test_linux_unsupported_audit_type_is_rejected(
     )
 
     assert response.status_code == 422
+    update_last_seen.assert_not_called()
 
 
 
-def test_windows_ingestion_rejects_linux_registered_device(monkeypatch):
+def test_windows_ingestion_rejects_linux_registered_device(monkeypatch, update_last_seen):
     device_id = uuid4()
     monkeypatch.setattr(
         security,
@@ -398,9 +403,10 @@ def test_windows_ingestion_rejects_linux_registered_device(monkeypatch):
 
     assert response.status_code == 403
     assert response.json()["detail"] == "Device is not registered as windows"
+    update_last_seen.assert_not_called()
 
 
-def test_linux_ingestion_rejects_windows_registered_device(monkeypatch):
+def test_linux_ingestion_rejects_windows_registered_device(monkeypatch, update_last_seen):
     device_id = uuid4()
     monkeypatch.setattr(
         security,
@@ -421,3 +427,4 @@ def test_linux_ingestion_rejects_windows_registered_device(monkeypatch):
 
     assert response.status_code == 403
     assert response.json()["detail"] == "Device is not registered as linux"
+    update_last_seen.assert_not_called()
