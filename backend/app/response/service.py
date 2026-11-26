@@ -1,10 +1,8 @@
 """Transactional response actions. This module is an internal service boundary.
 
-RE-008 must construct OperatorPrincipal from the authenticated session, never
-from a request body. The service reloads role and status from PostgreSQL.
-Only trusted backend producers may submit recommendations or snapshots, and
-only server configuration may construct a service with protected targets.
-Queueing and expiry are internal operations.
+Human principals originate from the server-side response session dependency.
+The service reloads role and status and locks the current policy for decisions.
+Recommendation creation, queueing and expiry are internal operations.
 """
 
 from collections.abc import Callable, Mapping
@@ -22,12 +20,16 @@ from psycopg import Connection, IsolationLevel, errors
 from psycopg.rows import dict_row
 
 from app.core.config import get_postgres_config
+from app.response.authorization import (
+    OperatorPrincipal, RecommendationProducer, TRUSTED_RECOMMENDATION_PRODUCER,
+)
 from app.response.domain import (
-    ActionType, Actor, AuthorizationMode, ExecutionState, InvalidTransition,
-    ProcessParameters, ProtectedTargets, ROLLBACK_TYPES, executable_identity,
+    ActionSpec, ActionType, Actor, AuthorizationMode, ExecutionState, InvalidTransition,
+    ProcessParameters, ProtectedTargets, ROLLBACK_TYPES, canonical_ip, executable_identity,
     initial_execution_state, normalize_device_id, transition_execution, validate_action,
 )
-from app.response.persistence import ActionInsert, ResponseAction, ResponseRepository
+from app.response.persistence import ActionInsert, RegisteredDevice, ResponseAction, ResponseRepository
+from app.response.policy import PolicySettings, ResponsePolicy
 
 
 class ResponseForbidden(PermissionError):
@@ -52,11 +54,6 @@ class RecommendationConflict(ResponseConflict):
 
 class ResponseStorageError(RuntimeError):
     pass
-
-
-@dataclass(frozen=True)
-class OperatorPrincipal:
-    user_id: UUID
 
 
 @dataclass(frozen=True)
@@ -174,13 +171,6 @@ def _json(value: object) -> str:
         raise ValueError("response snapshots must contain valid JSON") from error
 
 
-def _snapshot(value: Mapping[str, Any] | None) -> dict[str, Any]:
-    serialized = _json(dict(value) if value is not None else {})
-    if len(serialized) > 16384 or r"\u0000" in serialized:
-        raise ValueError("response snapshot is too large or contains a null character")
-    return json.loads(serialized)
-
-
 def _page(limit: int, offset: int = 0) -> None:
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or not 0 <= offset <= 100_000:
         raise ValueError("limit must be 1 to 100 and offset must be 0 to 100000")
@@ -188,12 +178,12 @@ def _page(limit: int, offset: int = 0) -> None:
 
 class ResponseService:
     def __init__(
-        self, *, protected_targets: ProtectedTargets,
-        policy_snapshot: Mapping[str, Any] | None = None,
+        self, *, protected_targets: ProtectedTargets = ProtectedTargets(),
+        trusted_non_destructive_scan_profiles: frozenset[str] = frozenset(),
         connect: Callable[[], Connection] = _connect,
     ) -> None:
         self._protected_targets = protected_targets
-        self._policy = _snapshot(policy_snapshot)
+        self._non_destructive_scan_profiles = frozenset(trusted_non_destructive_scan_profiles)
         self._connect = connect
 
     @contextmanager
@@ -209,13 +199,16 @@ class ResponseService:
 
     @staticmethod
     def _operator(repo: ResponseRepository, principal: OperatorPrincipal) -> tuple[UUID, Actor]:
-        if not isinstance(principal, OperatorPrincipal):
+        if type(principal) is not OperatorPrincipal or not principal.is_authenticated():
             raise ResponseForbidden("an authenticated response operator is required")
-        user_id = normalize_device_id(principal.user_id)
+        return principal.user_id, ResponseService._active_operator(repo, principal.user_id)
+
+    @staticmethod
+    def _active_operator(repo: ResponseRepository, user_id: UUID) -> Actor:
         account = repo.operator(user_id)
         if account is None or account[1] != "active" or account[0] not in {"analyst", "administrator"}:
             raise ResponseForbidden("an active response operator is required")
-        return user_id, Actor(account[0])
+        return Actor(account[0])
 
     @staticmethod
     def _reviewable_action(repo: ResponseRepository, action_id: UUID | str) -> ResponseAction:
@@ -224,21 +217,112 @@ class ResponseService:
             raise ResponseNotFound("response action not found")
         return action
 
+    @staticmethod
+    def _administrator(repo: ResponseRepository, principal: OperatorPrincipal) -> UUID:
+        user_id, actor = ResponseService._operator(repo, principal)
+        if actor is not Actor.ADMINISTRATOR:
+            raise ResponseForbidden("administrator authorization is required")
+        return user_id
+
+    @staticmethod
+    def _current_policy(repo: ResponseRepository, *, write: bool = False) -> ResponsePolicy:
+        record = repo.policy(write=write)
+        revision = ResponseService._policy_revision(record)
+        try:
+            return ResponsePolicy(revision, PolicySettings.from_document(record["settings"]))
+        except (KeyError, ValueError, TypeError, RecursionError):
+            raise ResponseStorageError("a valid current response policy is required") from None
+
+    @staticmethod
+    def _policy_revision(record: dict[str, Any] | None) -> int:
+        revision = record.get("revision") if record is not None else None
+        if type(revision) is not int or revision <= 0:
+            raise ResponseStorageError("a valid current response policy is required")
+        return revision
+
+    def get_policy(self, principal: OperatorPrincipal) -> ResponsePolicy:
+        with self._transaction() as (_, repo):
+            self._administrator(repo, principal)
+            return self._current_policy(repo)
+
+    def update_policy(
+        self, principal: OperatorPrincipal, settings: PolicySettings, *,
+        expected_revision: int, reason: str,
+    ) -> ResponsePolicy:
+        reason = _reason(reason)
+        with self._transaction() as (_, repo):
+            user_id = self._administrator(repo, principal)
+            current_revision = self._policy_revision(repo.policy(write=True))
+            if type(expected_revision) is not int or expected_revision != current_revision:
+                raise ResponseConflict("the response policy revision has changed")
+            if type(settings) is not PolicySettings:
+                raise ValueError("invalid response policy settings")
+            try:
+                validated = PolicySettings.from_document(settings.model_dump(mode="json", warnings="error"))
+            except (ValueError, TypeError):
+                raise ValueError("invalid response policy settings") from None
+            policy = ResponsePolicy(current_revision + 1, validated)
+            repo.update_policy(policy, current_revision, user_id, reason, repo.now())
+            return policy
+
+    @staticmethod
+    def _active_device(repo: ResponseRepository, device_id: UUID) -> RegisteredDevice:
+        device = repo.device(device_id)
+        if device is None or device.status != "active" or device.platform not in {"linux", "windows"}:
+            raise ValueError("an active registered endpoint is required")
+        return device
+
+    def _validated_spec(self, policy: ResponsePolicy, spec: ActionSpec, device: RegisteredDevice) -> ActionSpec:
+        spec = policy.validate_primary(spec, device.criticality, self._protected_targets)
+        if isinstance(spec.parameters, ProcessParameters) and (
+            executable_identity(spec.parameters.executable)[0] != device.platform
+        ):
+            raise ValueError("the executable path does not match the device platform")
+        if spec.action_type is ActionType.LOCK_USER:
+            is_linux_account = spec.parameters.account_id.startswith("uid:")
+            if is_linux_account != (device.platform == "linux"):
+                raise ValueError("the account identity does not match the device platform")
+        return spec
+
     def create_manual(
         self, request: ActionRequest, principal: OperatorPrincipal, *, directly_authorized: bool = False,
     ) -> ResponseAction:
-        return self._create(request, principal, False, directly_authorized, {})
+        return self._create(request, principal, directly_authorized=directly_authorized)
 
     def create_recommendation(
-        self, request: ActionRequest, principal: OperatorPrincipal, *, evidence: Mapping[str, Any],
+        self, request: ActionRequest, producer: RecommendationProducer, *, attributed_operator_id: UUID,
     ) -> ResponseAction:
-        """Persist evidence from a trusted producer, attributed to an active operator."""
-        return self._create(request, principal, True, False, _snapshot(evidence))
+        """Create a pending recommendation from persisted, device-linked evidence."""
+        if producer is not TRUSTED_RECOMMENDATION_PRODUCER:
+            raise ResponseForbidden("a trusted recommendation producer is required")
+        return self._create(request, producer, attributed_operator_id=attributed_operator_id)
+
+    @staticmethod
+    def _source_evidence(
+        repo: ResponseRepository, spec: ActionSpec, alert_id: UUID,
+    ) -> tuple[dict[str, Any], str | None]:
+        record = repo.alert_source_evidence(spec.device_id, alert_id)
+        if record is None:
+            raise ValueError("the alert and detection must belong to the target device")
+        alert_ip, detection_ip = record["alert_source_ip"], record["detection_source_ip"]
+        if alert_ip is None and detection_ip is None:
+            return record, None
+        if not isinstance(alert_ip, str) or not isinstance(detection_ip, str):
+            raise ValueError("alert source IP evidence is incomplete")
+        try:
+            reported = canonical_ip(alert_ip)
+            detected = canonical_ip(detection_ip)
+        except ValueError:
+            raise ValueError("alert source IP evidence is invalid") from None
+        if reported != detected:
+            raise ValueError("alert source IP evidence is inconsistent")
+        return record, str(detected)
 
     def _create(
-        self, request: ActionRequest, principal: OperatorPrincipal,
-        recommendation: bool, directly_authorized: bool, evidence: dict[str, Any],
+        self, request: ActionRequest, principal: OperatorPrincipal | RecommendationProducer, *,
+        attributed_operator_id: UUID | None = None, directly_authorized: bool = False,
     ) -> ResponseAction:
+        recommendation = principal is TRUSTED_RECOMMENDATION_PRODUCER
         reason = _reason(request.reason)
         try:
             if not isinstance(request.deadline, datetime) or request.deadline.utcoffset() is None:
@@ -263,16 +347,22 @@ class ResponseService:
         # Fingerprint the same validated parameters that will be stored.
         # Executable spelling is significant because lexical folding cannot prove OS identity.
         parameters = spec.parameters.model_dump()
-        digest = sha256(_json({
+        fingerprint = {
             "device": str(spec.device_id), "incident": str(incident_id) if incident_id else None,
             "alert": str(alert_id) if alert_id else None, "action": spec.action_type.value,
             "parameters": parameters, "duration_seconds": spec.duration_seconds,
-            "deadline": deadline.isoformat(), "reason": reason, "evidence": evidence,
+            "deadline": deadline.isoformat(), "reason": reason,
             "directly_authorized": directly_authorized,
-        }).encode()).hexdigest()
+        }
 
         with self._transaction() as (connection, repo):
-            user_id, actor = self._operator(repo, principal)
+            if recommendation:
+                if type(attributed_operator_id) is not UUID:
+                    raise ResponseForbidden("an active response operator must be attributed")
+                user_id = attributed_operator_id
+                actor = self._active_operator(repo, user_id)
+            else:
+                user_id, actor = self._operator(repo, principal)
             initiator = Actor.SERVICE if recommendation else actor
             try:
                 state = initial_execution_state(
@@ -281,33 +371,32 @@ class ResponseService:
             except InvalidTransition:
                 raise ResponseForbidden("response creation is not authorized") from None
             scope = f"response:create:{mode.value}:{user_id}"
-            retry = self._retry(repo, scope, key, digest)
+            retry = self._retry(repo, scope, key, fingerprint)
             if retry is not None:
                 return retry
 
-            device = repo.device(spec.device_id)
-            if device is None or device[1] != "active" or device[0] not in {"linux", "windows"}:
-                raise ValueError("an active registered endpoint is required")
-            spec = validate_action(
-                spec.device_id, spec.action_type, mode, spec.parameters.model_dump(),
-                duration_seconds=spec.duration_seconds, protected=self._protected_targets,
-            )
-            if isinstance(spec.parameters, ProcessParameters) and (
-                executable_identity(spec.parameters.executable)[0] != device[0]
-            ):
-                raise ValueError("the executable path does not match the device platform")
-            if spec.action_type is ActionType.LOCK_USER:
-                is_linux_account = spec.parameters.account_id.startswith("uid:")
-                if is_linux_account != (device[0] == "linux"):
-                    raise ValueError("the account identity does not match the device platform")
+            policy = self._current_policy(repo)
+            device = self._active_device(repo, spec.device_id)
+            spec = self._validated_spec(policy, spec, device)
             if not repo.evidence_matches(spec.device_id, incident_id, alert_id):
                 raise ValueError("incident and alert evidence must belong to the target device")
+            evidence = {}
+            if recommendation:
+                record, source_ip = self._source_evidence(repo, spec, alert_id)
+                if spec.action_type is ActionType.BLOCK_IP and source_ip != spec.parameters.ip:
+                    raise ValueError("alert source IP evidence must match the response target")
+                evidence = {
+                    "incident_id": str(incident_id), "alert_id": str(alert_id),
+                    "detection_id": str(record["detection_id"]), "rule_id": record["rule_id"],
+                    "source_ip": source_ip,
+                }
+            digest = self._request_digest(fingerprint, evidence)
             now = repo.now()
             if deadline <= now:
                 raise ResponseConflict("the execution deadline has elapsed")
             entry = ActionInsert(
                 spec, user_id, incident_id, alert_id, state, reason, recommendation,
-                scope, key, digest, now, deadline, evidence, self._policy,
+                scope, key, digest, now, deadline, evidence, policy.snapshot(),
             )
             try:
                 with connection.transaction():
@@ -318,7 +407,7 @@ class ResponseService:
                     "idx_response_actions_recommendation",
                 }:
                     raise
-                retry = self._retry(repo, scope, key, digest)
+                retry = self._retry(repo, scope, key, fingerprint)
                 if retry is not None:
                     return retry
                 raise RecommendationConflict("an unresolved matching recommendation exists") from None
@@ -331,31 +420,61 @@ class ResponseService:
                 "created", None, now,
             )
             if state is ExecutionState.APPROVED:
-                repo.insert_decision(action.action_id, True, user_id, reason, decision_time)
-                repo.append_audit(action, actor, user_id, "direct_authorization", None, decision_time)
+                repo.insert_decision(
+                    action.action_id, True, user_id, reason, decision_time,
+                    actor=actor, policy_revision=policy.revision,
+                )
+                repo.append_audit(
+                    action, actor, user_id, "direct_authorization", None, decision_time,
+                    policy_revision=policy.revision,
+                )
             return action
 
     @staticmethod
-    def _retry(repo: ResponseRepository, scope: str, key: str, digest: str) -> ResponseAction | None:
+    def _request_digest(fingerprint: dict[str, Any], evidence: dict[str, Any]) -> str:
+        return sha256(_json({**fingerprint, "evidence": evidence}).encode()).hexdigest()
+
+    @staticmethod
+    def _retry(
+        repo: ResponseRepository, scope: str, key: str, fingerprint: dict[str, Any],
+    ) -> ResponseAction | None:
         found = repo.find_by_key(scope, key)
         if found is None:
             return None
         existing_digest, action = found
-        if existing_digest != digest:
+        # A replay returns the original record without reinterpreting its
+        # evidence. Approval never uses the snapshot as authorization proof.
+        evidence = action.evidence_snapshot if action.is_recommendation else {}
+        if existing_digest != ResponseService._request_digest(fingerprint, evidence):
             raise IdempotencyConflict("the idempotency key already identifies a different request")
         return action
 
-    def get_action(self, action_id: UUID | str) -> ResponseAction:
+    def get_action(self, action_id: UUID | str, principal: OperatorPrincipal) -> ResponseAction:
         with self._transaction() as (_, repo):
+            self._operator(repo, principal)
             action = repo.get(normalize_device_id(action_id))
             if action is None:
                 raise ResponseNotFound("response action not found")
             return action
 
-    def list_actions(self, *, limit: int = 50, offset: int = 0) -> list[ResponseAction]:
+    def list_actions(
+        self, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+    ) -> list[ResponseAction]:
         _page(limit, offset)
         with self._transaction() as (_, repo):
+            self._operator(repo, principal)
             return repo.list(limit, offset)
+
+    def get_action_audit(
+        self, action_id: UUID | str, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        _page(limit, offset)
+        with self._transaction() as (_, repo):
+            self._administrator(repo, principal)
+            identifier = normalize_device_id(action_id)
+            if repo.get(identifier) is None:
+                raise ResponseNotFound("response action not found")
+            return repo.action_audit(identifier, limit, offset)
 
     def approve(self, action_id: UUID | str, principal: OperatorPrincipal, *, reason: str) -> ResponseAction:
         return self._review(action_id, principal, reason, ExecutionState.APPROVED)
@@ -372,29 +491,96 @@ class ResponseService:
         reason = _reason(reason)
         with self._transaction() as (_, repo):
             user_id, actor = self._operator(repo, principal)
-            if target is not ExecutionState.CANCELLED and actor is not Actor.ADMINISTRATOR:
-                raise ResponseForbidden("administrator authorization is required")
-            action = self._reviewable_action(repo, action_id)
-            if actor is Actor.ANALYST and action.requested_by != user_id:
+            decision = target in {ExecutionState.APPROVED, ExecutionState.REJECTED}
+            # Acquire operator -> policy -> action -> device -> evidence locks.
+            # Policy updates take an exclusive lock on the same policy row.
+            policy = self._current_policy(repo) if decision else None
+            identifier = normalize_device_id(action_id)
+            # Avoid locking an already overdue row that the expiry batch
+            # needs to claim with SKIP LOCKED.
+            action = repo.get(identifier, lock=True, require_open_deadline=True)
+            if action is None:
+                if repo.get(identifier) is None:
+                    raise ResponseNotFound("response action not found")
+                raise ResponseConflict("the execution deadline has elapsed")
+            own_request = action.requested_by == user_id
+            if actor is Actor.ANALYST and not decision and not own_request:
                 raise ResponseForbidden("analysts may cancel only their own requests")
+            if decision:
+                self._authorize_review(repo, action, policy, target, actor, user_id)
             now = repo.now()
-            self._validate_transition(action, target, actor, now, own_request=action.requested_by == user_id)
+            if actor is Actor.ANALYST and decision:
+                self._require_current_deadline(action, target, now)
+            else:
+                self._validate_transition(action, target, actor, now, own_request=own_request)
             result = repo.update_state(action, target, now)
-            if target is not ExecutionState.CANCELLED:
-                repo.insert_decision(action.action_id, target is ExecutionState.APPROVED, user_id, reason, now)
-            repo.append_audit(
-                result, actor, user_id, target.value.lower(), action.execution_state, now,
-                reason=reason if target is ExecutionState.CANCELLED else None,
-            )
+            if decision:
+                repo.insert_decision(
+                    action.action_id, target is ExecutionState.APPROVED, user_id, reason, now,
+                    actor=actor, policy_revision=policy.revision,
+                )
+                repo.append_audit(
+                    result, actor, user_id, target.value.lower(), action.execution_state, now,
+                    reason=None, policy_revision=policy.revision,
+                )
+            else:
+                repo.append_audit(
+                    result, actor, user_id, "cancelled", action.execution_state, now, reason=reason,
+                )
             return result
+
+    def _authorize_review(
+        self, repo: ResponseRepository, action: ResponseAction, policy: ResponsePolicy,
+        target: ExecutionState, actor: Actor, user_id: UUID,
+    ) -> None:
+        if action.execution_state is not ExecutionState.PENDING_APPROVAL:
+            raise ResponseConflict("response action is not eligible for this transition")
+        if actor is Actor.ADMINISTRATOR and target is ExecutionState.REJECTED:
+            return
+        if actor is Actor.ANALYST and action.requested_by == user_id:
+            raise ResponseForbidden("analysts cannot review their own requests")
+        try:
+            device = self._active_device(repo, action.device_id)
+            spec = validate_action(
+                action.device_id, action.action_type, action.authorization_mode,
+                action.parameters, duration_seconds=action.mitigation_duration_seconds,
+            )
+            spec = self._validated_spec(policy, spec, device)
+            if spec.target_key != action.target_key or (
+                action.is_recommendation and (action.incident_id is None or action.alert_id is None)
+            ):
+                raise ValueError
+        except ValueError:
+            raise ResponseForbidden("response action does not satisfy the current safety policy") from None
+        if actor is Actor.ANALYST and not policy.permits_analyst_review(
+            spec, device.criticality, action.execution_state, target, user_id, action.requested_by,
+            incident_id=action.incident_id, alert_id=action.alert_id,
+            trusted_non_destructive_scan_profiles=self._non_destructive_scan_profiles,
+        ):
+            raise ResponseForbidden("response action is outside delegated analyst scope")
+        if not repo.evidence_matches(action.device_id, action.incident_id, action.alert_id):
+            raise ResponseForbidden("response evidence does not match the target device")
+        if actor is Actor.ANALYST and spec.action_type is ActionType.BLOCK_IP:
+            try:
+                _, source_ip = self._source_evidence(repo, spec, action.alert_id)
+            except ValueError:
+                raise ResponseForbidden("response evidence does not establish the target IP") from None
+            if source_ip != spec.parameters.ip:
+                raise ResponseForbidden("response evidence does not establish the target IP")
+
+    @staticmethod
+    def _require_current_deadline(
+        action: ResponseAction, target: ExecutionState, now: datetime,
+    ) -> None:
+        if target is not ExecutionState.EXPIRED and now >= action.execution_deadline:
+            raise ResponseConflict("the execution deadline has elapsed")
 
     @staticmethod
     def _validate_transition(
         action: ResponseAction, target: ExecutionState, actor: Actor, now: datetime,
         *, own_request: bool = False,
     ) -> None:
-        if target is not ExecutionState.EXPIRED and now >= action.execution_deadline:
-            raise ResponseConflict("the execution deadline has elapsed")
+        ResponseService._require_current_deadline(action, target, now)
         try:
             transition_execution(action.execution_state, target, actor, own_request=own_request)
         except InvalidTransition:

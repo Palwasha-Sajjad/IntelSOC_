@@ -9,6 +9,7 @@ from psycopg import Cursor
 from psycopg.types.json import Jsonb
 
 from app.response.domain import ActionSpec, ActionType, Actor, AuthorizationMode, ExecutionState
+from app.response.policy import ResponsePolicy
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,13 @@ class ResponseAction:
         fields["authorization_mode"] = AuthorizationMode(fields["authorization_mode"])
         fields["execution_state"] = ExecutionState(fields["execution_state"])
         return cls(**fields)
+
+
+@dataclass(frozen=True)
+class RegisteredDevice:
+    platform: str
+    status: str
+    criticality: str
 
 
 @dataclass(frozen=True)
@@ -76,12 +84,55 @@ class ResponseRepository:
         )
         return (row["role"], row["status"]) if row else None
 
-    def device(self, device_id: UUID) -> tuple[str, str] | None:
+    def device(self, device_id: UUID) -> RegisteredDevice | None:
         row = self._one(
-            "SELECT platform, status FROM public.registered_devices WHERE device_id = %s FOR SHARE",
+            "SELECT platform, status, criticality FROM public.registered_devices WHERE device_id = %s FOR SHARE",
             (device_id,),
         )
-        return (row["platform"], row["status"]) if row else None
+        return RegisteredDevice(**row) if row else None
+
+    def policy(self, *, write: bool = False) -> dict[str, Any] | None:
+        query = "SELECT revision, settings FROM public.response_policies WHERE singleton"
+        return self._one(query + (" FOR UPDATE" if write else " FOR SHARE"))
+
+    def update_policy(
+        self, policy: ResponsePolicy, previous_revision: int, actor_id: UUID, reason: str, now: datetime,
+    ) -> None:
+        snapshot = policy.snapshot()
+        row = self._one(
+            """
+            UPDATE public.response_policies
+            SET revision = %s, settings = %s, updated_by = %s, updated_at = %s
+            WHERE singleton AND revision = %s RETURNING revision
+            """,
+            (policy.revision, Jsonb(snapshot["settings"]), actor_id, now, previous_revision),
+        )
+        if row is None:
+            raise RuntimeError("locked response policy changed unexpectedly")
+        self.cursor.execute(
+            """
+            INSERT INTO public.auth_audit_logs
+                (audit_id, actor_user_id, event_type, outcome, details, created_at)
+            VALUES (%s, %s, 'response_policy_updated', 'success', %s, %s)
+            """,
+            (uuid4(), actor_id, Jsonb({
+                **snapshot, "previous_revision": previous_revision, "reason": reason,
+            }), now),
+        )
+
+    def action_audit(self, action_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self.cursor.execute(
+            """
+            SELECT audit.*, approval.reason AS decision_reason
+            FROM public.response_audit_logs AS audit
+            LEFT JOIN public.response_approvals AS approval
+              ON approval.action_id = audit.action_id
+             AND audit.event_type IN ('approved', 'rejected', 'direct_authorization')
+            WHERE audit.action_id = %s
+            ORDER BY audit.created_at, audit.audit_id LIMIT %s OFFSET %s
+            """,
+            (action_id, limit, offset),
+        ).fetchall()
 
     def evidence_matches(
         self, device_id: UUID, incident_id: UUID | None, alert_id: UUID | None,
@@ -111,6 +162,35 @@ class ResponseRepository:
                 (incident_id, alert_id),
             ) is not None
         return True
+
+    def alert_source_evidence(self, device_id: UUID, alert_id: UUID) -> dict[str, Any] | None:
+        # The rule-derived source on the detection is copied into the alert.
+        # Read and lock both records, scoped to the device and the exact alert.
+        record = self._one(
+            """
+            SELECT d.detection_id, a.rule_id, a.source_ip AS alert_source_ip,
+                   d.source_ip AS detection_source_ip
+            FROM public.security_alerts AS a
+            JOIN public.detections AS d ON d.detection_id = a.detection_id
+            WHERE a.alert_id = %s AND a.device_id = %s AND d.device_id = %s
+              AND a.rule_id = d.rule_id
+            FOR SHARE OF a, d
+            """,
+            (alert_id, device_id, device_id),
+        )
+        if record is None:
+            return None
+        event = self._one(
+            """
+            SELECT e.event_id
+            FROM public.detection_events AS de
+            JOIN public.security_events AS e ON e.event_id = de.event_id
+            WHERE de.detection_id = %s AND e.device_id = %s
+            ORDER BY de.event_id LIMIT 1 FOR SHARE OF de, e
+            """,
+            (record["detection_id"], device_id),
+        )
+        return record if event else None
 
     def find_by_key(self, scope: str, key: str) -> tuple[str, ResponseAction] | None:
         row = self._one(
@@ -143,11 +223,14 @@ class ResponseRepository:
         )
         return ResponseAction.from_row(row)
 
-    def get(self, action_id: UUID, *, lock: bool = False) -> ResponseAction | None:
-        query = (
-            "SELECT * FROM public.response_actions WHERE action_id = %s FOR UPDATE"
-            if lock else "SELECT * FROM public.response_actions WHERE action_id = %s"
-        )
+    def get(
+        self, action_id: UUID, *, lock: bool = False, require_open_deadline: bool = False,
+    ) -> ResponseAction | None:
+        query = "SELECT * FROM public.response_actions WHERE action_id = %s"
+        if require_open_deadline:
+            query += " AND execution_deadline > clock_timestamp()"
+        if lock:
+            query += " FOR UPDATE"
         row = self._one(query, (action_id,))
         return ResponseAction.from_row(row) if row else None
 
@@ -188,21 +271,30 @@ class ResponseRepository:
         return ResponseAction.from_row(row)
 
     def insert_decision(
-        self, action_id: UUID, approved: bool, actor_id: UUID, reason: str, now: datetime,
+        self, action_id: UUID, approved: bool, actor_id: UUID, reason: str, now: datetime, *,
+        actor: Actor, policy_revision: int,
     ) -> None:
         self.cursor.execute(
             """
             INSERT INTO public.response_approvals
-                (approval_id, action_id, decision, actor_type, actor_user_id, reason, decided_at)
-            VALUES (%s, %s, %s, 'administrator', %s, %s, %s)
+                (approval_id, action_id, decision, actor_type, actor_user_id, reason, decided_at,
+                 authorization_policy_revision)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (uuid4(), action_id, "approved" if approved else "rejected", actor_id, reason, now),
+            (uuid4(), action_id, "approved" if approved else "rejected", actor.value,
+             actor_id, reason, now, policy_revision),
         )
 
     def append_audit(
         self, action: ResponseAction, actor: Actor, actor_id: UUID | None, event: str,
         previous: ExecutionState | None, now: datetime, *, reason: str | None = None,
+        policy_revision: int | None = None,
     ) -> None:
+        metadata = {}
+        if reason is not None:
+            metadata["reason"] = reason
+        if policy_revision is not None:
+            metadata["policy_revision"] = policy_revision
         self.cursor.execute(
             """
             INSERT INTO public.response_audit_logs
@@ -213,6 +305,6 @@ class ResponseRepository:
             (
                 uuid4(), action.action_id, actor.value, actor_id, event,
                 previous.value if previous else None, action.execution_state.value, event,
-                Jsonb({"reason": reason} if reason is not None else {}), now,
+                Jsonb(metadata), now,
             ),
         )
