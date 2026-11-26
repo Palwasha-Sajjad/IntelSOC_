@@ -1,5 +1,7 @@
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number, message: string, public code?: string, public retryAfter?: number,
+  ) {
     super(message);
     this.name = 'ApiError';
   }
@@ -24,9 +26,16 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
   const data = await response.json().catch(() => null);
   if (!response.ok) {
-    const message = typeof data?.detail === 'string'
-      ? data.detail : 'Request failed (HTTP ' + response.status + ')';
-    throw new ApiError(response.status, message);
+    const detail = data?.detail;
+    const structured = path.startsWith('/response/') && detail && typeof detail === 'object';
+    const message = typeof detail === 'string'
+      ? detail : structured && typeof detail.message === 'string'
+        ? detail.message : 'Request failed (HTTP ' + response.status + ')';
+    const retryAfter = response.headers.get('Retry-After');
+    throw new ApiError(
+      response.status, message, structured && typeof detail.code === 'string' ? detail.code : undefined,
+      retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined,
+    );
   }
   if (data === null) throw new ApiError(response.status, 'Unexpected server response');
   return data as T;
