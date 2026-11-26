@@ -120,18 +120,33 @@ class ResponseRepository:
             }), now),
         )
 
-    def action_audit(self, action_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
+    def action_audit(self, action_id: UUID | None, limit: int, offset: int) -> list[dict[str, Any]]:
+        where = "WHERE audit.action_id = %s" if action_id is not None else ""
+        values = (action_id, limit, offset) if action_id is not None else (limit, offset)
         return self.cursor.execute(
-            """
+            f"""
             SELECT audit.*, approval.reason AS decision_reason
             FROM public.response_audit_logs AS audit
             LEFT JOIN public.response_approvals AS approval
               ON approval.action_id = audit.action_id
              AND audit.event_type IN ('approved', 'rejected', 'direct_authorization')
-            WHERE audit.action_id = %s
+            {where}
             ORDER BY audit.created_at, audit.audit_id LIMIT %s OFFSET %s
             """,
-            (action_id, limit, offset),
+            values,
+        ).fetchall()
+
+    def policy_audit(self, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self.cursor.execute(
+            """
+            SELECT audit_id, actor_user_id, event_type, created_at,
+                   details -> 'revision' AS policy_revision,
+                   details -> 'previous_revision' AS previous_revision
+            FROM public.auth_audit_logs
+            WHERE event_type = 'response_policy_updated' AND outcome = 'success'
+            ORDER BY created_at, audit_id LIMIT %s OFFSET %s
+            """,
+            (limit, offset),
         ).fetchall()
 
     def evidence_matches(
@@ -234,13 +249,22 @@ class ResponseRepository:
         row = self._one(query, (action_id,))
         return ResponseAction.from_row(row) if row else None
 
-    def list(self, limit: int, offset: int) -> list[ResponseAction]:
+    def list(
+        self, limit: int, offset: int, *, state: str | None = None, device_id: UUID | None = None,
+        action_type: str | None = None,
+    ) -> list[ResponseAction]:
+        predicates, values = [], []
+        for column, value in (("execution_state", state), ("device_id", device_id), ("action_type", action_type)):
+            if value is not None:
+                predicates.append(f"{column} = %s")
+                values.append(value)
+        where = "WHERE " + " AND ".join(predicates) if predicates else ""
         rows = self.cursor.execute(
-            """
-            SELECT * FROM public.response_actions
+            f"""
+            SELECT * FROM public.response_actions {where}
             ORDER BY created_at DESC, action_id DESC LIMIT %s OFFSET %s
             """,
-            (limit, offset),
+            (*values, limit, offset),
         ).fetchall()
         return [ResponseAction.from_row(row) for row in rows]
 

@@ -274,16 +274,18 @@ def test_repeated_logout(client):
 def test_registered_api_operations():
     schema = app.openapi()
 
-    operations = sum(
-        1
-        for methods in schema["paths"].values()
+    operations = {
+        (path, method)
+        for path, methods in schema["paths"].items()
         for method in methods
-        if method in {
-            "get", "post", "put", "patch", "delete",
-        }
-    )
+        if method in {"get", "post", "put", "patch", "delete"}
+    }
+    response_operations = {
+        (path, method) for path, method in operations if path.startswith("/api/v1/response/")
+    }
 
-    assert operations == 33
+    assert len(operations - response_operations) == 33
+    assert len(response_operations) == 9
 
 def test_password_not_exposed_in_validation_error(client):
     sensitive_password = "IntelSOC-Sensitive-Test-Only-" * 6

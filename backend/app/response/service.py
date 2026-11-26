@@ -228,10 +228,17 @@ class ResponseService:
     def _current_policy(repo: ResponseRepository, *, write: bool = False) -> ResponsePolicy:
         record = repo.policy(write=write)
         revision = ResponseService._policy_revision(record)
+        settings = ResponseService._policy_settings(record)
+        if settings is None:
+            raise ResponseStorageError("a valid current response policy is required")
+        return ResponsePolicy(revision, settings)
+
+    @staticmethod
+    def _policy_settings(record: dict[str, Any]) -> PolicySettings | None:
         try:
-            return ResponsePolicy(revision, PolicySettings.from_document(record["settings"]))
+            return PolicySettings.from_document(record["settings"])
         except (KeyError, ValueError, TypeError, RecursionError):
-            raise ResponseStorageError("a valid current response policy is required") from None
+            return None
 
     @staticmethod
     def _policy_revision(record: dict[str, Any] | None) -> int:
@@ -244,6 +251,13 @@ class ResponseService:
         with self._transaction() as (_, repo):
             self._administrator(repo, principal)
             return self._current_policy(repo)
+
+    def get_policy_status(self, principal: OperatorPrincipal) -> tuple[int, PolicySettings | None]:
+        """Allow an administrator to recover the revision of a malformed policy."""
+        with self._transaction() as (_, repo):
+            self._administrator(repo, principal)
+            record = repo.policy()
+            return self._policy_revision(record), self._policy_settings(record)
 
     def update_policy(
         self, principal: OperatorPrincipal, settings: PolicySettings, *,
@@ -459,22 +473,39 @@ class ResponseService:
 
     def list_actions(
         self, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+        state: ExecutionState | None = None, device_id: UUID | None = None,
+        action_type: ActionType | None = None,
     ) -> list[ResponseAction]:
         _page(limit, offset)
+        filters = {
+            name: value for name, value in (
+                ("state", ExecutionState(state).value if state is not None else None),
+                ("device_id", normalize_device_id(device_id) if device_id is not None else None),
+                ("action_type", ActionType(action_type).value if action_type is not None else None),
+            ) if value is not None
+        }
         with self._transaction() as (_, repo):
             self._operator(repo, principal)
-            return repo.list(limit, offset)
+            return repo.list(limit, offset, **filters)
 
     def get_action_audit(
-        self, action_id: UUID | str, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+        self, action_id: UUID | str | None, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
     ) -> list[dict[str, Any]]:
         _page(limit, offset)
         with self._transaction() as (_, repo):
             self._administrator(repo, principal)
-            identifier = normalize_device_id(action_id)
-            if repo.get(identifier) is None:
+            identifier = normalize_device_id(action_id) if action_id is not None else None
+            if identifier is not None and repo.get(identifier) is None:
                 raise ResponseNotFound("response action not found")
             return repo.action_audit(identifier, limit, offset)
+
+    def get_policy_audit(
+        self, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        _page(limit, offset)
+        with self._transaction() as (_, repo):
+            self._administrator(repo, principal)
+            return repo.policy_audit(limit, offset)
 
     def approve(self, action_id: UUID | str, principal: OperatorPrincipal, *, reason: str) -> ResponseAction:
         return self._review(action_id, principal, reason, ExecutionState.APPROVED)

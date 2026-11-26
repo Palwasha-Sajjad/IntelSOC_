@@ -104,6 +104,39 @@ https://localhost:8443 {
         reverse_proxy 127.0.0.1:8000
     }
 
+    @response_read {
+        method GET
+        path_regexp response_read ^/api/v1/response/(actions(/[^/]+)?|policies|audit)$
+    }
+
+    handle @response_read {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    @response_action_write {
+        method POST
+        path_regexp response_action_write ^/api/v1/response/actions(/[^/]+/(approve|reject|cancel))?$
+    }
+
+    handle @response_action_write {
+        request_body {
+            max_size 24KB
+        }
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    @response_policy_write {
+        method PATCH
+        path /api/v1/response/policies
+    }
+
+    handle @response_policy_write {
+        request_body {
+            max_size 32KB
+        }
+        reverse_proxy 127.0.0.1:8000
+    }
+
     # Serve only the compiled dashboard on the loopback HTTPS listener.
     @frontend_assets {
         method GET HEAD

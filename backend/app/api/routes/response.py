@@ -1,0 +1,201 @@
+"""Authenticated operator API for response actions, policies and audit."""
+
+from collections.abc import Callable
+from typing import Annotated
+from uuid import UUID
+
+import psycopg
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import ValidationError
+
+from app.api.response_schemas import (
+    ActionQuery, ActionView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest,
+    ErrorResponse, PolicyReplacement, PolicyView, ReasonRequest,
+)
+from app.response.authorization import OperatorPrincipal, require_response_operator
+from app.response.domain import Actor
+from app.response.service import (
+    ActionRequest, IdempotencyConflict, ResponseConflict, ResponseForbidden, ResponseNotFound,
+    ResponseService, ResponseStorageError,
+)
+from app.services.auth_rate_limit_service import (
+    RateLimitUnavailable, ResponseMutationRateLimitExceeded, enforce_response_mutation_rate_limit,
+)
+
+
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _error(status: int, code: str, message: str, *, headers: dict[str, str] | None = None) -> HTTPException:
+    return HTTPException(status, detail={"code": code, "message": message}, headers=headers)
+
+
+class ResponseRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def safe_handler(request: Request):
+            try:
+                return await handle(request)
+            except (RequestValidationError, HTTPException) as error:
+                if isinstance(error, RequestValidationError):
+                    error = _error(422, "invalid_request", "Invalid response request")
+                detail = error.detail
+                if not isinstance(detail, dict):
+                    code, message = {
+                        400: ("invalid_request", "Invalid response request"),
+                        401: ("authentication_required", "Invalid or expired session"),
+                        403: ("forbidden", "Operation forbidden"),
+                        503: ("unavailable", "Response service unavailable"),
+                    }.get(error.status_code, ("request_failed", "Response request failed"))
+                    detail = {"code": code, "message": message}
+                return JSONResponse(
+                    {"detail": detail}, error.status_code, headers={**(error.headers or {}), **NO_STORE},
+                )
+            except (ResponseValidationError, ValidationError, ResponseStorageError, psycopg.Error, OSError, KeyError):
+                return JSONResponse(
+                    {"detail": {"code": "unavailable", "message": "Response service unavailable"}},
+                    503,
+                    headers=NO_STORE,
+                )
+
+        return safe_handler
+
+
+router = APIRouter(
+    prefix="/response", tags=["response"], route_class=ResponseRoute,
+    responses={422: {"model": ErrorResponse, "description": "Invalid response request"}},
+)
+
+
+def get_response_service() -> ResponseService:
+    return ResponseService()
+
+
+Operator = Annotated[OperatorPrincipal, Depends(require_response_operator)]
+Service = Annotated[ResponseService, Depends(get_response_service)]
+IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[\x21-\x7e]{1,128}$")]
+
+
+def _mutation_operator(operator: Operator) -> OperatorPrincipal:
+    try:
+        enforce_response_mutation_rate_limit(user_id=operator.user_id)
+    except ResponseMutationRateLimitExceeded as error:
+        raise _error(
+            429, "rate_limited", "Too many response mutations", headers={"Retry-After": str(error.retry_after)},
+        ) from None
+    except RateLimitUnavailable:
+        raise _error(503, "unavailable", "Response mutations unavailable") from None
+    return operator
+
+
+MutationOperator = Annotated[OperatorPrincipal, Depends(_mutation_operator)]
+
+
+def _invoke(operation: Callable, *args, conflict_code: str = "response_conflict", **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except ResponseForbidden:
+        raise _error(403, "forbidden", "Operation forbidden") from None
+    except ResponseNotFound:
+        raise _error(404, "action_not_found", "Response action not found") from None
+    except IdempotencyConflict:
+        raise _error(409, "idempotency_conflict", "Idempotency key already identifies a different request") from None
+    except ResponseConflict:
+        raise _error(409, conflict_code, "Response state or revision has changed") from None
+    except ValueError:
+        raise _error(422, "invalid_response_input", "Response input violates validation or safety policy") from None
+
+
+@router.get("/actions", response_model=list[ActionView])
+def list_actions(query: Annotated[ActionQuery, Query()], operator: Operator, service: Service):
+    actions = _invoke(service.list_actions, operator, **query.model_dump())
+    return [ActionView.from_action(action) for action in actions]
+
+
+@router.get("/actions/{action_id}", response_model=ActionView)
+def get_action(action_id: UUID, operator: Operator, service: Service):
+    return ActionView.from_action(_invoke(service.get_action, action_id, operator))
+
+
+@router.post("/actions", response_model=ActionView)
+def create_action(
+    body: CreateActionRequest, request: Request, key: IdempotencyKey, operator: MutationOperator, service: Service,
+):
+    if len(request.headers.getlist("Idempotency-Key")) != 1:
+        raise _error(422, "invalid_request", "Exactly one Idempotency-Key header is required")
+    action_request = ActionRequest(
+        device_id=body.device_id, action_type=body.action_type, parameters=body.parameters,
+        reason=body.reason, deadline=body.execution_deadline, idempotency_key=key,
+        incident_id=body.incident_id, alert_id=body.alert_id, duration_seconds=body.mitigation_duration_seconds,
+    )
+    action = _invoke(service.create_manual, action_request, operator, directly_authorized=body.directly_authorized)
+    return ActionView.from_action(action)
+
+
+def _decide(operation: Callable, action_id: UUID, body: ReasonRequest, operator: OperatorPrincipal) -> ActionView:
+    return ActionView.from_action(_invoke(operation, action_id, operator, reason=body.reason))
+
+
+@router.post("/actions/{action_id}/approve", response_model=ActionView)
+def approve_action(action_id: UUID, body: ReasonRequest, operator: MutationOperator, service: Service):
+    return _decide(service.approve, action_id, body, operator)
+
+
+@router.post("/actions/{action_id}/reject", response_model=ActionView)
+def reject_action(action_id: UUID, body: ReasonRequest, operator: MutationOperator, service: Service):
+    return _decide(service.reject, action_id, body, operator)
+
+
+@router.post("/actions/{action_id}/cancel", response_model=ActionView)
+def cancel_action(action_id: UUID, body: ReasonRequest, operator: MutationOperator, service: Service):
+    return _decide(service.cancel, action_id, body, operator)
+
+
+@router.get("/policies", response_model=PolicyView)
+def get_policy(operator: Operator, service: Service):
+    revision, settings = _invoke(service.get_policy_status, operator)
+    return PolicyView(revision=revision, settings=settings, recovery_required=settings is None)
+
+
+@router.patch("/policies", response_model=PolicyView)
+def replace_policy(body: PolicyReplacement, operator: MutationOperator, service: Service):
+    policy = _invoke(
+        service.update_policy, operator, body.settings, expected_revision=body.expected_revision,
+        reason=body.reason, conflict_code="policy_revision_conflict",
+    )
+    return PolicyView(revision=policy.revision, settings=policy.settings, recovery_required=False)
+
+
+def _revision(value: object) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+@router.get("/audit", response_model=AuditPage)
+def list_audit(query: Annotated[AuditQuery, Query()], operator: Operator, service: Service):
+    page = {"limit": query.limit, "offset": query.offset}
+    if query.scope == "policies":
+        rows = _invoke(service.get_policy_audit, operator, **page)
+        items = [
+            AuditEvent(
+                audit_id=row["audit_id"], event_type=row["event_type"], actor_type=Actor.ADMINISTRATOR,
+                actor_user_id=row["actor_user_id"], created_at=row["created_at"],
+                policy_revision=_revision(row["policy_revision"]), previous_revision=_revision(row["previous_revision"]),
+            )
+            for row in rows
+        ]
+    else:
+        rows = _invoke(service.get_action_audit, query.action_id, operator, **page)
+        items = [
+            AuditEvent(
+                audit_id=row["audit_id"], action_id=row["action_id"], event_type=row["event_type"],
+                actor_type=row["actor_type"], actor_user_id=row["actor_user_id"],
+                from_state=row["from_state"], to_state=row["to_state"], created_at=row["created_at"],
+                policy_revision=_revision(row["metadata"].get("policy_revision")),
+            )
+            for row in rows
+        ]
+    return AuditPage(scope=query.scope, items=items)

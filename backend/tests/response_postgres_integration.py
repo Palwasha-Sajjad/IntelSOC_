@@ -20,7 +20,7 @@ import re
 from queue import Queue
 from threading import Barrier, local
 from time import monotonic, sleep
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.pq import TransactionStatus
@@ -829,3 +829,127 @@ def test_administrator_policy_recovery_is_atomic(world, failed_audit):
     approved = service.approve(action.action_id, analyst, reason="Review after recovery")
     assert approved.policy_snapshot == action.policy_snapshot
     assert action_events(connect, action.action_id) == (["approved"], ["created", "approved"])
+
+
+@pytest.fixture
+def operator_api(world, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import response as routes
+    from app.api.routes.auth import SESSION_COOKIE
+    from app.services import auth_session_service
+
+    service, request, admin, analyst, connect = world
+    tokens = {role: auth_session_service.generate_secure_token() for role in ("admin", "analyst", "revoked", "expired")}
+    with connect() as connection:
+        for role, token in tokens.items():
+            user_id = admin.user_id if role == "admin" else analyst.user_id
+            session_id = uuid4()
+            connection.execute("""
+                INSERT INTO public.auth_sessions (session_id, user_id, token_hash, created_at, expires_at, revoked_at)
+                VALUES (%s, %s, %s, now() - interval '10 minutes',
+                        now() + CASE WHEN %s THEN interval '-1 minute' ELSE interval '30 minutes' END,
+                        CASE WHEN %s THEN now() ELSE NULL END)
+            """, (session_id, user_id, auth_session_service.hash_token(token), role == "expired", role == "revoked"))
+
+    def isolated_session_connect(**kwargs):
+        connection = connect()
+        connection.row_factory = kwargs["row_factory"]
+        return connection
+
+    monkeypatch.setattr(auth_session_service, "get_postgres_config", lambda: {})
+    monkeypatch.setattr(auth_session_service, "psycopg", SimpleNamespace(connect=isolated_session_connect))
+    monkeypatch.setenv("INTELSOC_DASHBOARD_ORIGIN", "https://dashboard.example.invalid")
+    monkeypatch.setattr(routes, "enforce_response_mutation_rate_limit", lambda **_: None)
+
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/v1")
+    app.dependency_overrides[routes.get_response_service] = lambda: service
+    client = TestClient(app)
+
+    def send(role, method, path, *, key="api-integration", **kwargs):
+        headers = {
+            "Cookie": f"{SESSION_COOKIE}={tokens[role]}", "Origin": "https://dashboard.example.invalid",
+            "Idempotency-Key": key,
+        }
+        return client.request(method, "/api/v1/response" + path, headers=headers, **kwargs)
+
+    block = {
+        "device_id": str(request.device_id), "incident_id": str(request.incident_id), "alert_id": str(request.alert_id),
+        "action_type": "block_ip", "parameters": {"ip": "8.8.8.8"}, "mitigation_duration_seconds": 600,
+        "reason": "Synthetic API response request", "execution_deadline": request.deadline.isoformat(),
+    }
+    return SimpleNamespace(
+        service=service, request=request, admin=admin, connect=connect, send=send, block=block,
+    )
+
+
+def test_api_database_idempotency_and_authorized_decision(operator_api):
+    api = operator_api
+    first = api.send("analyst", "POST", "/actions", json=api.block)
+    assert first.status_code == 200 and first.json()["execution_state"] == "PENDING_APPROVAL"
+    assert api.send("analyst", "POST", "/actions", json=api.block).json() == first.json()
+    conflict = api.send("analyst", "POST", "/actions", json={**api.block, "reason": "Different request"})
+    assert conflict.status_code == 409
+    action_id = UUID(first.json()["action_id"])
+    assert action_events(api.connect, action_id) == ([], ["created"])
+    decision = api.send("admin", "POST", f"/actions/{action_id}/approve", json={"reason": "Approved in API test"})
+    assert decision.status_code == 200 and decision.json()["execution_state"] == "APPROVED"
+    with api.connect() as connection:
+        assert connection.execute("""
+            SELECT a.execution_state, p.actor_user_id, p.actor_type
+            FROM public.response_actions a JOIN public.response_approvals p USING (action_id)
+            WHERE a.action_id = %s
+        """, (action_id,)).fetchone() == ("APPROVED", api.admin.user_id, "administrator")
+        assert connection.execute(
+            "SELECT count(*) FROM public.response_actions WHERE device_id=%s", (api.request.device_id,),
+        ).fetchone() == (1,)
+    page = api.send("analyst", "GET", "/actions", params={
+        "device_id": str(api.request.device_id), "state": "APPROVED", "action_type": "block_ip", "limit": 1,
+    })
+    assert page.json() == [decision.json()]
+    assert action_events(api.connect, action_id) == (["approved"], ["created", "approved"])
+
+
+def test_api_database_denials_have_no_response_side_effects(operator_api):
+    api = operator_api
+    for role in ("revoked", "expired"):
+        assert api.send(role, "POST", "/actions", json=api.block).status_code == 401
+    assert api.send("analyst", "POST", "/actions", json={**api.block, "directly_authorized": True}).status_code == 403
+    with api.connect() as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM public.response_actions WHERE device_id=%s", (api.request.device_id,),
+        ).fetchone() == (0,)
+    created = api.send("admin", "POST", "/actions", json={**api.block, "parameters": {"ip": "1.1.1.1"}})
+    assert created.status_code == 200
+    action_id = UUID(created.json()["action_id"])
+    enable_delegated_policy(api.service, api.admin)
+    denied = api.send("analyst", "POST", f"/actions/{action_id}/approve", json={"reason": "Synthetic decision"})
+    assert denied.status_code == 403
+    assert api.send("analyst", "GET", f"/actions/{action_id}").json() == created.json()
+    assert action_events(api.connect, action_id) == ([], ["created"])
+
+
+def test_api_database_policy_recovery_revision_and_audit(operator_api):
+    api = operator_api
+    before = api.send("admin", "GET", "/policies").json()
+    store_malformed_policy(api.connect)
+    recovery = api.send("admin", "GET", "/policies")
+    assert recovery.json() == {"revision": before["revision"], "recovery_required": True, "settings": None}
+    assert api.send("analyst", "GET", "/policies").status_code == 403
+    body = {"expected_revision": before["revision"], "settings": before["settings"], "reason": "API recovery"}
+    replaced = api.send("admin", "PATCH", "/policies", json=body)
+    assert replaced.status_code == 200 and replaced.json()["revision"] == before["revision"] + 1
+    assert api.send("admin", "PATCH", "/policies", json=body).status_code == 409
+    assert api.send("analyst", "GET", "/audit", params={"scope": "policies"}).status_code == 403
+    audit = api.send("admin", "GET", "/audit", params={"scope": "policies", "limit": 100})
+    event, = [item for item in audit.json()["items"] if item["policy_revision"] == before["revision"] + 1]
+    assert event["actor_user_id"] == str(api.admin.user_id) and event["previous_revision"] == before["revision"]
+    assert "API recovery" not in audit.text and "synthetic fixture" not in audit.text
+    with api.connect() as connection:
+        assert connection.execute("""
+            SELECT revision, settings->'automatic_response_enabled' FROM public.response_policies WHERE singleton
+        """).fetchone() == (before["revision"] + 1, False)

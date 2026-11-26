@@ -543,3 +543,29 @@ def enforce_password_change_rate_limit(*, user_id, source_ip):
         ) from None
     if not allowed:
         raise PasswordChangeRateLimitExceeded(max(1, int(retry_after)))
+
+
+RESPONSE_MUTATION_WINDOW_SECONDS = 60
+RESPONSE_MUTATION_OPERATOR_LIMIT = 30
+
+
+class ResponseMutationRateLimitExceeded(Exception):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+        super().__init__("Too many response mutations")
+
+
+def enforce_response_mutation_rate_limit(*, user_id):
+    """Reuse the provisioning script's single-operator quota on separate keys."""
+    key = "intelsoc:response:mutation:operator:" + _digest(str(user_id))
+    try:
+        with redis.Redis(**get_redis_config()) as client:
+            allowed, retry_after = client.eval(
+                PROVISIONING_RATE_LIMIT_SCRIPT, 1, key,
+                RESPONSE_MUTATION_WINDOW_SECONDS, RESPONSE_MUTATION_OPERATOR_LIMIT,
+                0, 0, 1,
+            )
+    except (redis.RedisError, OSError, ValueError, KeyError):
+        raise RateLimitUnavailable("Response mutations temporarily unavailable") from None
+    if not allowed:
+        raise ResponseMutationRateLimitExceeded(max(1, int(retry_after)))
