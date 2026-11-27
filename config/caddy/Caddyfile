@@ -14,11 +14,11 @@ https://{$INTELSOC_GATEWAY_HOST}:8445 {
 		reverse_proxy 127.0.0.1:8000
 	}
 
-	@response_agent_enroll {
+	@response_agent_write {
 		method POST
-		path /api/v1/response/agent/enroll
+		path /api/v1/response/agent/enroll /api/v1/response/agent/heartbeat
 	}
-	handle @response_agent_enroll {
+	handle @response_agent_write {
 		request_body {
 			max_size 2KB
 		}

@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-017
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-018
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. The caller verifies Docker isolation and removes the instance.
 """
@@ -716,6 +716,27 @@ def test_upgrade_preserves_migration_015_history_and_constraints(verified_connec
         assert relationships(conn) == previous_relationships
         assert conn.execute("SELECT to_jsonb(p) FROM public.response_policies p").fetchone() == before_policy
         assert conn.execute("SELECT count(*) FROM public.response_agent_credentials").fetchone() == (0,)
+        enrollment_id, credential_id = uuid4(), uuid4()
+        conn.execute("""
+            INSERT INTO public.response_agent_enrollment_tokens
+                (enrollment_id, device_id, verifier, authorized_by, status, issued_at, expires_at, consumed_at)
+            VALUES (%s, %s, repeat('0', 64), %s, 'consumed',
+                    now(), now()+interval '10 minutes', now())
+        """, (enrollment_id, device, admin))
+        conn.execute("""
+            INSERT INTO public.response_agent_credentials
+                (credential_id, device_id, enrollment_id, verifier, issued_at)
+            VALUES (%s, %s, %s, repeat('1', 64), now())
+        """, (credential_id, device, enrollment_id))
+        credentials_before = conn.execute("SELECT to_jsonb(c) FROM public.response_agent_credentials c").fetchall()
+        enrollments_before = conn.execute("SELECT to_jsonb(t) FROM public.response_agent_enrollment_tokens t").fetchall()
+        conn.execute((folder / "018_create_response_agent_state.sql").read_text(encoding="utf-8"))
+        assert history(conn) == before_017
+        assert relationships(conn) == previous_relationships
+        assert conn.execute("SELECT to_jsonb(p) FROM public.response_policies p").fetchone() == before_policy
+        assert conn.execute("SELECT to_jsonb(c) FROM public.response_agent_credentials c").fetchall() == credentials_before
+        assert conn.execute("SELECT to_jsonb(t) FROM public.response_agent_enrollment_tokens t").fetchall() == enrollments_before
+        assert conn.execute("SELECT count(*) FROM public.response_agent_state").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "missing", "wrong-device", "no-event", "wrong-alert"])
@@ -969,6 +990,7 @@ def agent_world(world, monkeypatch):
     _, request, admin, _, connect = world
     monkeypatch.setattr("app.response.agent_service.enforce_response_agent_enrollment_identifier_limit", lambda *_: None)
     monkeypatch.setattr("app.response.agent_service.enforce_response_agent_verification_limit", lambda *_: None)
+    monkeypatch.setattr("app.response.agent_service.enforce_response_agent_heartbeat_credential_limit", lambda *_: None)
     return ResponseAgentService(connect=connect), request.device_id, admin, connect
 
 
@@ -1298,3 +1320,158 @@ def test_agent_secrets_do_not_reach_postgres_response_actions(world, recommendat
         assert connection.execute("""
             SELECT count(*) FROM public.response_actions WHERE device_id=%s
         """, (request.device_id,)).fetchone() == (0,)
+
+
+
+def heartbeat_report(platform="windows", version="1.2.3"):
+    from app.response.agent_state import HeartbeatReport
+
+    return HeartbeatReport(
+        platform=platform, agent_version=version, protocol_version=1, reported_capabilities=["scan_endpoint", "block_ip"],
+    )
+
+
+def test_postgres_heartbeat_persists_latest_valid_state_and_preserves_telemetry(agent_world, monkeypatch):
+    from app.response.agent_persistence import AgentRepository
+
+    service, device, admin, connect = agent_world
+    status = lambda: service.history(device, admin, limit=10, offset=0)["agent_status"]
+    assert status()["availability"] == "not_enrolled"
+    with connect() as connection:
+        platform, before = connection.execute("""
+            UPDATE public.registered_devices SET last_seen_at=now()-interval '1 minute'
+            WHERE device_id=%s RETURNING platform, last_seen_at
+        """, (device,)).fetchone()
+        lower = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+    issued = exchange(service, device, service.authorize_enrollment(device, admin))
+    assert status()["availability"] == "awaiting_heartbeat"
+    principal = service.authenticate_heartbeat(issued.credential)
+    first = service.heartbeat(principal, heartbeat_report(platform))
+    second = service.heartbeat(principal, heartbeat_report(platform, "2.0.1"))
+    with connect() as connection:
+        row = connection.execute("""
+            SELECT credential_id, first_heartbeat_at, last_heartbeat_at, agent_version,
+                   reported_capabilities, clock_timestamp()
+            FROM public.response_agent_state WHERE device_id=%s
+        """, (device,)).fetchone()
+        assert lower <= first < second <= row[5]
+        assert row[:5] == (issued.credential_id, first, second, "2.0.1", ["block_ip", "scan_endpoint"])
+        assert connection.execute("""
+            SELECT last_seen_at FROM public.registered_devices WHERE device_id=%s
+        """, (device,)).fetchone() == (before,)
+        counts = connection.execute("""
+            SELECT
+                (SELECT count(*) FROM public.response_agent_state WHERE device_id=%s),
+                (SELECT count(*) FROM public.auth_audit_logs WHERE details->>'device_id'=%s),
+                (SELECT settings->'automatic_response_enabled' FROM public.response_policies WHERE singleton)
+        """, (device, str(device))).fetchone()
+        assert counts == (1, 3, False)
+    assert status()["availability"] == "online"
+    monkeypatch.setattr(AgentRepository, "now", lambda _: first)
+    assert service.heartbeat(principal, heartbeat_report(platform, "0.0.1")) == second
+    assert status()["agent_version"] == "2.0.1"
+    assert status()["last_heartbeat_at"] == second
+    for age, label in [(91, "stale"), (181, "offline")]:
+        with connect() as connection:
+            connection.execute("""
+                UPDATE public.response_agent_state
+                SET first_heartbeat_at=clock_timestamp()-interval '1 hour',
+                    last_heartbeat_at=clock_timestamp()-(%s * interval '1 second') WHERE device_id=%s
+            """, (age, device))
+        assert status()["availability"] == label
+
+
+@pytest.mark.parametrize("change", ["replace", "revoke", "disable"])
+def test_postgres_heartbeat_denies_principal_after_concurrent_lifecycle_change(agent_world, change):
+    from app.response.agent_service import AgentAuthenticationFailed
+
+    service, device, admin, connect = agent_world
+    issued = exchange(service, device, service.authorize_enrollment(device, admin))
+    with connect() as connection:
+        platform = connection.execute(
+            "SELECT platform FROM public.registered_devices WHERE device_id=%s", (device,),
+        ).fetchone()[0]
+    first = service.heartbeat(service.authenticate_heartbeat(issued.credential), heartbeat_report(platform))
+    authenticated, release = Event(), Event()
+
+    def attempt():
+        principal = service.authenticate_heartbeat(issued.credential)
+        authenticated.set()
+        assert release.wait(timeout=8)
+        return service.heartbeat(principal, heartbeat_report(platform, "5.0.0"))
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        old = worker.submit(attempt)
+        try:
+            assert authenticated.wait(timeout=8)
+            if change == "replace":
+                authorization = service.authorize_enrollment(device, admin, replaces=issued.credential_id)
+                replacement = exchange(service, device, authorization)
+            elif change == "revoke":
+                service.revoke_credential(device, issued.credential_id, admin)
+            else:
+                with connect() as connection:
+                    connection.execute("UPDATE public.registered_devices SET status='disabled' WHERE device_id=%s", (device,))
+        finally:
+            release.set()
+        with pytest.raises(AgentAuthenticationFailed):
+            old.result(timeout=10)
+    with connect() as connection:
+        assert connection.execute("""
+            SELECT credential_id, last_heartbeat_at FROM public.response_agent_state WHERE device_id=%s
+        """, (device,)).fetchone() == (issued.credential_id, first)
+    current = service.history(device, admin, limit=10, offset=0)["agent_status"]
+    assert current["availability"] == {
+        "replace": "awaiting_heartbeat", "revoke": "credential_revoked", "disable": "inactive_device",
+    }[change]
+    if change == "replace":
+        assert current["agent_version"] is None and current["last_heartbeat_at"] is None
+        accepted = service.heartbeat(service.authenticate_heartbeat(replacement.credential), heartbeat_report(platform))
+        with connect() as connection:
+            assert connection.execute("""
+                SELECT credential_id, first_heartbeat_at, last_heartbeat_at
+                FROM public.response_agent_state WHERE device_id=%s
+            """, (device,)).fetchone() == (replacement.credential_id, accepted, accepted)
+
+
+def test_postgres_heartbeat_write_and_constraint_failures_leave_valid_state_intact(agent_world):
+    service, device, admin, connect = agent_world
+    issued = exchange(service, device, service.authorize_enrollment(device, admin))
+    principal = service.authenticate_heartbeat(issued.credential)
+    with connect() as connection:
+        platform = connection.execute(
+            "SELECT platform FROM public.registered_devices WHERE device_id=%s", (device,),
+        ).fetchone()[0]
+    stamp = service.heartbeat(principal, heartbeat_report(platform))
+    with connect() as connection:
+        connection.execute("""
+            ALTER TABLE public.response_agent_state ADD CONSTRAINT synthetic_heartbeat_failure
+            CHECK (agent_version <> '2.0.0') NOT VALID
+        """)
+    try:
+        with pytest.raises(ResponseStorageError):
+            service.heartbeat(principal, heartbeat_report(platform, "2.0.0"))
+        with connect() as connection:
+            assert connection.execute("""
+                SELECT agent_version,last_heartbeat_at FROM public.response_agent_state WHERE device_id=%s
+            """, (device,)).fetchone() == ("1.2.3", stamp)
+            other = uuid4()
+            connection.execute("""
+                INSERT INTO public.registered_devices (device_id, hostname, platform, status)
+                VALUES (%s, 'synthetic state target', %s, 'active')
+            """, (other, platform))
+            with pytest.raises(psycopg.errors.ForeignKeyViolation), connection.transaction():
+                connection.execute("UPDATE public.response_agent_state SET device_id=%s WHERE device_id=%s", (other, device))
+            for illegal in (["unknown"], ["scan_endpoint", "scan_endpoint"], [None]):
+                with pytest.raises(psycopg.errors.CheckViolation), connection.transaction():
+                    connection.execute("""
+                        UPDATE public.response_agent_state SET reported_capabilities=%s WHERE device_id=%s
+                    """, (illegal, device))
+            with pytest.raises(psycopg.errors.CheckViolation), connection.transaction():
+                connection.execute("""
+                    UPDATE public.response_agent_state SET last_heartbeat_at=first_heartbeat_at-interval '1 second'
+                    WHERE device_id=%s
+                """, (device,))
+    finally:
+        with connect() as connection:
+            connection.execute("ALTER TABLE public.response_agent_state DROP CONSTRAINT synthetic_heartbeat_failure")

@@ -571,8 +571,8 @@ def enforce_response_mutation_rate_limit(*, user_id):
         raise ResponseMutationRateLimitExceeded(max(1, int(retry_after)))
 
 
-def _enforce_response_agent_enrollment_limit(bucket, value, limit):
-    key = f"intelsoc:response:agent:enroll:{bucket}:" + _digest(value)
+def _enforce_response_agent_single_limit(operation, bucket, value, limit):
+    key = f"intelsoc:response:agent:{operation}:{bucket}:" + _digest(value)
     try:
         with redis.Redis(**get_redis_config()) as client:
             allowed, retry_after = client.eval(PROVISIONING_RATE_LIMIT_SCRIPT, 1, key, 60, limit, 0, 0, 1)
@@ -583,11 +583,19 @@ def _enforce_response_agent_enrollment_limit(bucket, value, limit):
 
 
 def enforce_response_agent_enrollment_source_limit(source_ip):
-    _enforce_response_agent_enrollment_limit("ip", _normalize_recovery_ip(source_ip), 60)
+    _enforce_response_agent_single_limit("enroll", "ip", _normalize_recovery_ip(source_ip), 60)
 
 
 def enforce_response_agent_enrollment_identifier_limit(identifier):
-    _enforce_response_agent_enrollment_limit("id", str(identifier), 10)
+    _enforce_response_agent_single_limit("enroll", "id", str(identifier), 10)
+
+
+def enforce_response_agent_heartbeat_source_limit(source_ip):
+    _enforce_response_agent_single_limit("heartbeat", "ip", _normalize_recovery_ip(source_ip), 1200)
+
+
+def enforce_response_agent_heartbeat_credential_limit(identifier):
+    _enforce_response_agent_single_limit("heartbeat", "id", str(identifier), 12)
 
 
 def enforce_response_agent_verification_limit(identifier, source_ip):

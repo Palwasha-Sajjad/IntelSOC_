@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from app.response.agent_state import HeartbeatReport
 from app.response.persistence import ResponseRepository
 
 
@@ -98,6 +99,55 @@ class AgentRepository(ResponseRepository):
             WHERE credential_id=%s AND device_id=%s AND status='active' RETURNING enrollment_id
             """,
             ("revoked" if operator is not None else "superseded", now, operator, identifier, device),
+        )
+
+    def record_heartbeat(self, device: UUID, credential: UUID, report: HeartbeatReport, now: datetime) -> datetime:
+        row = self._one(
+            """
+            INSERT INTO public.response_agent_state AS current
+                (device_id, credential_id, first_heartbeat_at, last_heartbeat_at,
+                 agent_version, protocol_version, platform, reported_capabilities)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (device_id) DO UPDATE SET
+                credential_id = EXCLUDED.credential_id,
+                first_heartbeat_at = CASE WHEN current.credential_id = EXCLUDED.credential_id
+                    THEN current.first_heartbeat_at ELSE EXCLUDED.first_heartbeat_at END,
+                last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                agent_version = EXCLUDED.agent_version,
+                protocol_version = EXCLUDED.protocol_version,
+                platform = EXCLUDED.platform,
+                reported_capabilities = EXCLUDED.reported_capabilities
+            WHERE current.credential_id <> EXCLUDED.credential_id
+                OR current.last_heartbeat_at < EXCLUDED.last_heartbeat_at
+            RETURNING last_heartbeat_at
+            """,
+            (device, credential, now, now, report.agent_version, report.protocol_version,
+             report.platform, list(report.reported_capabilities)),
+        )
+        if row is None:
+            row = self._one(
+                "SELECT last_heartbeat_at FROM public.response_agent_state WHERE device_id=%s", (device,),
+            )
+        return row["last_heartbeat_at"]
+
+    def availability_metadata(self, device: UUID):
+        return self._one(
+            """
+            SELECT d.status AS device_status, COALESCE(active.status, previous.status) AS credential_status,
+                   s.first_heartbeat_at, s.last_heartbeat_at, s.agent_version, s.protocol_version,
+                   s.platform, COALESCE(s.reported_capabilities, ARRAY[]::TEXT[]) AS reported_capabilities,
+                   clock_timestamp() AS now
+            FROM public.registered_devices d
+            LEFT JOIN public.response_agent_credentials active ON active.device_id=d.device_id AND active.status='active'
+            LEFT JOIN LATERAL (
+                SELECT status FROM public.response_agent_credentials
+                WHERE device_id=d.device_id
+                ORDER BY issued_at DESC, credential_id DESC LIMIT 1
+            ) previous ON active.credential_id IS NULL
+            LEFT JOIN public.response_agent_state s ON s.device_id=d.device_id AND s.credential_id=active.credential_id
+            WHERE d.device_id=%s
+            """,
+            (device,),
         )
 
     def history(self, device, limit, offset):

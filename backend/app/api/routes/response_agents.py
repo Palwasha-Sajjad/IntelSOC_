@@ -15,10 +15,13 @@ from app.api.routes.response import (
 )
 from app.response.agent_secrets import ENROLLMENT_PREFIX, SECRET_LENGTH, credential_identifier
 from app.response.agent_service import AgentAuthenticationFailed, AgentPrincipal, ResponseAgentService
+from app.response.agent_state import (
+    HEARTBEAT_BODY_LIMIT, HEARTBEAT_INTERVAL, Availability, Capability, HeartbeatReport, Platform,
+)
 from app.response.domain import normalize_device_id
 from app.services.auth_rate_limit_service import (
     RateLimitUnavailable, ResponseMutationRateLimitExceeded, enforce_response_agent_enrollment_identifier_limit,
-    enforce_response_agent_enrollment_source_limit,
+    enforce_response_agent_enrollment_source_limit, enforce_response_agent_heartbeat_source_limit,
 )
 
 
@@ -70,10 +73,27 @@ class EnrollmentMetadata(BaseModel):
     revoked_by: UUID | None
 
 
+class AgentStatus(BaseModel):
+    availability: Availability
+    credential_status: Literal["active", "revoked", "superseded"] | None
+    first_heartbeat_at: datetime | None
+    last_heartbeat_at: datetime | None
+    agent_version: str | None
+    protocol_version: int | None
+    platform: Platform | None
+    reported_capabilities: list[Capability]
+
+
+class HeartbeatAccepted(BaseModel):
+    last_heartbeat_at: datetime
+    heartbeat_interval_seconds: int
+
+
 class AgentHistory(BaseModel):
     device_id: UUID
     credentials: list[CredentialMetadata]
     enrollments: list[EnrollmentMetadata]
+    agent_status: AgentStatus
 
 
 def get_agent_service() -> ResponseAgentService:
@@ -99,21 +119,28 @@ def _agent_call(operation, *args, **kwargs):
         raise _error(503, "unavailable", "Response agent authentication unavailable") from None
 
 
-def require_response_agent(request: Request, service: AgentService) -> AgentPrincipal:
-    """Dedicated dependency for future agent routes. No verification route is exposed."""
+def _bearer_credential(request: Request) -> str | None:
     headers = request.headers.getlist("Authorization")
-    credential = None
     if len(headers) == 1 and len(headers[0]) == 7 + SECRET_LENGTH:
         scheme, _, value = headers[0].partition(" ")
         if scheme.lower() == "bearer":
-            credential = value
+            return value
+    return None
+
+
+def require_response_agent(request: Request, service: AgentService) -> AgentPrincipal:
+    """Verify a general agent request and any device identity in its route."""
     device = request.path_params.get("device_id")
     if device is not None:
         try:
             device = normalize_device_id(device)
         except ValueError:
             raise _error(401, "invalid_agent_authentication", "Invalid response agent authentication") from None
-    return _agent_call(service.authenticate, credential, source_ip=_source(request), device=device)
+    return _agent_call(service.authenticate, _bearer_credential(request), source_ip=_source(request), device=device)
+
+
+def require_heartbeat_agent(request: Request, service: AgentService) -> AgentPrincipal:
+    return _agent_call(service.authenticate_heartbeat, _bearer_credential(request))
 
 
 @router.post(_DEVICE + "/enrollments", response_model=EnrollmentIssued, status_code=status.HTTP_201_CREATED)
@@ -170,3 +197,40 @@ def exchange_enrollment(body: ExchangeRequest, response: Response, service: Agen
 
 
 router.include_router(enrollment_router)
+
+
+class HeartbeatRoute(ResponseRoute):
+    def _request_handler(self):
+        handle = super()._request_handler()
+
+        async def check_request(request: Request):
+            await run_in_threadpool(_agent_call, enforce_response_agent_heartbeat_source_limit, _source(request))
+            received = 0
+
+            async def receive():
+                nonlocal received
+                message = await request.receive()
+                received += len(message.get("body", b""))
+                if received > HEARTBEAT_BODY_LIMIT:
+                    raise _error(413, "body_too_large", "Heartbeat request body is too large")
+                return message
+
+            return await handle(Request(request.scope, receive))
+
+        return check_request
+
+
+heartbeat_router = APIRouter(route_class=HeartbeatRoute)
+
+
+@heartbeat_router.post("/agent/heartbeat", response_model=HeartbeatAccepted)
+def heartbeat(
+    report: HeartbeatReport, response: Response, service: AgentService,
+    agent: Annotated[AgentPrincipal, Depends(require_heartbeat_agent)],
+):
+    response.headers.update(NO_STORE)
+    accepted = _invoke(_agent_call, service.heartbeat, agent, report)
+    return HeartbeatAccepted(last_heartbeat_at=accepted, heartbeat_interval_seconds=HEARTBEAT_INTERVAL)
+
+
+router.include_router(heartbeat_router)

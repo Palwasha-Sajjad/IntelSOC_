@@ -12,12 +12,14 @@ from app.response.agent_persistence import AgentRepository
 from app.response.agent_secrets import (
     CREDENTIAL_PREFIX, ENROLLMENT_PREFIX, credential_identifier, generate_agent_secret, matches_verifier,
 )
+from app.response.agent_state import HeartbeatReport, availability
 from app.response.authorization import OperatorPrincipal
 from app.response.service import (
     ResponseConflict, ResponseNotFound, ResponseService, _connect, _page, response_transaction,
 )
 from app.services.auth_rate_limit_service import (
-    enforce_response_agent_enrollment_identifier_limit, enforce_response_agent_verification_limit,
+    enforce_response_agent_enrollment_identifier_limit, enforce_response_agent_heartbeat_credential_limit,
+    enforce_response_agent_verification_limit,
 )
 from app.services.auth_security_service import hash_token
 
@@ -146,6 +148,17 @@ class ResponseAgentService:
     ) -> AgentPrincipal:
         identifier = credential_identifier(credential, CREDENTIAL_PREFIX)
         enforce_response_agent_verification_limit(identifier, source_ip)
+        return self._verify_credential(credential, identifier, device)
+
+    def authenticate_heartbeat(self, credential: str | None) -> AgentPrincipal:
+        identifier = credential_identifier(credential, CREDENTIAL_PREFIX)
+        principal = self._verify_credential(credential, identifier, None)
+        enforce_response_agent_heartbeat_credential_limit(principal.credential_id)
+        return principal
+
+    def _verify_credential(
+        self, credential: str | None, identifier: UUID | None, device: UUID | None,
+    ) -> AgentPrincipal:
         if identifier is None:
             raise AgentAuthenticationFailed
         with self._transaction() as (_, repo):
@@ -161,12 +174,32 @@ class ResponseAgentService:
             object.__setattr__(principal, "_provenance", _AGENT_PROVENANCE)
             return principal
 
+    def heartbeat(self, principal: AgentPrincipal, report: HeartbeatReport) -> datetime:
+        if type(principal) is not AgentPrincipal or not principal.is_authenticated():
+            raise AgentAuthenticationFailed
+        with self._transaction() as (_, repo):
+            # The device share lock orders updates against lifecycle mutations.
+            device = repo.device(principal.device_id)
+            if device is None or device.status != "active":
+                raise AgentAuthenticationFailed
+            credential = repo.credential(principal.device_id, principal.credential_id)
+            if credential is None or credential["status"] != "active":
+                raise AgentAuthenticationFailed
+            if report.platform != device.platform:
+                raise ValueError("reported platform does not match registered device")
+            return repo.record_heartbeat(principal.device_id, principal.credential_id, report, repo.now())
+
     def history(self, device: UUID, principal: OperatorPrincipal, *, limit: int, offset: int):
         _page(limit, offset)
         with self._transaction() as (_, repo):
             ResponseService._administrator(repo, principal)
             self._device(repo, device, active=False, write=False)
-            return repo.history(device, limit, offset)
+            row = repo.availability_metadata(device)
+            state = availability(row["device_status"], row["credential_status"], row["last_heartbeat_at"], row["now"])
+            return {
+                **repo.history(device, limit, offset),
+                "agent_status": {**row, "availability": state},
+            }
 
     @staticmethod
     def _revoke_token(repo: AgentRepository, device: UUID, token: UUID, operator: UUID, now: datetime) -> None:

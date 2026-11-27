@@ -290,7 +290,7 @@ def test_registered_api_operations():
     }
     assert len(operations - response_operations) == 33
     assert len(response_operations - agent_operations) == 9
-    assert len(agent_operations) == 5
+    assert len(agent_operations) == 6
 
 def test_password_not_exposed_in_validation_error(client):
     sensitive_password = "IntelSOC-Sensitive-Test-Only-" * 6

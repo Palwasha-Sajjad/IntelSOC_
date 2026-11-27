@@ -280,6 +280,11 @@ def test_issued_secrets_are_returned_only_in_secret_responses(api, agent):
         assert result.headers["Cache-Control"] == "no-store"
     assert len(authorized.json()["enrollment_token"]) == len(exchange.json()["credential"]) == SECRET_LENGTH
 
+    agent.repo.availability_metadata.return_value = {
+        "device_status": "active", "credential_status": "active", "now": NOW,
+        "first_heartbeat_at": None, "last_heartbeat_at": None, "agent_version": None,
+        "protocol_version": None, "platform": None, "reported_capabilities": [],
+    }
     agent.repo.history.return_value = {
         "device_id": agent.device, "credentials": [{
             "credential_id": agent.credential_id, "enrollment_id": agent.token_id, "status": "active",
@@ -350,7 +355,8 @@ def test_agent_route_inventory_and_reason_redaction():
                   for method in methods}
     device = ADMIN_PATH + "{device_id}"
     assert operations == {
-        ("POST", EXCHANGE), ("POST", device + "/enrollments"), ("GET", device),
+        ("POST", EXCHANGE), ("POST", "/api/v1/response/agent/heartbeat"),
+        ("POST", device + "/enrollments"), ("GET", device),
         ("DELETE", device + "/enrollments/{enrollment_id}"), ("DELETE", device + "/credentials/{credential_id}"),
     }
     for purpose in [CREDENTIAL_PREFIX, ENROLLMENT_PREFIX]:
