@@ -549,20 +549,17 @@ class ResponseService:
                 self._require_current_deadline(action, target, now)
             else:
                 self._validate_transition(action, target, actor, now, own_request=own_request)
+            if not decision:
+                return self._stop_undelivered(repo, action, target, actor, user_id, now, reason=reason)
             result = repo.update_state(action, target, now)
-            if decision:
-                repo.insert_decision(
-                    action.action_id, target is ExecutionState.APPROVED, user_id, reason, now,
-                    actor=actor, policy_revision=policy.revision,
-                )
-                repo.append_audit(
-                    result, actor, user_id, target.value.lower(), action.execution_state, now,
-                    reason=None, policy_revision=policy.revision,
-                )
-            else:
-                repo.append_audit(
-                    result, actor, user_id, "cancelled", action.execution_state, now, reason=reason,
-                )
+            repo.insert_decision(
+                action.action_id, target is ExecutionState.APPROVED, user_id, reason, now,
+                actor=actor, policy_revision=policy.revision,
+            )
+            repo.append_audit(
+                result, actor, user_id, target.value.lower(), action.execution_state, now,
+                reason=None, policy_revision=policy.revision,
+            )
             return result
 
     def _authorize_review(
@@ -631,6 +628,18 @@ class ResponseService:
             repo.append_audit(result, Actor.SERVICE, None, "queued", action.execution_state, now)
             return result
 
+    @staticmethod
+    def _stop_undelivered(repo, action, target, actor, actor_id, now, *, reason=None):
+        result = repo.update_state(action, target, now)
+        event = target.value.lower()
+        metadata = {"reason": reason} if reason is not None else {}
+        if action.execution_state is ExecutionState.QUEUED:
+            attempt_id = repo.abandon_reservation(action.action_id, now, f"action_{event}")
+            if attempt_id is not None:
+                metadata["attempt_id"] = attempt_id
+        repo.append_audit(result, actor, actor_id, event, action.execution_state, now, **metadata)
+        return result
+
     def expire_due(self, *, limit: int = 50) -> list[ResponseAction]:
         _page(limit)
         with self._transaction() as (_, repo):
@@ -638,7 +647,7 @@ class ResponseService:
             expired = []
             for action in repo.lock_due(cutoff, limit):
                 self._validate_transition(action, ExecutionState.EXPIRED, Actor.RECONCILER, cutoff)
-                result = repo.update_state(action, ExecutionState.EXPIRED, cutoff)
-                repo.append_audit(result, Actor.RECONCILER, None, "expired", action.execution_state, cutoff)
-                expired.append(result)
+                expired.append(self._stop_undelivered(
+                    repo, action, ExecutionState.EXPIRED, Actor.RECONCILER, None, cutoff,
+                ))
             return expired

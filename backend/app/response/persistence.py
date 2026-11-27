@@ -309,12 +309,24 @@ class ResponseRepository:
              actor_id, reason, now, policy_revision),
         )
 
+    def abandon_reservation(self, action_id: UUID, now: datetime, code: str) -> UUID | None:
+        row = self._one(
+            """
+            UPDATE public.response_execution_attempts
+            SET state='ABANDONED', updated_at=%s, completed_at=%s, outcome_code=%s
+            WHERE action_id=%s AND state='RESERVED' RETURNING attempt_id
+            """, (now, now, code, action_id),
+        )
+        return row["attempt_id"] if row else None
+
     def append_audit(
         self, action: ResponseAction, actor: Actor, actor_id: UUID | None, event: str,
         previous: ExecutionState | None, now: datetime, *, reason: str | None = None,
-        policy_revision: int | None = None,
+        policy_revision: int | None = None, attempt_id: UUID | None = None,
     ) -> None:
         metadata = {}
+        if attempt_id is not None:
+            metadata["attempt_id"] = str(attempt_id)
         if reason is not None:
             metadata["reason"] = reason
         if policy_revision is not None:

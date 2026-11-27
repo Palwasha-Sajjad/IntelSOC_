@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-018
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-019
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. The caller verifies Docker isolation and removes the instance.
 """
@@ -737,6 +737,23 @@ def test_upgrade_preserves_migration_015_history_and_constraints(verified_connec
         assert conn.execute("SELECT to_jsonb(c) FROM public.response_agent_credentials c").fetchall() == credentials_before
         assert conn.execute("SELECT to_jsonb(t) FROM public.response_agent_enrollment_tokens t").fetchall() == enrollments_before
         assert conn.execute("SELECT count(*) FROM public.response_agent_state").fetchone() == (0,)
+        conn.execute("""
+            INSERT INTO public.response_agent_state
+                (device_id, credential_id, first_heartbeat_at, last_heartbeat_at,
+                 agent_version, protocol_version, platform, reported_capabilities)
+            VALUES (%s,%s,now(),now(),'1.0.0',1,'linux',ARRAY['scan_endpoint'])
+        """, (device, credential_id))
+        state_before = conn.execute("SELECT to_jsonb(s) FROM public.response_agent_state s").fetchall()
+        audit_before = conn.execute("SELECT to_jsonb(a) FROM public.auth_audit_logs a").fetchall()
+        conn.execute((folder / "019_create_response_execution_attempts.sql").read_text(encoding="utf-8"))
+        assert history(conn) == before_017
+        assert relationships(conn) == previous_relationships
+        assert conn.execute("SELECT to_jsonb(p) FROM public.response_policies p").fetchone() == before_policy
+        assert conn.execute("SELECT to_jsonb(c) FROM public.response_agent_credentials c").fetchall() == credentials_before
+        assert conn.execute("SELECT to_jsonb(t) FROM public.response_agent_enrollment_tokens t").fetchall() == enrollments_before
+        assert conn.execute("SELECT to_jsonb(s) FROM public.response_agent_state s").fetchall() == state_before
+        assert conn.execute("SELECT to_jsonb(a) FROM public.auth_audit_logs a").fetchall() == audit_before
+        assert conn.execute("SELECT count(*) FROM public.response_execution_attempts").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "missing", "wrong-device", "no-event", "wrong-alert"])
@@ -1475,3 +1492,365 @@ def test_postgres_heartbeat_write_and_constraint_failures_leave_valid_state_inta
     finally:
         with connect() as connection:
             connection.execute("ALTER TABLE public.response_agent_state DROP CONSTRAINT synthetic_heartbeat_failure")
+
+
+
+@pytest.fixture
+def execution_world(world, agent_world):
+    from types import SimpleNamespace
+
+    from app.response.execution import ResponseExecutionService
+    from app.response.execution_persistence import AttemptIdentity
+
+    response, request, admin, _, connect = world
+    agents, device, _, _ = agent_world
+    issued = exchange(agents, device, agents.authorize_enrollment(device, admin))
+    principal = agents.authenticate_heartbeat(issued.credential)
+    agents.heartbeat(principal, heartbeat_report("linux"))
+    approved = response.create_manual(request, admin, directly_authorized=True)
+    action = response.queue(approved.action_id)
+    verified_fixtures = {}
+
+    def verify_fixture(binding):
+        key = (binding.identity, binding.authorization_digest, binding.outcome)
+        return verified_fixtures.get(key)
+
+    service = ResponseExecutionService(connect=connect, outcome_verifier=verify_fixture)
+    identity = AttemptIdentity(action.action_id, uuid4(), device, issued.credential_id, uuid4())
+
+    def proof(outcome):
+        verified_fixtures[(identity, "a" * 64, outcome)] = outcome
+        return service.verify_reported_outcome(identity, principal, outcome)
+
+    def reserve(**kwargs):
+        return service.reserve(identity, lease_seconds=kwargs.get("lease_seconds", 60))
+
+    def mark_issued(expiry=None):
+        with connect() as conn:
+            now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        return service.record_authorization_issued(
+            identity, authorization_digest="a" * 64, authorization_expires_at=expiry or now + timedelta(seconds=30),
+        )
+
+    def attempt_row():
+        with connect() as conn:
+            return conn.execute("""
+                SELECT state, outcome_code FROM public.response_execution_attempts WHERE attempt_id=%s
+            """, (identity.attempt_id,)).fetchone()
+
+    return SimpleNamespace(**locals())
+
+
+def test_postgres_concurrent_execution_reservation_has_one_owner(execution_world):
+    from app.response.execution_persistence import ExecutionAttempt
+
+    w = execution_world
+    alternate = replace(w.identity, attempt_id=uuid4(), owner_id=uuid4())
+    results = race(w.reserve, lambda: w.service.reserve(alternate, lease_seconds=60))
+    assert sum(isinstance(value, ExecutionAttempt) for value in results) == 1
+    stored = next(value for value in results if isinstance(value, ExecutionAttempt))
+    assert w.service.reserve(stored.identity, lease_seconds=60) == stored
+    with w.connect() as conn:
+        assert conn.execute("""
+            SELECT attempt_id, owner_id, state FROM public.response_execution_attempts WHERE action_id=%s
+        """, (w.identity.action_id,)).fetchall() == [(stored.identity.attempt_id, stored.identity.owner_id, "RESERVED")]
+        assert conn.execute("""
+            SELECT event_type, metadata->>'attempt_id' FROM public.response_audit_logs
+            WHERE action_id=%s AND event_type='execution_reserved'
+        """, (w.identity.action_id,)).fetchall() == [("execution_reserved", str(stored.identity.attempt_id))]
+
+
+def test_postgres_execution_schema_enforces_action_credential_and_unresolved_constraints(execution_world):
+    w = execution_world
+    w.reserve()
+    with w.connect() as conn:
+        other = uuid4()
+        conn.execute("""
+            INSERT INTO public.registered_devices(device_id, hostname, platform, status)
+            VALUES (%s,'fixture constraint target','linux','active')
+        """, (other,))
+        kwargs = (w.identity.attempt_id,)
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute("""
+                UPDATE public.response_execution_attempts SET device_id=%s WHERE attempt_id=%s
+            """, (other, *kwargs))
+    other_token = exchange(w.agents, other, w.agents.authorize_enrollment(other, w.admin))
+    with w.connect() as conn:
+        kwargs = (w.identity.attempt_id,)
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute("""
+                UPDATE public.response_execution_attempts SET credential_id=%s WHERE attempt_id=%s
+            """, (other_token.credential_id, *kwargs))
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute("""
+                INSERT INTO public.response_execution_attempts
+                    (attempt_id, action_id,device_id,credential_id,owner_id,state,created_at,
+                     updated_at,lease_started_at,lease_expires_at)
+                SELECT %s,action_id,device_id,credential_id,%s,state,created_at,updated_at,lease_started_at,lease_expires_at
+                FROM public.response_execution_attempts WHERE attempt_id=%s
+            """, (uuid4(), uuid4(), *kwargs))
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute("""
+                UPDATE public.response_execution_attempts
+                SET state='ABANDONED', completed_at=updated_at, outcome_code=NULL WHERE attempt_id=%s
+            """, kwargs)
+
+
+def test_postgres_reservation_and_operator_cancellation_serialize(execution_world):
+    w = execution_world
+    reservation, cancelled = race(w.reserve, lambda: w.response.cancel(w.action.action_id, w.admin, reason="Test cancel"))
+    assert cancelled.execution_state is ExecutionState.CANCELLED
+    if isinstance(reservation, ResponseConflict):
+        assert w.attempt_row() is None
+    else:
+        assert w.attempt_row() == ("ABANDONED", "action_cancelled")
+    with pytest.raises(ResponseConflict):
+        w.mark_issued()
+
+
+@pytest.mark.parametrize("has_reservation", [False, True])
+def test_postgres_reservation_and_action_expiry_cannot_issue(execution_world, has_reservation):
+    w = execution_world
+    if has_reservation:
+        w.reserve()
+    with w.connect() as conn:
+        conn.execute("""
+            UPDATE public.response_actions
+            SET created_at=now()-interval '2 minutes', execution_deadline=now()-interval '1 minute'
+            WHERE action_id=%s
+        """, (w.action.action_id,))
+    reservation, expired = race(w.reserve, w.response.expire_due)
+    assert isinstance(reservation, ResponseConflict)
+    if not any(row.action_id == w.action.action_id for row in expired):
+        expired = w.response.expire_due()
+    assert any(row.action_id == w.action.action_id and row.execution_state is ExecutionState.EXPIRED for row in expired)
+    assert w.attempt_row() == (("ABANDONED", "action_expired") if has_reservation else None)
+
+
+@pytest.mark.parametrize("change", ["replace", "revoke", "disable"])
+def test_postgres_reservation_rereads_committed_device_and_credential_changes(execution_world, monkeypatch, change):
+    w = execution_world
+    reached, release = Event(), Event()
+    original = w.service._bound_device
+
+    def pause(repo, identity):
+        reached.set()
+        assert release.wait(timeout=8)
+        return original(repo, identity)
+
+    monkeypatch.setattr(w.service, "_bound_device", pause)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(w.reserve)
+        try:
+            assert reached.wait(timeout=8)
+            if change == "replace":
+                exchange(w.agents, w.device, w.agents.authorize_enrollment(
+                    w.device, w.admin, replaces=w.issued.credential_id,
+                ))
+            elif change == "revoke":
+                w.agents.revoke_credential(w.device, w.issued.credential_id, w.admin)
+            else:
+                with w.connect() as conn:
+                    conn.execute("UPDATE public.registered_devices SET status='disabled' WHERE device_id=%s", (w.device,))
+        finally:
+            release.set()
+        with pytest.raises(ResponseForbidden):
+            future.result(timeout=10)
+    assert w.attempt_row() is None
+
+
+def test_postgres_duplicate_start_and_completion_are_atomic(execution_world):
+    from app.response.execution_persistence import OutcomeCode
+
+    w = execution_world
+    initial = w.reserve()
+    with w.connect() as conn:
+        lower = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    renewed = w.service.renew(w.identity, lease_seconds=120)
+    assert initial.created_at < lower <= renewed.lease_started_at
+    assert renewed.lease_expires_at - renewed.lease_started_at == timedelta(seconds=120)
+    w.mark_issued()
+    with pytest.raises(ResponseConflict):
+        w.response.cancel(w.action.action_id, w.admin, reason="Cannot prove cancellation")
+    ack = lambda: w.service.acknowledge(w.identity, w.principal)
+    left, right = race(ack, ack)
+    assert left == right and left.state == "EXECUTING"
+    outcome = OutcomeCode.POSTCONDITION_VERIFIED
+    verification = w.proof(outcome)
+    conflict = w.proof(OutcomeCode.EXECUTION_FAILED)
+    complete = lambda: w.service.finalize_outcome(w.identity, w.principal, outcome, verification=verification)
+    left, right = race(complete, complete)
+    assert left == right and left.state == "SUCCEEDED"
+    with pytest.raises(ResponseConflict):
+        w.service.finalize_outcome(w.identity, w.principal, OutcomeCode.EXECUTION_FAILED, verification=conflict)
+    with w.connect() as conn:
+        assert conn.execute("""
+            SELECT count(*) FROM public.response_audit_logs
+            WHERE action_id=%s AND event_type IN ('execution_acknowledged','execution_outcome')
+        """, (w.action.action_id,)).fetchone() == (2,)
+
+
+@pytest.mark.parametrize("issued", [False, True])
+def test_postgres_execution_expired_lease_distinguishes_issued_from_reserved(execution_world, issued):
+    w = execution_world
+    reservation = w.reserve(lease_seconds=4)
+    if issued:
+        w.mark_issued(expiry=reservation.lease_expires_at)
+    with w.connect() as conn:
+        remaining = conn.execute("SELECT extract(epoch FROM %s - clock_timestamp())",
+                                 (reservation.lease_expires_at,)).fetchone()[0]
+    if remaining > 0:
+        sleep(float(remaining) + 0.03)
+    result = w.service.expire_lease(w.action.action_id, w.identity.attempt_id)
+    assert result.state == ("UNKNOWN" if issued else "ABANDONED")
+    assert w.attempt_row() == (result.state, "lease_expired")
+    alternate = replace(w.identity, attempt_id=uuid4(), owner_id=uuid4())
+    if issued:
+        with pytest.raises(ResponseConflict):
+            w.service.reserve(alternate, lease_seconds=60)
+    else:
+        assert w.service.reserve(alternate, lease_seconds=60).identity == alternate
+
+
+@pytest.mark.parametrize("step", ["action", "attempt", "audit"])
+def test_postgres_execution_issuance_rolls_back_on_failure(execution_world, step):
+    from psycopg import sql
+
+    w = execution_world
+    w.reserve()
+    table, test = {
+        "action": ("response_actions", "execution_state <> 'DISPATCHED'"),
+        "attempt": ("response_execution_attempts", "state <> 'DISPATCHED'"),
+        "audit": ("response_audit_logs", "event_type <> 'execution_issued'"),
+    }[step]
+    with w.connect() as conn:
+        conn.execute(sql.SQL("ALTER TABLE public.{} ADD CONSTRAINT synthetic_execution_failure CHECK ({}) NOT VALID")
+                     .format(sql.Identifier(table), sql.SQL(test)))
+    try:
+        with pytest.raises(ResponseStorageError):
+            w.mark_issued()
+        assert w.attempt_row() == ("RESERVED", None)
+        with w.connect() as conn:
+            assert conn.execute("""
+                SELECT execution_state FROM public.response_actions WHERE action_id=%s
+            """, (w.action.action_id,)).fetchone() == ("QUEUED",)
+            assert conn.execute("""
+                SELECT count(*) FROM public.response_audit_logs WHERE action_id=%s AND event_type='execution_issued'
+            """, (w.action.action_id,)).fetchone() == (0,)
+    finally:
+        with w.connect() as conn:
+            conn.execute(sql.SQL("ALTER TABLE public.{} DROP CONSTRAINT synthetic_execution_failure").format(
+                sql.Identifier(table),
+            ))
+
+
+
+def test_postgres_agent_report_and_unbound_verification_cannot_finalize(execution_world):
+    from app.response.execution import VerifiedOutcome
+    from app.response.execution_persistence import AttemptIdentity, OutcomeCode
+
+    w = execution_world
+    outcome = OutcomeCode.POSTCONDITION_VERIFIED
+    w.reserve()
+    issued = w.mark_issued()
+    started = w.service.acknowledge(w.identity, w.principal)
+    with pytest.raises(TypeError):
+        w.service.report_outcome(w.identity, w.principal, outcome, verified=True)
+    assert w.service.report_outcome(w.identity, w.principal, outcome) == started
+    with pytest.raises(ResponseForbidden):
+        w.service.verify_reported_outcome(w.identity, w.principal, outcome)
+    proof = w.proof(outcome)
+    fake_proof = VerifiedOutcome(proof.binding, proof.checked_at, proof.expires_at)
+    for untrusted in (True, fake_proof):
+        with pytest.raises(ResponseForbidden):
+            w.service.finalize_outcome(w.identity, w.principal, outcome, verification=untrusted)
+    with pytest.raises(ResponseForbidden):
+        w.service.finalize_outcome(w.identity, w.principal, OutcomeCode.EXECUTION_FAILED, verification=proof)
+
+    approved = w.response.create_manual(
+        replace(w.request, idempotency_key="second"), w.admin, directly_authorized=True,
+    )
+    other_action = w.response.queue(approved.action_id)
+    other = AttemptIdentity(other_action.action_id, uuid4(), w.device, w.issued.credential_id, uuid4())
+    w.service.reserve(other, lease_seconds=60)
+    w.service.record_authorization_issued(
+        other, authorization_digest="a" * 64, authorization_expires_at=issued.authorization_expires_at,
+    )
+    w.service.acknowledge(other, w.principal)
+    with pytest.raises(ResponseForbidden):
+        w.service.finalize_outcome(other, w.principal, outcome, verification=proof)
+
+    assert w.attempt_row() == ("EXECUTING", None)
+    with w.connect() as connection:
+        assert connection.execute("""
+            SELECT count(*) FROM public.response_audit_logs
+            WHERE action_id IN (%s,%s) AND event_type='execution_outcome'
+        """, (w.action.action_id, other_action.action_id)).fetchone() == (0,)
+    assert w.service.finalize_outcome(w.identity, w.principal, outcome, verification=proof).state == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("change", ["replace", "revoke", "disable"])
+def test_postgres_finalization_revalidates_credential_and_device_after_verification(execution_world, change):
+    from app.response.execution_persistence import OutcomeCode
+
+    w = execution_world
+    outcome = OutcomeCode.POSTCONDITION_VERIFIED
+    w.reserve()
+    w.mark_issued()
+    w.service.acknowledge(w.identity, w.principal)
+    proof = w.proof(outcome)
+    if change == "replace":
+        exchange(w.agents, w.device, w.agents.authorize_enrollment(
+            w.device, w.admin, replaces=w.issued.credential_id,
+        ))
+    elif change == "revoke":
+        w.agents.revoke_credential(w.device, w.issued.credential_id, w.admin)
+    else:
+        with w.connect() as connection:
+            connection.execute("UPDATE public.registered_devices SET status='disabled' WHERE device_id=%s", (w.device,))
+    with pytest.raises(ResponseForbidden):
+        w.service.finalize_outcome(w.identity, w.principal, outcome, verification=proof)
+    assert w.attempt_row() == ("EXECUTING", None)
+    with w.connect() as connection:
+        assert connection.execute("""
+            SELECT count(*) FROM public.response_audit_logs WHERE action_id=%s AND event_type='execution_outcome'
+        """, (w.action.action_id,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("step", ["action", "attempt", "audit"])
+def test_postgres_finalization_rolls_back_on_action_attempt_or_audit_failure(execution_world, step):
+    from psycopg import sql
+
+    from app.response.execution_persistence import OutcomeCode
+
+    w = execution_world
+    outcome = OutcomeCode.POSTCONDITION_VERIFIED
+    w.reserve()
+    w.mark_issued()
+    w.service.acknowledge(w.identity, w.principal)
+    proof = w.proof(outcome)
+    table, check = {
+        "action": ("response_actions", "execution_state <> 'SUCCEEDED'"),
+        "attempt": ("response_execution_attempts", "state <> 'SUCCEEDED'"),
+        "audit": ("response_audit_logs", "event_type <> 'execution_outcome'"),
+    }[step]
+    with w.connect() as connection:
+        connection.execute(sql.SQL("ALTER TABLE public.{} ADD CONSTRAINT synthetic_finalization_failure CHECK ({}) NOT VALID")
+                           .format(sql.Identifier(table), sql.SQL(check)))
+    try:
+        with pytest.raises(ResponseStorageError):
+            w.service.finalize_outcome(w.identity, w.principal, outcome, verification=proof)
+        assert w.attempt_row() == ("EXECUTING", None)
+        with w.connect() as connection:
+            assert connection.execute("""
+                SELECT execution_state FROM public.response_actions WHERE action_id=%s
+            """, (w.action.action_id,)).fetchone() == ("EXECUTING",)
+            assert connection.execute("""
+                SELECT count(*) FROM public.response_audit_logs
+                WHERE action_id=%s AND event_type='execution_outcome'
+            """, (w.action.action_id,)).fetchone() == (0,)
+    finally:
+        with w.connect() as connection:
+            connection.execute(sql.SQL("ALTER TABLE public.{} DROP CONSTRAINT synthetic_finalization_failure")
+                               .format(sql.Identifier(table)))
+    assert w.service.finalize_outcome(w.identity, w.principal, outcome, verification=proof).state == "SUCCEEDED"
