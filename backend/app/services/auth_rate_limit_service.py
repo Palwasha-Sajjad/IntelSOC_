@@ -569,3 +569,38 @@ def enforce_response_mutation_rate_limit(*, user_id):
         raise RateLimitUnavailable("Response mutations temporarily unavailable") from None
     if not allowed:
         raise ResponseMutationRateLimitExceeded(max(1, int(retry_after)))
+
+
+def _enforce_response_agent_enrollment_limit(bucket, value, limit):
+    key = f"intelsoc:response:agent:enroll:{bucket}:" + _digest(value)
+    try:
+        with redis.Redis(**get_redis_config()) as client:
+            allowed, retry_after = client.eval(PROVISIONING_RATE_LIMIT_SCRIPT, 1, key, 60, limit, 0, 0, 1)
+    except (redis.RedisError, OSError, ValueError, KeyError):
+        raise RateLimitUnavailable("Response agent authentication unavailable") from None
+    if not allowed:
+        raise ResponseMutationRateLimitExceeded(max(1, int(retry_after)))
+
+
+def enforce_response_agent_enrollment_source_limit(source_ip):
+    _enforce_response_agent_enrollment_limit("ip", _normalize_recovery_ip(source_ip), 60)
+
+
+def enforce_response_agent_enrollment_identifier_limit(identifier):
+    _enforce_response_agent_enrollment_limit("id", str(identifier), 10)
+
+
+def enforce_response_agent_verification_limit(identifier, source_ip):
+    """Charge the verification identifier and source quotas atomically."""
+    prefix = "intelsoc:response:agent:verify:"
+    identifier_key = prefix + "id:" + _digest(str(identifier) if identifier is not None else "invalid")
+    source_key = prefix + "ip:" + _digest(_normalize_recovery_ip(source_ip))
+    try:
+        with redis.Redis(**get_redis_config()) as client:
+            allowed, retry_after = client.eval(
+                RATE_LIMIT_SCRIPT, 2, identifier_key, source_key, 60, 120, 240,
+            )
+    except (redis.RedisError, OSError, ValueError, KeyError):
+        raise RateLimitUnavailable("Response agent authentication unavailable") from None
+    if not allowed:
+        raise ResponseMutationRateLimitExceeded(max(1, int(retry_after)))

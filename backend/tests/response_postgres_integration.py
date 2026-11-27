@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-016
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-017
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. The caller verifies Docker isolation and removes the instance.
 """
@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import re
 from queue import Queue
-from threading import Barrier, local
+from threading import Barrier, Event, get_ident, local
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
@@ -709,6 +709,13 @@ def test_upgrade_preserves_migration_015_history_and_constraints(verified_connec
             SELECT decision, actor_type, authorization_policy_revision FROM public.response_approvals
             WHERE actor_user_id=%s ORDER BY decision
         """, (analyst,)).fetchall() == [("approved", "analyst", 1), ("rejected", "analyst", 1)]
+        before_017 = history(conn)
+        before_policy = conn.execute("SELECT to_jsonb(p) FROM public.response_policies p").fetchone()
+        conn.execute((folder / "017_create_response_agent_credentials.sql").read_text(encoding="utf-8"))
+        assert history(conn) == before_017
+        assert relationships(conn) == previous_relationships
+        assert conn.execute("SELECT to_jsonb(p) FROM public.response_policies p").fetchone() == before_policy
+        assert conn.execute("SELECT count(*) FROM public.response_agent_credentials").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "missing", "wrong-device", "no-event", "wrong-alert"])
@@ -953,3 +960,341 @@ def test_api_database_policy_recovery_revision_and_audit(operator_api):
         assert connection.execute("""
             SELECT revision, settings->'automatic_response_enabled' FROM public.response_policies WHERE singleton
         """).fetchone() == (before["revision"] + 1, False)
+
+
+@pytest.fixture
+def agent_world(world, monkeypatch):
+    from app.response.agent_service import ResponseAgentService
+
+    _, request, admin, _, connect = world
+    monkeypatch.setattr("app.response.agent_service.enforce_response_agent_enrollment_identifier_limit", lambda *_: None)
+    monkeypatch.setattr("app.response.agent_service.enforce_response_agent_verification_limit", lambda *_: None)
+    return ResponseAgentService(connect=connect), request.device_id, admin, connect
+
+
+def exchange(service, device, authorization):
+    return service.enroll(device, authorization.enrollment_token)
+
+
+def test_response_agent_enrollment_is_atomic_single_use_and_secret_free(agent_world):
+    from app.response.agent_service import AgentAuthenticationFailed
+
+    service, device, admin, connect = agent_world
+    with connect() as connection:
+        previous = connection.execute(
+            "SELECT to_jsonb(d) FROM public.registered_devices d WHERE device_id=%s", (device,),
+        ).fetchone()
+    authorization = service.authorize_enrollment(device, admin)
+    issued = exchange(service, device, authorization)
+    assert service.authenticate(issued.credential, source_ip="192.0.2.1", device=device).is_authenticated()
+    with pytest.raises(AgentAuthenticationFailed):
+        exchange(service, device, authorization)
+    with connect() as connection:
+        records = connection.execute("""
+            SELECT to_jsonb(t), to_jsonb(c) FROM public.response_agent_enrollment_tokens t
+            JOIN public.response_agent_credentials c USING (enrollment_id)
+            WHERE t.device_id=%s
+        """, (device,)).fetchall()
+        audit = connection.execute("""
+            SELECT actor_user_id, event_type, details FROM public.auth_audit_logs
+            WHERE details->>'device_id'=%s AND event_type LIKE 'response_agent_%%'
+        """, (str(device),)).fetchall()
+        current = connection.execute(
+            "SELECT to_jsonb(d) FROM public.registered_devices d WHERE device_id=%s", (device,),
+        ).fetchone()
+    assert current == previous
+    assert len(records) == 1 and records[0][0]["status"] == "consumed" and records[0][1]["status"] == "active"
+    assert {item[1] for item in audit} == {
+        "response_agent_enrollment_authorized", "response_agent_enrollment_consumed", "response_agent_credential_issued",
+    }
+    assert all(item[0] == (admin.user_id if item[1].endswith("_authorized") else None) for item in audit)
+    assert all(item[2].get("authorized_by") == str(admin.user_id) for item in audit if item[0] is None)
+    if any(value in repr((records, audit)) for value in (issued.credential, authorization.enrollment_token)):
+        pytest.fail("plaintext Response Agent secret reached persistence")
+    if any(record["verifier"] in repr(audit) for record in records[0]):
+        pytest.fail("Response Agent verifier reached audit")
+
+
+@pytest.mark.parametrize("case", ["expired", "revoked", "cross-device", "inactive"])
+def test_response_agent_rejects_ineligible_exchange_in_postgres(agent_world, case):
+    from app.response.agent_service import AgentAuthenticationFailed
+
+    service, device, admin, connect = agent_world
+    token = service.authorize_enrollment(device, admin)
+    chosen_device = device
+    if case == "revoked":
+        service.revoke_enrollment(device, token.enrollment_id, admin)
+    with connect() as connection:
+        if case == "expired":
+            connection.execute("""
+                UPDATE public.response_agent_enrollment_tokens
+                SET issued_at=clock_timestamp()-interval '11 minutes', expires_at=clock_timestamp()-interval '2 minutes'
+                WHERE enrollment_id=%s
+            """, (token.enrollment_id,))
+        if case == "inactive":
+            connection.execute("UPDATE public.registered_devices SET status='disabled' WHERE device_id=%s", (device,))
+        if case == "cross-device":
+            chosen_device = uuid4()
+            connection.execute("""
+                INSERT INTO public.registered_devices (device_id, hostname, platform, status)
+                VALUES (%s, 'other synthetic', 'linux', 'active')
+            """, (chosen_device,))
+    with pytest.raises(AgentAuthenticationFailed):
+        exchange(service, chosen_device, token)
+    with connect() as connection:
+        assert connection.execute("""
+            SELECT count(*) FROM public.response_agent_credentials WHERE enrollment_id=%s
+        """, (token.enrollment_id,)).fetchone() == (0,)
+        assert connection.execute("""
+            SELECT consumed_at FROM public.response_agent_enrollment_tokens WHERE enrollment_id=%s
+        """, (token.enrollment_id,)).fetchone() == (None,)
+
+
+def test_concurrent_agent_exchange_allows_only_one_winner(agent_world):
+    from app.response.agent_service import AgentAuthenticationFailed, EnrolledAgent
+
+    service, device, admin, connect = agent_world
+    token = service.authorize_enrollment(device, admin)
+
+    def attempt():
+        try:
+            return exchange(service, device, token)
+        except AgentAuthenticationFailed as failure:
+            return failure
+
+    outcomes = race(attempt, attempt)
+    assert sum(isinstance(outcome, EnrolledAgent) for outcome in outcomes) == 1
+    assert sum(isinstance(outcome, AgentAuthenticationFailed) for outcome in outcomes) == 1
+    with connect() as connection:
+        assert connection.execute("""
+            SELECT count(*) FROM public.response_agent_credentials WHERE device_id=%s AND status='active'
+        """, (device,)).fetchone() == (1,)
+
+
+def test_replacement_and_revocation_cannot_create_two_active_credentials(agent_world):
+    from app.response.agent_service import AgentAuthenticationFailed
+
+    service, device, admin, connect = agent_world
+    old = exchange(service, device, service.authorize_enrollment(device, admin))
+    token = service.authorize_enrollment(device, admin, replaces=old.credential_id)
+    assert service.authenticate(old.credential, source_ip=None).credential_id == old.credential_id
+
+    def replace_now():
+        try:
+            return exchange(service, device, token)
+        except AgentAuthenticationFailed as failure:
+            return failure
+
+    replacement, revocation = race(replace_now, lambda: service.revoke_credential(device, old.credential_id, admin))
+    with pytest.raises(AgentAuthenticationFailed):
+        service.authenticate(old.credential, source_ip=None)
+    with connect() as connection:
+        active = connection.execute("""
+            SELECT credential_id FROM public.response_agent_credentials WHERE device_id=%s AND status='active'
+        """, (device,)).fetchall()
+    if isinstance(replacement, AgentAuthenticationFailed):
+        assert revocation is None and active == []
+        with pytest.raises(AgentAuthenticationFailed):
+            exchange(service, device, token)
+    else:
+        assert isinstance(revocation, ResponseConflict) and active == [(replacement.credential_id,)]
+        assert service.authenticate(replacement.credential, source_ip=None).credential_id == replacement.credential_id
+
+
+@pytest.mark.parametrize("failure_table,check", [
+    ("response_agent_credentials", "status <> 'active'"),
+    ("auth_audit_logs", "event_type <> 'response_agent_credential_issued'"),
+])
+def test_agent_rotation_rolls_back_on_issue_or_audit_failure(agent_world, failure_table, check):
+    from psycopg import sql
+
+    service, device, admin, connect = agent_world
+    old = exchange(service, device, service.authorize_enrollment(device, admin))
+    token = service.authorize_enrollment(device, admin, replaces=old.credential_id)
+    with connect() as connection:
+        connection.execute(sql.SQL("""
+            ALTER TABLE public.{} ADD CONSTRAINT synthetic_agent_failure CHECK ({}) NOT VALID
+        """).format(sql.Identifier(failure_table), sql.SQL(check)))
+    try:
+        with pytest.raises(ResponseStorageError):
+            exchange(service, device, token)
+        with connect() as connection:
+            assert connection.execute("""
+                SELECT status FROM public.response_agent_enrollment_tokens WHERE enrollment_id=%s
+            """, (token.enrollment_id,)).fetchone() == ("pending",)
+            assert connection.execute("""
+                SELECT credential_id FROM public.response_agent_credentials WHERE device_id=%s AND status='active'
+            """, (device,)).fetchall() == [(old.credential_id,)]
+            assert connection.execute("""
+                SELECT count(*) FROM public.auth_audit_logs
+                WHERE details->>'enrollment_id'=%s AND event_type IN (
+                    'response_agent_credential_superseded','response_agent_enrollment_consumed','response_agent_credential_issued'
+                )
+            """, (str(token.enrollment_id),)).fetchone() == (0,)
+    finally:
+        with connect() as connection:
+            connection.execute(sql.SQL("""
+                ALTER TABLE public.{} DROP CONSTRAINT synthetic_agent_failure
+            """).format(sql.Identifier(failure_table)))
+    assert exchange(service, device, token).credential_id != old.credential_id
+
+
+def test_response_agent_schema_rejects_cross_device_binding_and_second_active_row(agent_world):
+    service, device, admin, connect = agent_world
+    first = exchange(service, device, service.authorize_enrollment(device, admin))
+    replacement = service.authorize_enrollment(device, admin, replaces=first.credential_id)
+    with connect() as connection:
+        second_device = uuid4()
+        connection.execute("""
+            INSERT INTO public.registered_devices (device_id, hostname, platform, status)
+            VALUES (%s,'second synthetic','linux','active')
+        """, (second_device,))
+        for target, error in [(device, psycopg.errors.UniqueViolation),
+                              (second_device, psycopg.errors.ForeignKeyViolation)]:
+            with pytest.raises(error), connection.transaction():
+                connection.execute("""
+                    INSERT INTO public.response_agent_credentials
+                        (credential_id,device_id,enrollment_id,verifier,issued_at)
+                    VALUES (%s,%s,%s,%s,clock_timestamp())
+                """, (uuid4(), target, replacement.enrollment_id, "0" * 64))
+        with pytest.raises(psycopg.errors.CheckViolation), connection.transaction():
+            connection.execute("""
+                UPDATE public.response_agent_enrollment_tokens SET status='consumed' WHERE enrollment_id=%s
+            """, (replacement.enrollment_id,))
+
+
+@pytest.mark.parametrize("case", ["unknown", "wrong-secret", "other-device"])
+def test_invalid_enrollment_does_not_wait_for_exclusive_device_lock(agent_world, case):
+    from app.response.agent_secrets import ENROLLMENT_PREFIX, generate_agent_secret
+    from app.response.agent_service import AgentAuthenticationFailed
+
+    service, device, admin, connect = agent_world
+    authorization = service.authorize_enrollment(device, admin)
+    token = authorization.enrollment_token
+    if case == "unknown":
+        _, token = generate_agent_secret(ENROLLMENT_PREFIX)
+    elif case == "wrong-secret":
+        prefix, _, secret = token.rpartition(".")
+        token = prefix + "." + ("B" if secret[0] == "A" else "A") + secret[1:]
+    else:
+        device = uuid4()
+        with connect() as connection:
+            connection.execute("""
+                INSERT INTO public.registered_devices (device_id, hostname, platform, status)
+                VALUES (%s, 'synthetic lock target', 'linux', 'active')
+            """, (device,))
+    with connect() as blocker:
+        blocker.execute("SELECT FROM public.registered_devices WHERE device_id=%s FOR UPDATE", (device,))
+        with pytest.raises(AgentAuthenticationFailed):
+            service.enroll(device, token)
+
+
+def test_metadata_update_does_not_wait_for_invalid_enrollment(agent_world, monkeypatch):
+    from app.response.agent_persistence import AgentRepository
+    from app.response.agent_service import AgentAuthenticationFailed
+
+    service, device, admin, connect = agent_world
+    authorization = service.authorize_enrollment(device, admin)
+    prefix, _, secret = authorization.enrollment_token.rpartition(".")
+    wrong_token = prefix + "." + ("B" if secret[0] == "A" else "A") + secret[1:]
+    read, release = Event(), Event()
+    original = AgentRepository.enrollment
+
+    def pause_after_read(repo, *args, **kwargs):
+        record = original(repo, *args, **kwargs)
+        read.set()
+        assert release.wait(timeout=8)
+        return record
+
+    monkeypatch.setattr(AgentRepository, "enrollment", pause_after_read)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        attempt = worker.submit(service.enroll, device, wrong_token)
+        try:
+            assert read.wait(timeout=8)
+            with connect() as connection:
+                connection.execute("SET LOCAL lock_timeout = '1s'")
+                assert connection.execute("""
+                    UPDATE public.registered_devices SET last_seen_at = clock_timestamp()
+                    WHERE device_id=%s RETURNING device_id
+                """, (device,)).fetchone() == (device,)
+        finally:
+            release.set()
+        with pytest.raises(AgentAuthenticationFailed):
+            attempt.result(timeout=10)
+
+
+@pytest.mark.parametrize("change", ["revoke", "consume", "expire", "disable"])
+def test_exchange_observes_committed_changes_after_preliminary_verification(agent_world, monkeypatch, change):
+    from app.response.agent_service import AgentAuthenticationFailed, ResponseAgentService
+
+    service, device, admin, connect = agent_world
+    authorization = service.authorize_enrollment(device, admin)
+    verified, release = Event(), Event()
+    main_thread = get_ident()
+    original = ResponseAgentService._verified_enrollment
+
+    def pause_after_precheck(*args, lock, **kwargs):
+        result = original(*args, lock=lock, **kwargs)
+        if not lock and get_ident() != main_thread:
+            verified.set()
+            assert release.wait(timeout=8)
+        return result
+
+    monkeypatch.setattr(ResponseAgentService, "_verified_enrollment", staticmethod(pause_after_precheck))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        attempt = worker.submit(exchange, service, device, authorization)
+        try:
+            assert verified.wait(timeout=8)
+            if change == "revoke":
+                service.revoke_enrollment(device, authorization.enrollment_id, admin)
+            elif change == "consume":
+                exchange(service, device, authorization)
+            else:
+                with connect() as connection:
+                    if change == "expire":
+                        connection.execute("""
+                            UPDATE public.response_agent_enrollment_tokens
+                            SET issued_at=clock_timestamp()-interval '11 minutes',
+                                expires_at=clock_timestamp()-interval '2 minutes'
+                            WHERE enrollment_id=%s
+                        """, (authorization.enrollment_id,))
+                    else:
+                        connection.execute("""
+                            UPDATE public.registered_devices SET status='disabled' WHERE device_id=%s
+                        """, (device,))
+        finally:
+            release.set()
+        with pytest.raises(AgentAuthenticationFailed):
+            attempt.result(timeout=10)
+    expected = int(change == "consume")
+    with connect() as connection:
+        assert connection.execute("""
+            SELECT count(*) FROM public.response_agent_credentials WHERE enrollment_id=%s
+        """, (authorization.enrollment_id,)).fetchone() == (expected,)
+        assert connection.execute("""
+            SELECT count(*) FROM public.auth_audit_logs
+            WHERE event_type='response_agent_credential_issued' AND details->>'enrollment_id'=%s
+        """, (str(authorization.enrollment_id),)).fetchone() == (expected,)
+
+
+@pytest.mark.parametrize("recommendation", [False, True])
+def test_agent_secrets_do_not_reach_postgres_response_actions(world, recommendation):
+    from app.response.agent_secrets import CREDENTIAL_PREFIX, ENROLLMENT_PREFIX, generate_agent_secret
+
+    service, request, admin, _, connect = world
+    for format_prefix in (CREDENTIAL_PREFIX, ENROLLMENT_PREFIX):
+        _, token = generate_agent_secret(format_prefix)
+        bad = replace(request, action_type="kill_process", duration_seconds=None, parameters={
+            "pid": 42, "started_at": datetime.now(timezone.utc).isoformat(), "executable": rf"C:\Tools\{token}\tool.exe",
+        })
+        with pytest.raises(ValueError, match="must not contain response agent secrets") as error:
+            if recommendation:
+                service.create_recommendation(bad, TRUSTED_RECOMMENDATION_PRODUCER,
+                                              attributed_operator_id=admin.user_id)
+            else:
+                service.create_manual(bad, admin)
+        assert token not in str(error.value)
+    with connect() as connection:
+        assert connection.execute("""
+            SELECT count(*) FROM public.response_actions WHERE device_id=%s
+        """, (request.device_id,)).fetchone() == (0,)

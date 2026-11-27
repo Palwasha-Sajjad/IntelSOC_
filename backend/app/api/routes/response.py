@@ -34,8 +34,11 @@ def _error(status: int, code: str, message: str, *, headers: dict[str, str] | No
 
 
 class ResponseRoute(APIRoute):
+    def _request_handler(self):
+        return super().get_route_handler()
+
     def get_route_handler(self):
-        handle = super().get_route_handler()
+        handle = self._request_handler()
 
         async def safe_handler(request: Request):
             try:

@@ -9,6 +9,7 @@ from pydantic import (
     StringConstraints, field_validator, model_validator,
 )
 
+from app.response.agent_secrets import contains_agent_secret
 from app.response.domain import ActionType, Actor, AuthorizationMode, ExecutionState, PARAMETER_MODELS
 from app.response.persistence import ResponseAction
 from app.response.policy import PolicySettings
@@ -101,6 +102,12 @@ class ActionView(BaseModel):
     @classmethod
     def from_action(cls, action: ResponseAction) -> "ActionView":
         fields = {key: getattr(action, key) for key in cls.model_fields if key != "parameters"}
+        if contains_agent_secret(action.target_key) or any(
+            isinstance(value, str) and contains_agent_secret(value) for value in action.parameters.values()
+        ):
+            # Withhold the target and parameters only in the outbound representation.
+            fields["target_key"] = "Sensitive target withheld"
+            return cls(**fields, parameters={})
         parameters = PARAMETER_MODELS[action.action_type].model_validate(action.parameters)
         return cls(**fields, parameters=parameters.model_dump())
 

@@ -14,6 +14,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from app.response.agent_secrets import contains_agent_secret
+
 
 class ActionType(StrEnum):
     BLOCK_IP = "block_ip"
@@ -139,7 +141,14 @@ def canonical_account(value: str) -> str:
 
 
 class ActionParameters(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def reject_agent_secrets(cls, value):
+        if isinstance(value, str) and contains_agent_secret(value):
+            raise ValueError("action parameters must not contain response agent secrets")
+        return value
 
 
 class IPParameters(ActionParameters):

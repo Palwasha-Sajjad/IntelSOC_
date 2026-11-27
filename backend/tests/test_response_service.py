@@ -10,6 +10,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 
+from app.response.agent_secrets import CREDENTIAL_PREFIX, ENROLLMENT_PREFIX, generate_agent_secret
 from app.response.authorization import RecommendationProducer, TRUSTED_RECOMMENDATION_PRODUCER
 from app.response.domain import ActionType, Actor, ExecutionState, ProtectedTargets
 from app.response.persistence import RegisteredDevice, ResponseAction, ResponseRepository
@@ -861,3 +862,50 @@ def test_recommendation_retry_preserves_original_evidence_when_source_changes(se
     setup.repo.insert_action.assert_called_once()
     setup.repo.alert_source_evidence.assert_called_once()
     setup.repo.append_audit.assert_called_once()
+
+
+@pytest.mark.parametrize("prefix", [CREDENTIAL_PREFIX, ENROLLMENT_PREFIX])
+@pytest.mark.parametrize("recommendation", [False, True])
+@pytest.mark.parametrize("target", ["executable", "domain", "account", "profile", "nested"])
+def test_agent_secrets_are_rejected_before_action_fingerprinting(setup, monkeypatch, prefix, recommendation, target):
+    _, token = generate_agent_secret(prefix)
+    if target in {"executable", "nested"}:
+        action_type = "kill_process"
+        executable = rf"C:\Tools\{token}\tool.exe"
+        parameters = {"pid": 42, "started_at": NOW.isoformat(),
+                      "executable": executable if target == "executable" else {"path": executable}}
+    elif target == "domain":
+        action_type, parameters = "sinkhole_domain", {"profile": "dns", "domain": f"{token}.example.invalid"}
+    elif target == "account":
+        action_type, parameters = "lock_user", {"restriction": "disabled", "account_id": token}
+    else:
+        action_type, parameters = "scan_endpoint", {"profile": token}
+    duration = 300 if target in {"domain", "account"} else None
+    request = replace(setup.request, action_type=action_type, parameters=parameters, duration_seconds=duration,
+                      incident_id=uuid4(), alert_id=uuid4())
+    fingerprint = Mock(side_effect=AssertionError("fingerprint was calculated"))
+    monkeypatch.setattr(setup.service, "_request_digest", fingerprint)
+    message = "valid string" if target == "nested" else "must not contain response agent secrets"
+    with pytest.raises(ValueError, match=message) as error:
+        if recommendation:
+            setup.service.create_recommendation(
+                request, TRUSTED_RECOMMENDATION_PRODUCER, attributed_operator_id=setup.principal.user_id,
+            )
+        else:
+            setup.service.create_manual(request, setup.principal)
+    assert token not in str(error.value)
+    fingerprint.assert_not_called()
+    assert not setup.repo.method_calls
+
+
+@pytest.mark.parametrize("action_type,parameters,duration,canonical", [
+    ("kill_process", {"pid": 42, "started_at": NOW.isoformat(),
+                      "executable": r"C:\Tools\isra1.helper.exe"}, None, r"C:\Tools\isra1.helper.exe"),
+    ("sinkhole_domain", {"profile": "standard", "domain": "isre1.example.invalid"}, 300, "isre1.example.invalid"),
+    ("lock_user", {"restriction": "disabled", "account_id": "S-1-5-21-1234"}, 300, "S-1-5-21-1234"),
+    ("block_ip", {"ip": "8.8.8.8"}, 300, "8.8.8.8"),
+])
+def test_legitimate_action_targets_are_unchanged(setup, action_type, parameters, duration, canonical):
+    request = replace(setup.request, action_type=action_type, parameters=parameters, duration_seconds=duration)
+    result = setup.service.create_manual(request, setup.principal)
+    assert canonical in result.parameters.values()

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -11,7 +12,8 @@ from app.api import rbac
 from app.api.routes import response as routes
 from app.api.routes.auth import SESSION_COOKIE
 from app.main import app
-from app.response.domain import ExecutionState
+from app.response.agent_secrets import CREDENTIAL_PREFIX, ENROLLMENT_PREFIX, generate_agent_secret
+from app.response.domain import ActionType, ExecutionState
 from app.response.persistence import RegisteredDevice
 from app.response.service import ResponseStorageError
 from app.services import auth_rate_limit_service as rate_limit
@@ -335,7 +337,8 @@ def test_safe_error_and_router_inventory(api):
     assert result.status_code == 503 and "TEST-SECRET" not in result.text
     routes_in_app = {
         (method.upper(), path.removeprefix(BASE))
-        for path, methods in app.openapi()["paths"].items() if path.startswith(BASE + "/")
+        for path, methods in app.openapi()["paths"].items()
+        if path.startswith(BASE + "/") and not path.startswith((BASE + "/agent/", BASE + "/agent-admin/"))
         for method in methods
     }
     assert routes_in_app == {
@@ -372,3 +375,133 @@ def test_response_quota_uses_existing_atomic_script_and_separate_key(monkeypatch
     assert script is rate_limit.PROVISIONING_RATE_LIMIT_SCRIPT and count == 1
     assert name.startswith("intelsoc:response:mutation:operator:")
     assert args == [60, 30, 0, 0, 1]
+
+
+@pytest.mark.parametrize("prefix", [CREDENTIAL_PREFIX, ENROLLMENT_PREFIX])
+def test_agent_secret_in_action_parameters_has_no_error_or_projection_echo(api, prefix):
+    _, token = generate_agent_secret(prefix)
+    parameters = {"pid": 42, "started_at": NOW.isoformat(), "executable": rf"C:\Tools\{token}\tool.exe"}
+    rejected = api.create(action_type="kill_process", parameters=parameters)
+    assert rejected.status_code == 422 and rejected.headers["Cache-Control"] == "no-store"
+    assert token not in rejected.text
+    api.repo.insert_action.assert_not_called()
+    assert api.send("GET", "/actions").json() == []
+
+    safe = api.create()
+    assert safe.status_code == 200
+    action_id = safe.json()["action_id"]
+    stored_id = next(iter(api.actions))
+    api.actions[stored_id] = replace(api.actions[stored_id], action_type=ActionType.KILL_PROCESS, parameters=parameters)
+    detail = api.send("GET", "/actions/" + action_id)
+    listing = api.send("GET", "/actions")
+    assert detail.status_code == listing.status_code == 200
+    assert token not in detail.text and token not in listing.text
+    assert listing.json() == [detail.json()]
+    assert detail.json() == {
+        **safe.json(), "action_type": "kill_process", "target_key": "Sensitive target withheld", "parameters": {},
+    }
+    assert api.actions[stored_id].parameters == parameters
+
+
+
+def affected_action(api, prefix, key, *, target_only=False):
+    created = api.send("POST", "/actions", key=key, json=api.payload)
+    assert created.status_code == 200
+    action = next(row for row in api.actions.values() if str(row.action_id) == created.json()["action_id"])
+    _, secret = generate_agent_secret(prefix)
+    path = r"C:\Tools\tool.exe" if target_only else rf"C:\Tools\{secret}\tool.exe"
+    target_key = f"historical:{secret}" if target_only else action.target_key
+    action = replace(action, action_type=ActionType.KILL_PROCESS, target_key=target_key, parameters={
+        "pid": 42, "started_at": NOW.isoformat(), "executable": path,
+    })
+    api.actions[action.action_id] = action
+    return action, secret
+
+
+@pytest.mark.parametrize("two_affected", [False, True])
+def test_safe_projection_preserves_mixed_action_pages_and_pagination(api, two_affected):
+    first = api.create()
+    assert first.status_code == 200
+    affected, secret = affected_action(api, CREDENTIAL_PREFIX, "historical-credential")
+    second = api.send("POST", "/actions", key="normal-neighbor", json=api.payload)
+    assert second.status_code == 200
+    sensitive = [(affected, secret)]
+    if two_affected:
+        sensitive.append(affected_action(api, ENROLLMENT_PREFIX, "historical-token", target_only=True))
+    stored_before, fingerprints_before = api.actions.copy(), api.keys.copy()
+
+    page = api.send("GET", "/actions", params={"limit": 3, "offset": 0})
+    assert page.status_code == 200
+    head = page.json()
+    assert len(head) == 3 and head[0] == first.json() and head[2] == second.json()
+    next_page = api.send("GET", "/actions", params={"limit": 3, "offset": 3})
+    assert next_page.status_code == 200 and len(next_page.json()) == int(two_affected)
+    rows = {row["action_id"]: row for row in head + next_page.json()}
+    assert len(rows) == 2 + len(sensitive)
+    combined = api.send("GET", "/actions", params={"limit": 10})
+    assert combined.status_code == 200
+    assert combined.json() == head + next_page.json()
+    for action, value in sensitive:
+        row = rows[str(action.action_id)]
+        assert (row["target_key"], row["parameters"]) == ("Sensitive target withheld", {})
+        assert row["action_type"] == "kill_process" and row["execution_state"] == "PENDING_APPROVAL"
+        assert value not in page.text and value not in next_page.text and value not in combined.text
+    assert api.actions == stored_before and api.keys == fingerprints_before
+
+
+@pytest.mark.parametrize("operation,role,own,expected,state", [
+    ("cancel", "analyst", True, 200, ExecutionState.CANCELLED),
+    ("cancel", "analyst", False, 403, ExecutionState.PENDING_APPROVAL),
+    ("reject", "administrator", False, 200, ExecutionState.REJECTED),
+    ("approve", "administrator", False, 403, ExecutionState.PENDING_APPROVAL),
+])
+def test_affected_action_mutation_reports_actual_outcome(api, caplog, operation, role, own, expected, state):
+    action, secret = affected_action(api, ENROLLMENT_PREFIX, "affected")
+    fingerprints = api.keys.copy()
+    api.repo.reset_mock()
+    api.user["role"] = role
+    if not own:
+        api.user["user_id"] = uuid4()
+    result = api.send("POST", f"/actions/{action.action_id}/{operation}", json={"reason": "Containment review"})
+    assert result.status_code == expected
+    stored = api.actions[action.action_id]
+    assert stored.execution_state is state
+    assert stored.parameters == action.parameters and stored.target_key == action.target_key
+    assert api.keys == fingerprints
+    assert secret not in result.text and secret not in caplog.text
+    if expected == 200:
+        row = result.json()
+        assert row["execution_state"] == state.value and row["action_id"] == str(action.action_id)
+        assert (row["target_key"], row["parameters"]) == ("Sensitive target withheld", {})
+        api.repo.update_state.assert_called_once()
+        api.repo.append_audit.assert_called_once()
+        audit = api.repo.append_audit.call_args
+        assert audit.args[3] == state.value.lower()
+        assert secret not in repr(audit.kwargs)
+    else:
+        api.repo.update_state.assert_not_called()
+        api.repo.append_audit.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["write", "commit"])
+def test_affected_action_cancellation_storage_failure_is_not_success(api, setup, monkeypatch, failure):
+    action, secret = affected_action(api, CREDENTIAL_PREFIX, "affected")
+    api.repo.reset_mock()
+    if failure == "write":
+        api.repo.update_state.side_effect = ResponseStorageError("synthetic write failure")
+    else:
+        original = setup.service._transaction
+
+        @contextmanager
+        def fail_commit():
+            with original() as db:
+                yield db
+                api.actions[action.action_id] = action
+                raise ResponseStorageError("synthetic commit failure")
+
+        monkeypatch.setattr(setup.service, "_transaction", fail_commit)
+    result = api.send("POST", f"/actions/{action.action_id}/cancel", json={"reason": "Containment review"})
+    assert result.status_code == 503 and secret not in result.text
+    assert api.actions[action.action_id] == action
+    api.repo.update_state.assert_called_once()
+    assert api.repo.append_audit.call_count == int(failure == "commit")

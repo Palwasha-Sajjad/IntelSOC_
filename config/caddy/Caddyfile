@@ -14,6 +14,17 @@ https://{$INTELSOC_GATEWAY_HOST}:8445 {
 		reverse_proxy 127.0.0.1:8000
 	}
 
+	@response_agent_enroll {
+		method POST
+		path /api/v1/response/agent/enroll
+	}
+	handle @response_agent_enroll {
+		request_body {
+			max_size 2KB
+		}
+		reverse_proxy 127.0.0.1:8000
+	}
+
 	handle /api/v1/health {
 		reverse_proxy 127.0.0.1:8000
 	}
@@ -134,6 +145,33 @@ https://localhost:8443 {
         request_body {
             max_size 32KB
         }
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    @response_agent_admin_read {
+        method GET
+        path_regexp agent_admin_read ^/api/v1/response/agent-admin/devices/[0-9a-fA-F-]{36}$
+    }
+    handle @response_agent_admin_read {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    @response_agent_admin_issue {
+        method POST
+        path_regexp agent_admin_issue ^/api/v1/response/agent-admin/devices/[0-9a-fA-F-]{36}/enrollments$
+    }
+    handle @response_agent_admin_issue {
+        request_body {
+            max_size 2KB
+        }
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    @response_agent_admin_revoke {
+        method DELETE
+        path_regexp agent_admin_revoke ^/api/v1/response/agent-admin/devices/[0-9a-fA-F-]{36}/(enrollments|credentials)/[0-9a-fA-F-]{36}$
+    }
+    handle @response_agent_admin_revoke {
         reverse_proxy 127.0.0.1:8000
     }
 

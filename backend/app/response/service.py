@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
-from typing import Any, Iterator
+from typing import Any
 from uuid import UUID
 
 import psycopg
@@ -20,6 +20,7 @@ from psycopg import Connection, IsolationLevel, errors
 from psycopg.rows import dict_row
 
 from app.core.config import get_postgres_config
+from app.response.agent_secrets import contains_agent_secret
 from app.response.authorization import (
     OperatorPrincipal, RecommendationProducer, TRUSTED_RECOMMENDATION_PRODUCER,
 )
@@ -159,7 +160,7 @@ def _reason(value: str) -> str:
     # the stored reason has its surrounding whitespace trimmed.
     start = len(value) - len(content)
     line_start = max(value.rfind("\n", 0, start), value.rfind("\r", 0, start)) + 1
-    if _has_reason_credential(value[line_start:start] + reason):
+    if contains_agent_secret(reason) or _has_reason_credential(value[line_start:start] + reason):
         raise ValueError("the reason must not contain authentication credentials")
     return reason
 
@@ -176,6 +177,18 @@ def _page(limit: int, offset: int = 0) -> None:
         raise ValueError("limit must be 1 to 100 and offset must be 0 to 100000")
 
 
+@contextmanager
+def response_transaction(connect, repository=ResponseRepository):
+    try:
+        with connect() as connection:
+            # Observe the winning concurrent insert after a uniqueness wait.
+            connection.isolation_level = IsolationLevel.READ_COMMITTED
+            with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
+                yield connection, repository(cursor)
+    except psycopg.Error:
+        raise ResponseStorageError("response storage operation failed") from None
+
+
 class ResponseService:
     def __init__(
         self, *, protected_targets: ProtectedTargets = ProtectedTargets(),
@@ -186,16 +199,8 @@ class ResponseService:
         self._non_destructive_scan_profiles = frozenset(trusted_non_destructive_scan_profiles)
         self._connect = connect
 
-    @contextmanager
-    def _transaction(self) -> Iterator[tuple[Connection, ResponseRepository]]:
-        try:
-            with self._connect() as connection:
-                # A new statement must see the winning insert after a uniqueness wait.
-                connection.isolation_level = IsolationLevel.READ_COMMITTED
-                with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
-                    yield connection, ResponseRepository(cursor)
-        except psycopg.Error:
-            raise ResponseStorageError("response storage operation failed") from None
+    def _transaction(self):
+        return response_transaction(self._connect)
 
     @staticmethod
     def _operator(repo: ResponseRepository, principal: OperatorPrincipal) -> tuple[UUID, Actor]:

@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.response.agent_secrets import contains_agent_secret
 from app.response.domain import (
     ActionSpec, ActionType, AuthorizationMode, ExecutionState, Profile,
     ProtectedTargets, ROLLBACK_TYPES, canonical_account, canonical_domain,
@@ -86,7 +87,7 @@ class PolicySettings(PolicyModel):
     @classmethod
     def from_document(cls, data: object) -> "PolicySettings":
         encoded = json.dumps(data, allow_nan=False, ensure_ascii=True)
-        if len(encoded) > 16384 or "\x00" in encoded or "\\u0000" in encoded:
+        if len(encoded) > 16384 or "\x00" in encoded or "\\u0000" in encoded or contains_agent_secret(encoded):
             raise ValueError("invalid policy document")
         return cls.model_validate_json(encoded)
 
