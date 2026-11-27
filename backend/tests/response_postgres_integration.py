@@ -2123,3 +2123,296 @@ def test_postgres_freshness_failure_preserves_committed_issuance(execution_world
             with w.connect() as conn:
                 conn.execute("DROP TRIGGER synthetic_dispatch_commit_delay ON public.response_audit_logs")
                 conn.execute("DROP FUNCTION public.synthetic_dispatch_commit_delay()")
+
+
+
+def test_postgres_worker_bounded_discovery_and_authoritative_queueing(world):
+    from app.workers.response_worker import ResponseWorker, WorkerSettings, WorkLane
+
+    service, request, admin, _, connect = world
+    actions = [service.create_manual(replace(request, idempotency_key=f"worker-{index}"), admin,
+                                     directly_authorized=True) for index in range(3)]
+    invalid = actions[0]
+    with connect() as conn:
+        conn.execute("UPDATE public.response_approvals SET decision='rejected' WHERE action_id=%s", (invalid.action_id,))
+        for offset, action in enumerate(actions):
+            conn.execute("""
+                UPDATE public.response_actions SET execution_deadline=clock_timestamp()+(%s * interval '1 second')
+                WHERE action_id=%s
+            """, (20 + offset, action.action_id))
+    job = ResponseWorker(WorkerSettings(batch_size=1), connect=connect)
+    first, = job._discover(WorkLane.QUEUE)
+    assert first.action_id == actions[1].action_id
+    job.process_cycle()
+    second, = job._discover(WorkLane.QUEUE)
+    assert second.action_id == actions[2].action_id and first.position < second.position
+    job.process_cycle()
+    restarted = ResponseWorker(WorkerSettings(batch_size=100), connect=connect)
+    restarted.process_cycle()
+    for action in actions[1:]:
+        assert service.get_action(action.action_id, admin).execution_state is ExecutionState.QUEUED
+        assert action_events(connect, action.action_id)[1].count("queued") == 1
+    assert service.get_action(invalid.action_id, admin).execution_state is ExecutionState.APPROVED
+    assert "queued" not in action_events(connect, invalid.action_id)[1]
+
+
+def test_postgres_worker_defers_policy_denial_and_advances_past_the_record(world):
+    from app.response.policy import PolicySettings
+    from app.workers.response_worker import ResponseWorker, WorkerSettings, WorkLane
+
+    service, request, admin, _, connect = world
+    denied = service.create_manual(temporary_block(request), admin, directly_authorized=True)
+    allowed = service.create_manual(replace(request, idempotency_key="later"), admin, directly_authorized=True)
+    with connect() as conn:
+        for offset, action in enumerate((denied, allowed)):
+            conn.execute("""
+                UPDATE public.response_actions SET execution_deadline=clock_timestamp()+(%s * interval '1 second')
+                WHERE action_id=%s
+            """, (20 + offset, action.action_id))
+    previous = service.get_policy(admin)
+    restricted = PolicySettings.from_document(previous.settings.model_dump(mode="json") | {
+        "allowed_actions": ["scan_endpoint"], "analyst_allowed_actions": [],
+    })
+    updated = service.update_policy(admin, restricted, expected_revision=previous.revision, reason="Synthetic policy")
+    try:
+        job = ResponseWorker(WorkerSettings(batch_size=1), connect=connect)
+        assert job._discover(WorkLane.QUEUE)[0].action_id == denied.action_id
+        assert job.process_cycle().deferred >= 1
+        assert job._discover(WorkLane.QUEUE)[0].action_id == allowed.action_id
+        assert job.process_cycle().queued == 1
+        assert service.get_action(denied.action_id, admin).execution_state is ExecutionState.APPROVED
+        assert service.get_action(allowed.action_id, admin).execution_state is ExecutionState.QUEUED
+    finally:
+        service.update_policy(admin, previous.settings, expected_revision=updated.revision, reason="Restore fixture policy")
+
+
+def test_postgres_overlapping_worker_cycles_are_restart_safe(world, monkeypatch):
+    from app.workers.response_worker import ResponseWorker, WorkerSettings
+
+    service, request, admin, _, connect = world
+    action = service.create_manual(request, admin, directly_authorized=True)
+    jobs = [ResponseWorker(WorkerSettings(batch_size=100), connect=connect) for _ in range(2)]
+    ready = Barrier(2)
+
+    def sync_queue(queue):
+        def advance(identifier):
+            if identifier == action.action_id:
+                ready.wait(timeout=6)
+            return queue(identifier)
+        return advance
+
+    for job in jobs:
+        monkeypatch.setattr(job._service, "queue", sync_queue(job._service.queue))
+    results = race(*(job.process_cycle for job in jobs))
+    assert sum(result.deferred for result in results) >= 1
+    assert service.get_action(action.action_id, admin).execution_state is ExecutionState.QUEUED
+    assert action_events(connect, action.action_id)[1].count("queued") == 1
+    ResponseWorker(connect=connect).process_cycle()
+    assert action_events(connect, action.action_id)[1].count("queued") == 1
+
+
+def test_postgres_worker_expires_actions_and_reconciles_attempts(execution_world):
+    from app.workers.response_worker import ResponseWorker, WorkerSettings, WorkLane
+
+    w = execution_world
+    issued_reservation = w.reserve(lease_seconds=4)
+    wire = w.mark_issued()
+
+    def add_reserved(key):
+        approved = w.response.create_manual(replace(w.request, idempotency_key=key), w.admin, directly_authorized=True)
+        action = w.response.queue(approved.action_id)
+        identity = replace(w.identity, action_id=action.action_id, attempt_id=uuid4())
+        w.service.reserve(identity, lease_seconds=60)
+        return identity
+
+    expired_action = add_reserved("worker-action-expiry")
+    expired_lease = add_reserved("worker-lease-expiry")
+    with w.connect() as conn:
+        conn.execute("UPDATE public.response_actions SET execution_deadline=clock_timestamp() WHERE action_id=%s",
+                     (expired_action.action_id,))
+        conn.execute("UPDATE public.response_execution_attempts SET lease_expires_at=clock_timestamp() WHERE attempt_id=%s",
+                     (expired_lease.attempt_id,))
+        wait = conn.execute("SELECT extract(epoch FROM %s - clock_timestamp())",
+                            (issued_reservation.lease_expires_at,)).fetchone()[0]
+    if wait > 0:
+        sleep(float(wait) + 0.03)
+    job = ResponseWorker(WorkerSettings(batch_size=100), connect=w.connect)
+    job.process_cycle()
+    assert w.response.get_action(expired_action.action_id, w.admin).execution_state is ExecutionState.EXPIRED
+    assert w.response.get_action(expired_lease.action_id, w.admin).execution_state is ExecutionState.QUEUED
+    assert w.response.get_action(w.identity.action_id, w.admin).execution_state is ExecutionState.UNKNOWN
+    with w.connect() as conn:
+        for identity, state, outcome in (
+            (expired_action, "ABANDONED", "action_expired"),
+            (expired_lease, "ABANDONED", "lease_expired"),
+            (w.identity, "UNKNOWN", "lease_expired"),
+        ):
+            assert conn.execute("""
+                SELECT state, outcome_code FROM public.response_execution_attempts WHERE attempt_id=%s
+            """, (identity.attempt_id,)).fetchone() == (state, outcome)
+    from hashlib import sha256
+    assert w.authorization_row()[2] == sha256(wire).hexdigest()
+    assert w.identity.attempt_id not in [row.attempt_id for row in job._discover(WorkLane.LEASE_EXPIRY)]
+    with pytest.raises(ResponseConflict):
+        w.service.reserve(replace(w.identity, attempt_id=uuid4()), lease_seconds=60)
+    job.process_cycle()
+    for identity, event in (
+        (expired_action, "expired"), (expired_lease, "execution_reservation_expired"),
+        (w.identity, "execution_lease_uncertain"),
+    ):
+        assert action_events(w.connect, identity.action_id)[1].count(event) == 1
+
+
+def test_postgres_worker_contends_safely_with_cancellation_and_issuance(execution_world):
+    from app.workers.response_worker import ResponseWorker, WorkerSettings
+
+    w = execution_world
+    w.reserve()
+    with w.connect() as conn:
+        conn.execute("UPDATE public.response_execution_attempts SET lease_expires_at=clock_timestamp() WHERE attempt_id=%s",
+                     (w.identity.attempt_id,))
+    approved = w.response.create_manual(
+        replace(w.request, idempotency_key="worker-cancel"), w.admin, directly_authorized=True,
+    )
+    job = ResponseWorker(WorkerSettings(batch_size=100), connect=w.connect)
+    _, cancelled, issued = race(
+        job.process_cycle,
+        lambda: w.response.cancel(approved.action_id, w.admin, reason="Synthetic cancel"),
+        w.mark_issued,
+    )
+    assert cancelled.execution_state is ExecutionState.CANCELLED
+    assert isinstance(issued, ResponseConflict)
+    assert w.attempt_row() == ("ABANDONED", "lease_expired") and w.authorization_row() == (None, None, None)
+    events = action_events(w.connect, approved.action_id)[1]
+    assert events.count("cancelled") == 1 and events.count("queued") <= 1
+
+
+@pytest.mark.parametrize("lane", ["queue", "expiry", "lease"])
+def test_postgres_worker_rolls_back_failed_audit_and_continues(execution_world, lane):
+    from psycopg import sql
+
+    from app.workers.response_worker import ResponseWorker, WorkerSettings
+
+    w = execution_world
+    approved = w.response.create_manual(
+        replace(w.request, idempotency_key="worker-independent"), w.admin, directly_authorized=True,
+    )
+    if lane == "queue":
+        target = w.response.create_manual(
+            replace(w.request, idempotency_key="worker-fail"), w.admin, directly_authorized=True,
+        )
+        action_id, event, state = target.action_id, "queued", ExecutionState.APPROVED
+    else:
+        w.reserve()
+        action_id, state = w.identity.action_id, ExecutionState.QUEUED
+        event = "expired" if lane == "expiry" else "execution_reservation_expired"
+        with w.connect() as conn:
+            if lane == "expiry":
+                conn.execute("UPDATE public.response_actions SET execution_deadline=clock_timestamp() WHERE action_id=%s",
+                             (action_id,))
+            else:
+                conn.execute("""
+                    UPDATE public.response_execution_attempts SET lease_expires_at=clock_timestamp() WHERE attempt_id=%s
+                """, (w.identity.attempt_id,))
+    with w.connect() as conn:
+        conn.execute(sql.SQL("""
+            ALTER TABLE public.response_audit_logs ADD CONSTRAINT synthetic_worker_audit_failure
+            CHECK (action_id <> {} OR event_type <> {}) NOT VALID
+        """).format(sql.Literal(action_id), sql.Literal(event)))
+    try:
+        result = ResponseWorker(WorkerSettings(batch_size=100), connect=w.connect).process_cycle()
+        assert result.storage_failures >= 1
+        assert w.response.get_action(action_id, w.admin).execution_state is state
+        assert event not in action_events(w.connect, action_id)[1]
+        assert w.response.get_action(approved.action_id, w.admin).execution_state is ExecutionState.QUEUED
+        if lane != "queue":
+            assert w.attempt_row() == ("RESERVED", None)
+    finally:
+        with w.connect() as conn:
+            conn.execute("ALTER TABLE public.response_audit_logs DROP CONSTRAINT synthetic_worker_audit_failure")
+
+    ResponseWorker(WorkerSettings(batch_size=100), connect=w.connect).process_cycle()
+    assert action_events(w.connect, action_id)[1].count(event) == 1
+    if lane != "queue":
+        assert w.attempt_row() == ("ABANDONED", "action_expired" if lane == "expiry" else "lease_expired")
+
+
+
+def test_postgres_worker_finishes_full_sweep_and_recovers_failed_expiry(world, monkeypatch):
+    from psycopg import sql
+
+    from app.workers import response_worker as worker
+
+    service, request, admin, _, connect = world
+
+    def new_pending(key):
+        return service.create_manual(replace(request, idempotency_key=key), admin).action_id
+
+    initial = sorted(new_pending(f"sweep-existing-{index}") for index in range(13))
+    failed = initial[0]
+    with connect() as conn:
+        # All original candidates share a deadline and must paginate by UUID.
+        conn.execute("""
+            UPDATE public.response_actions
+            SET created_at='2000-01-01T00:00:00Z', execution_deadline='2000-01-02T00:00:00Z'
+            WHERE action_id=ANY(%s)
+        """, (initial,))
+        conn.execute(sql.SQL("""
+            ALTER TABLE public.response_audit_logs ADD CONSTRAINT synthetic_worker_sweep_failure
+            CHECK (action_id <> {} OR event_type <> 'expired') NOT VALID
+        """).format(sql.Literal(failed)))
+
+    opened = []
+    def injected():
+        conn = connect()
+        opened.append(conn)
+        return conn
+
+    def prohibit_default(*args, **kwargs):
+        pytest.fail("worker unexpectedly used a built-in connection path")
+
+    monkeypatch.setattr(worker, "open_postgres", prohibit_default)
+    job = worker.ResponseWorker(worker.WorkerSettings(batch_size=1), connect=injected)
+    lane = worker.WorkLane.ACTION_EXPIRY
+    try:
+        result = job.process_cycle()
+        assert result.storage_failures == 1
+        assert len(opened) == 4 and all(conn.closed for conn in opened)
+        cutoff = job._cutoffs[lane]
+    finally:
+        with connect() as conn:
+            conn.execute("ALTER TABLE public.response_audit_logs DROP CONSTRAINT synthetic_worker_sweep_failure")
+
+    late = []
+    def add_arrival(index):
+        identifier = new_pending(f"sweep-arrival-{index}")
+        with connect() as conn:
+            conn.execute("""
+                UPDATE public.response_actions SET execution_deadline=clock_timestamp() WHERE action_id=%s
+            """, (identifier,))
+            created_at = conn.execute("""
+                SELECT created_at FROM public.response_actions WHERE action_id=%s
+            """, (identifier,)).fetchone()[0]
+            assert created_at >= cutoff
+        late.append(identifier)
+
+    for index, identifier in enumerate(initial[1:]):
+        add_arrival(index)
+        assert job.process_cycle().expired_actions == 1
+        assert job._positions[lane][1] == identifier and job._cutoffs[lane] == cutoff
+    assert service.get_action(failed, admin).execution_state is ExecutionState.PENDING_APPROVAL
+    assert all(service.get_action(identifier, admin).execution_state is ExecutionState.PENDING_APPROVAL
+               for identifier in late)
+
+    # Sustained arrivals cannot keep the original sweep open after its finite workset.
+    for index in range(12, 24):
+        add_arrival(index)
+        job.process_cycle()
+        if service.get_action(failed, admin).execution_state is ExecutionState.EXPIRED:
+            break
+    assert service.get_action(failed, admin).execution_state is ExecutionState.EXPIRED
+    assert all(action_events(connect, identifier)[1].count("expired") == 1 for identifier in initial)
+    for _ in range(3):
+        job.process_cycle()
+    assert service.get_action(late[0], admin).execution_state is ExecutionState.EXPIRED
+    assert all(conn.closed for conn in opened)

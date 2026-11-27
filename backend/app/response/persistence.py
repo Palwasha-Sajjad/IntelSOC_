@@ -294,6 +294,14 @@ class ResponseRepository:
             raise RuntimeError("locked response state changed unexpectedly")
         return ResponseAction.from_row(row)
 
+    def execution_approval(self, action_id: UUID):
+        return self._one(
+            """
+            SELECT decision, actor_type, actor_user_id, decided_at, authorization_policy_revision
+            FROM public.response_approvals WHERE action_id=%s FOR SHARE
+            """, (action_id,),
+        )
+
     def insert_decision(
         self, action_id: UUID, approved: bool, actor_id: UUID, reason: str, now: datetime, *,
         actor: Actor, policy_revision: int,

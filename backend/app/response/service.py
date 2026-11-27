@@ -619,11 +619,69 @@ class ResponseService:
         except InvalidTransition:
             raise ResponseConflict("response action is not eligible for this transition") from None
 
+    @staticmethod
+    def _require_execution_approval(repo, action: ResponseAction) -> dict:
+        approval = repo.execution_approval(action.action_id)
+        if (approval is None or approval["decision"] != "approved"
+                or approval["actor_type"] not in {"administrator", "analyst"}
+                or approval["actor_user_id"] is None):
+            raise ResponseForbidden("persisted operator approval is required")
+
+        return approval
+
+    @staticmethod
+    def _require_approval_time(action: ResponseAction, approval: dict, now: datetime) -> None:
+        if not action.created_at <= approval["decided_at"] <= now:
+            raise ResponseForbidden("persisted operator approval time is invalid")
+
+    def _validate_execution_authority(
+        self, repo, action: ResponseAction, approval: dict, device: RegisteredDevice, policy: ResponsePolicy,
+    ) -> ActionSpec:
+        try:
+            spec = validate_action(action.device_id, action.action_type, action.authorization_mode,
+                                   action.parameters, duration_seconds=action.mitigation_duration_seconds)
+            self._validated_spec(policy, spec, device)
+            if spec.target_key != action.target_key or spec.parameters.model_dump() != action.parameters:
+                raise ValueError
+        except ValueError:
+            raise ResponseForbidden("response action violates the current execution policy") from None
+        if not repo.evidence_matches(action.device_id, action.incident_id, action.alert_id):
+            raise ResponseForbidden("response evidence does not match the target device")
+        analyst = approval["actor_type"] == "analyst"
+        if analyst and (
+            approval["authorization_policy_revision"] != policy.revision
+            or not policy.permits_analyst_review(
+                spec, device.criticality, ExecutionState.PENDING_APPROVAL, ExecutionState.APPROVED,
+                approval["actor_user_id"], action.requested_by, incident_id=action.incident_id,
+                alert_id=action.alert_id,
+                trusted_non_destructive_scan_profiles=self._non_destructive_scan_profiles,
+            )
+        ):
+            raise ResponseForbidden("delegated approval is outside the current execution policy")
+        if spec.action_type is ActionType.BLOCK_IP and (analyst or action.is_recommendation):
+            try:
+                _, source_ip = self._source_evidence(repo, spec, action.alert_id)
+                if source_ip != spec.parameters.ip:
+                    raise ValueError
+            except ValueError:
+                raise ResponseForbidden("response evidence does not establish the target IP") from None
+        return spec
+
     def queue(self, action_id: UUID | str) -> ResponseAction:
         with self._transaction() as (_, repo):
+            # Same order as reservation and dispatch for the locks shared with queueing.
+            policy = self._current_policy(repo)
             action = self._reviewable_action(repo, action_id)
+            self._validate_transition(action, ExecutionState.QUEUED, Actor.SERVICE, repo.now())
+            approval = self._require_execution_approval(repo, action)
+            try:
+                device = self._active_device(repo, action.device_id)
+            except ValueError:
+                raise ResponseForbidden("execution device is unavailable") from None
+            self._validate_execution_authority(repo, action, approval, device, policy)
             now = repo.now()
-            self._validate_transition(action, ExecutionState.QUEUED, Actor.SERVICE, now)
+            self._require_current_deadline(action, ExecutionState.QUEUED, now)
+            self._require_approval_time(action, approval, now)
             result = repo.update_state(action, ExecutionState.QUEUED, now)
             repo.append_audit(result, Actor.SERVICE, None, "queued", action.execution_state, now)
             return result
@@ -646,8 +704,17 @@ class ResponseService:
             cutoff = repo.now()
             expired = []
             for action in repo.lock_due(cutoff, limit):
-                self._validate_transition(action, ExecutionState.EXPIRED, Actor.RECONCILER, cutoff)
-                expired.append(self._stop_undelivered(
-                    repo, action, ExecutionState.EXPIRED, Actor.RECONCILER, None, cutoff,
-                ))
+                expired.append(self._expire_undelivered(repo, action, cutoff))
             return expired
+
+    def expire_action(self, action_id: UUID | str) -> ResponseAction:
+        """Expire one locked action so worker records can commit independently."""
+        with self._transaction() as (_, repo):
+            action = self._reviewable_action(repo, action_id)
+            return self._expire_undelivered(repo, action, repo.now())
+
+    def _expire_undelivered(self, repo, action: ResponseAction, now: datetime) -> ResponseAction:
+        if now < action.execution_deadline:
+            raise ResponseConflict("the execution deadline has not elapsed")
+        self._validate_transition(action, ExecutionState.EXPIRED, Actor.RECONCILER, now)
+        return self._stop_undelivered(repo, action, ExecutionState.EXPIRED, Actor.RECONCILER, None, now)

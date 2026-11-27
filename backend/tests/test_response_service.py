@@ -270,6 +270,13 @@ def test_queue_requires_approved_and_unexpired_action(setup, existing):
     with pytest.raises(ResponseConflict, match="deadline"):
         setup.service.queue(existing.action_id)
     setup.repo.get.return_value = approved
+    with pytest.raises(ResponseForbidden, match="approval"):
+        setup.repo.execution_approval.return_value = None
+        setup.service.queue(existing.action_id)
+    setup.repo.execution_approval.return_value = {
+        "decision": "approved", "actor_type": "administrator", "actor_user_id": uuid4(),
+        "decided_at": NOW, "authorization_policy_revision": 1,
+    }
     assert setup.service.queue(existing.action_id).execution_state is ExecutionState.QUEUED
 
 

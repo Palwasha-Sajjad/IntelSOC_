@@ -9,7 +9,7 @@ from uuid import UUID
 from app.response.agent_service import AgentPrincipal
 from app.response.agent_state import availability
 from app.response.domain import (
-    ActionType, Actor, ExecutionState, InvalidTransition, transition_execution, validate_action,
+    Actor, ExecutionState, InvalidTransition, transition_execution,
 )
 from app.response.execution_persistence import (
     AttemptIdentity, AttemptState, ExecutionAttempt, ExecutionRepository, OutcomeCode,
@@ -110,46 +110,13 @@ class ResponseExecutionService(ResponseService):
     def _eligibility(self, repo, action, identity, policy: ResponsePolicy) -> datetime:
         if action.execution_state is not ExecutionState.QUEUED or action.device_id != identity.device_id:
             raise ResponseConflict("response action is not eligible for reservation or issuance")
-        approval = repo.execution_approval(action.action_id)
-        if (approval is None or approval["decision"] != "approved"
-                or approval["actor_type"] not in {"administrator", "analyst"}
-                or approval["actor_user_id"] is None):
-            raise ResponseForbidden("persisted operator approval is required")
-
+        approval = self._require_execution_approval(repo, action)
         device = self._bound_device(repo, identity)
         ready = repo.execution_readiness(identity.device_id, identity.credential_id)
-        try:
-            spec = validate_action(action.device_id, action.action_type, action.authorization_mode,
-                                   action.parameters, duration_seconds=action.mitigation_duration_seconds)
-            self._validated_spec(policy, spec, device)
-            if spec.target_key != action.target_key or spec.parameters.model_dump() != action.parameters:
-                raise ValueError
-        except ValueError:
-            raise ResponseForbidden("response action violates the current execution policy") from None
-        if not repo.evidence_matches(action.device_id, action.incident_id, action.alert_id):
-            raise ResponseForbidden("response evidence does not match the target device")
-        analyst = approval["actor_type"] == "analyst"
-        if analyst and (
-            approval["authorization_policy_revision"] != policy.revision
-            or not policy.permits_analyst_review(
-                spec, device.criticality, ExecutionState.PENDING_APPROVAL, ExecutionState.APPROVED,
-                approval["actor_user_id"], action.requested_by, incident_id=action.incident_id,
-                alert_id=action.alert_id,
-                trusted_non_destructive_scan_profiles=self._non_destructive_scan_profiles,
-            )
-        ):
-            raise ResponseForbidden("delegated approval is outside the current execution policy")
-        if spec.action_type is ActionType.BLOCK_IP and (analyst or action.is_recommendation):
-            try:
-                _, source_ip = self._source_evidence(repo, spec, action.alert_id)
-                if source_ip != spec.parameters.ip:
-                    raise ValueError
-            except ValueError:
-                raise ResponseForbidden("response evidence does not establish the target IP") from None
+        spec = self._validate_execution_authority(repo, action, approval, device, policy)
         now = repo.now()
         self._require_current_deadline(action, ExecutionState.DISPATCHED, now)
-        if not action.created_at <= approval["decided_at"] <= now:
-            raise ResponseForbidden("persisted operator approval time is invalid")
+        self._require_approval_time(action, approval, now)
         if (ready is None or availability("active", "active", ready["last_heartbeat_at"], now) != "online"
                 or spec.action_type.value not in ready["reported_capabilities"]):
             raise ResponseConflict("current response agent is unavailable or incompatible")
