@@ -4,7 +4,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-import re
 from uuid import UUID
 
 from app.response.agent_service import AgentPrincipal
@@ -17,7 +16,6 @@ from app.response.execution_persistence import (
 )
 from app.response.policy import ResponsePolicy
 from app.response.service import ResponseConflict, ResponseForbidden, ResponseService, response_transaction
-from app.response.signed_actions import MAX_LIFETIME
 
 
 MAX_LEASE_SECONDS = 300
@@ -210,31 +208,6 @@ class ResponseExecutionService(ResponseService):
             repo.append_audit(action, Actor.SERVICE, None, "execution_lease_renewed", action.execution_state,
                               now, attempt_id=identity.attempt_id)
             return renewed
-
-    def record_authorization_issued(
-        self, identity: AttemptIdentity, *, authorization_digest: str, authorization_expires_at: datetime,
-    ) -> ExecutionAttempt:
-        """Record issuance once. Only a future trusted signing transaction may call this boundary."""
-        _require_identity(identity)
-        if (type(authorization_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", authorization_digest)
-                or not isinstance(authorization_expires_at, datetime) or authorization_expires_at.utcoffset() is None):
-            raise ValueError("invalid signed authorization metadata")
-        with self._transaction() as (_, repo):
-            policy = self._current_policy(repo)
-            action, attempt = self._lock_attempt(repo, identity)
-            if attempt.state is not AttemptState.RESERVED:
-                raise ResponseConflict("execution authorization can only be recorded once")
-            now = self._eligibility(repo, action, identity, policy)
-            self._require_live(attempt, now)
-            if not now < authorization_expires_at <= min(
-                action.execution_deadline, attempt.lease_expires_at, now + MAX_LIFETIME,
-            ):
-                raise ResponseConflict("execution authorization expiry exceeds its bounds")
-            return self._transition(
-                repo, action, attempt, ExecutionState.DISPATCHED, Actor.AGENT_GATEWAY, "execution_issued", now,
-                dispatched_at=now, authorization_digest=authorization_digest,
-                authorization_expires_at=authorization_expires_at,
-            )
 
     def acknowledge(self, identity: AttemptIdentity, principal: AgentPrincipal) -> ExecutionAttempt:
         """Record a start acknowledgement, without asserting an execution outcome."""

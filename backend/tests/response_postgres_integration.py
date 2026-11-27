@@ -184,7 +184,12 @@ def race(*operations):
         barrier.wait(timeout=10)
 
     def run(operation):
-        _race_context.observer = observe
+        def observe_first_transaction(identity):
+            # Dispatch may read the database clock again once issuance commits.
+            _race_context.observer = None
+            observe(identity)
+
+        _race_context.observer = observe_first_transaction
         try:
             return operation()
         except ResponseConflict as error:
@@ -1499,8 +1504,9 @@ def test_postgres_heartbeat_write_and_constraint_failures_leave_valid_state_inta
 def execution_world(world, agent_world):
     from types import SimpleNamespace
 
-    from app.response.execution import ResponseExecutionService
+    from app.response.dispatch import ResponseDispatchService
     from app.response.execution_persistence import AttemptIdentity
+    from test_response_execution import ephemeral_dispatch_key
 
     response, request, admin, _, connect = world
     agents, device, _, _ = agent_world
@@ -1515,22 +1521,26 @@ def execution_world(world, agent_world):
         key = (binding.identity, binding.authorization_digest, binding.outcome)
         return verified_fixtures.get(key)
 
-    service = ResponseExecutionService(connect=connect, outcome_verifier=verify_fixture)
+    signing_key, trusted_keys = ephemeral_dispatch_key()
+    service = ResponseDispatchService(connect=connect, outcome_verifier=verify_fixture, signing_key=signing_key)
     identity = AttemptIdentity(action.action_id, uuid4(), device, issued.credential_id, uuid4())
 
+    def authorization_row():
+        with connect() as conn:
+            return conn.execute("""
+                SELECT dispatched_at, authorization_expires_at, authorization_digest
+                FROM public.response_execution_attempts WHERE attempt_id=%s
+            """, (identity.attempt_id,)).fetchone()
+
     def proof(outcome):
-        verified_fixtures[(identity, "a" * 64, outcome)] = outcome
+        verified_fixtures[(identity, authorization_row()[2], outcome)] = outcome
         return service.verify_reported_outcome(identity, principal, outcome)
 
     def reserve(**kwargs):
         return service.reserve(identity, lease_seconds=kwargs.get("lease_seconds", 60))
 
-    def mark_issued(expiry=None):
-        with connect() as conn:
-            now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-        return service.record_authorization_issued(
-            identity, authorization_digest="a" * 64, authorization_expires_at=expiry or now + timedelta(seconds=30),
-        )
+    def mark_issued():
+        return service.dispatch(identity)
 
     def attempt_row():
         with connect() as conn:
@@ -1695,7 +1705,8 @@ def test_postgres_execution_expired_lease_distinguishes_issued_from_reserved(exe
     w = execution_world
     reservation = w.reserve(lease_seconds=4)
     if issued:
-        w.mark_issued(expiry=reservation.lease_expires_at)
+        w.mark_issued()
+        assert w.authorization_row()[1] == reservation.lease_expires_at
     with w.connect() as conn:
         remaining = conn.execute("SELECT extract(epoch FROM %s - clock_timestamp())",
                                  (reservation.lease_expires_at,)).fetchone()[0]
@@ -1708,6 +1719,8 @@ def test_postgres_execution_expired_lease_distinguishes_issued_from_reserved(exe
     if issued:
         with pytest.raises(ResponseConflict):
             w.service.reserve(alternate, lease_seconds=60)
+        with pytest.raises(ResponseConflict):
+            w.mark_issued()
     else:
         assert w.service.reserve(alternate, lease_seconds=60).identity == alternate
 
@@ -1752,7 +1765,7 @@ def test_postgres_agent_report_and_unbound_verification_cannot_finalize(executio
     w = execution_world
     outcome = OutcomeCode.POSTCONDITION_VERIFIED
     w.reserve()
-    issued = w.mark_issued()
+    w.mark_issued()
     started = w.service.acknowledge(w.identity, w.principal)
     with pytest.raises(TypeError):
         w.service.report_outcome(w.identity, w.principal, outcome, verified=True)
@@ -1773,9 +1786,7 @@ def test_postgres_agent_report_and_unbound_verification_cannot_finalize(executio
     other_action = w.response.queue(approved.action_id)
     other = AttemptIdentity(other_action.action_id, uuid4(), w.device, w.issued.credential_id, uuid4())
     w.service.reserve(other, lease_seconds=60)
-    w.service.record_authorization_issued(
-        other, authorization_digest="a" * 64, authorization_expires_at=issued.authorization_expires_at,
-    )
+    w.service.dispatch(other)
     w.service.acknowledge(other, w.principal)
     with pytest.raises(ResponseForbidden):
         w.service.finalize_outcome(other, w.principal, outcome, verification=proof)
@@ -1854,3 +1865,261 @@ def test_postgres_finalization_rolls_back_on_action_attempt_or_audit_failure(exe
             connection.execute(sql.SQL("ALTER TABLE public.{} DROP CONSTRAINT synthetic_finalization_failure")
                                .format(sql.Identifier(table)))
     assert w.service.finalize_outcome(w.identity, w.principal, outcome, verification=proof).state == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("bound", ["lease", "deadline"])
+def test_postgres_dispatch_commits_exact_signed_envelope(execution_world, bound):
+    from hashlib import sha256
+
+    from app.response.signed_actions import ActionAuthorizationError, verify_action_envelope
+
+    w = execution_world
+    if bound == "deadline":
+        with w.connect() as connection:
+            deadline = connection.execute("""
+                UPDATE public.response_actions SET execution_deadline=clock_timestamp()+interval '30 seconds'
+                WHERE action_id=%s RETURNING execution_deadline
+            """, (w.identity.action_id,)).fetchone()[0]
+    else:
+        deadline = w.action.execution_deadline
+
+    attempt = w.reserve(lease_seconds=120 if bound == "deadline" else 35)
+    with w.connect() as connection:
+        lower = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+    wire = w.mark_issued()
+    with w.connect() as connection:
+        upper = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+    verified = verify_action_envelope(
+        wire, trusted_keys=w.trusted_keys, expected_device_id=w.device, expected_credential_id=w.issued.credential_id,
+        now=upper, protected_targets=ProtectedTargets(),
+    )
+    with pytest.raises(ActionAuthorizationError):
+        verify_action_envelope(
+            wire, trusted_keys=w.trusted_keys, expected_device_id=w.device, expected_credential_id=uuid4(),
+            now=upper, protected_targets=ProtectedTargets(),
+        )
+    assert lower <= verified.issued_at <= upper
+    assert verified.expires_at == (attempt.lease_expires_at if bound == "lease" else deadline)
+    assert verified.execution_deadline == deadline
+    assert (verified.action_id, verified.attempt_id, verified.action.device_id, verified.credential_id) == (
+        w.identity.action_id, w.identity.attempt_id, w.device, w.issued.credential_id,
+    )
+    assert verified.action.parameters.model_dump() == w.action.parameters
+    assert verified.action.target_key == w.action.target_key
+    assert w.authorization_row() == (verified.issued_at, verified.expires_at, sha256(wire).hexdigest())
+    assert w.attempt_row() == ("DISPATCHED", None)
+    assert w.response.get_action(w.identity.action_id, w.admin).execution_state is ExecutionState.DISPATCHED
+    assert action_events(w.connect, w.identity.action_id)[1].count("execution_issued") == 1
+
+
+def test_postgres_concurrent_dispatch_issues_once_and_cannot_recover_envelope(execution_world):
+    from hashlib import sha256
+
+    w = execution_world
+    w.reserve()
+    results = race(w.mark_issued, w.mark_issued)
+    envelopes = [result for result in results if isinstance(result, bytes)]
+    assert len(envelopes) == 1 and sum(isinstance(result, ResponseConflict) for result in results) == 1
+    assert w.authorization_row()[2] == sha256(envelopes[0]).hexdigest()
+    with pytest.raises(ResponseConflict):
+        w.mark_issued()
+    assert w.attempt_row() == ("DISPATCHED", None)
+    assert action_events(w.connect, w.identity.action_id)[1].count("execution_issued") == 1
+
+
+def test_postgres_dispatch_and_cancellation_serialize(execution_world):
+    w = execution_world
+    w.reserve()
+    dispatched, cancelled = race(
+        w.mark_issued, lambda: w.response.cancel(w.identity.action_id, w.admin, reason="Synthetic cancellation"),
+    )
+    _, events = action_events(w.connect, w.identity.action_id)
+    state = w.response.get_action(w.identity.action_id, w.admin).execution_state
+    if isinstance(dispatched, bytes):
+        assert isinstance(cancelled, ResponseConflict)
+        assert state is ExecutionState.DISPATCHED and w.attempt_row() == ("DISPATCHED", None)
+        assert "cancelled" not in events and events.count("execution_issued") == 1
+    else:
+        assert isinstance(dispatched, ResponseConflict) and cancelled.execution_state is ExecutionState.CANCELLED
+        assert state is ExecutionState.CANCELLED and w.attempt_row() == ("ABANDONED", "action_cancelled")
+        assert w.authorization_row() == (None, None, None)
+        assert "execution_issued" not in events and events.count("cancelled") == 1
+
+
+@pytest.mark.parametrize("change", ["revoke", "replace", "disable", "stale_heartbeat", "incompatible"])
+def test_postgres_dispatch_rechecks_changed_readiness(execution_world, change):
+    w = execution_world
+    w.reserve()
+    if change == "revoke":
+        w.agents.revoke_credential(w.device, w.issued.credential_id, w.admin)
+    elif change == "replace":
+        exchange(w.agents, w.device, w.agents.authorize_enrollment(
+            w.device, w.admin, replaces=w.issued.credential_id,
+        ))
+    elif change == "disable":
+        with w.connect() as conn:
+            conn.execute("UPDATE public.registered_devices SET status='disabled' WHERE device_id=%s", (w.device,))
+    elif change == "stale_heartbeat":
+        with w.connect() as conn:
+            conn.execute("""
+                UPDATE public.response_agent_state
+                SET first_heartbeat_at = clock_timestamp()-interval '3 minutes',
+                    last_heartbeat_at = clock_timestamp()-interval '2 minutes'
+                WHERE device_id=%s
+            """, (w.device,))
+    else:
+        report = heartbeat_report("linux").model_copy(update={"reported_capabilities": ("block_ip",)})
+        w.agents.heartbeat(w.principal, report)
+    denial = ResponseConflict if change in {"stale_heartbeat", "incompatible"} else ResponseForbidden
+    with pytest.raises(denial):
+        w.mark_issued()
+    assert w.attempt_row() == ("RESERVED", None) and w.authorization_row() == (None, None, None)
+    assert "execution_issued" not in action_events(w.connect, w.identity.action_id)[1]
+
+
+def test_postgres_dispatch_rejects_stale_delegated_approval(execution_world):
+    w = execution_world
+    analyst = w.world[3]
+    policy = enable_delegated_policy(w.response, w.admin)
+    request = temporary_block(replace(w.request, idempotency_key="delegated-dispatch"))
+    action = w.response.create_manual(request, w.admin)
+    w.response.approve(action.action_id, analyst, reason="Synthetic approval")
+    w.response.queue(action.action_id)
+    identity = replace(w.identity, action_id=action.action_id, attempt_id=uuid4())
+    w.service.reserve(identity, lease_seconds=60)
+    w.response.update_policy(w.admin, policy.settings, expected_revision=policy.revision, reason="Synthetic revision")
+    with pytest.raises(ResponseForbidden, match="delegated approval"):
+        w.service.dispatch(identity)
+    assert w.response.get_action(identity.action_id, w.admin).execution_state is ExecutionState.QUEUED
+    assert "execution_issued" not in action_events(w.connect, identity.action_id)[1]
+
+
+def test_postgres_signing_failure_does_not_record_issuance(execution_world, monkeypatch):
+    from app.response import dispatch
+    from app.response.signed_actions import ActionAuthorizationError
+
+    w = execution_world
+    w.reserve()
+
+    def unavailable(*args, **kwargs):
+        raise ActionAuthorizationError("synthetic signing failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "_sign_action", unavailable)
+        with pytest.raises(ActionAuthorizationError, match="synthetic signing failure"):
+            w.mark_issued()
+    assert w.response.get_action(w.identity.action_id, w.admin).execution_state is ExecutionState.QUEUED
+    assert w.attempt_row() == ("RESERVED", None) and w.authorization_row() == (None, None, None)
+    assert "execution_issued" not in action_events(w.connect, w.identity.action_id)[1]
+    assert isinstance(w.mark_issued(), bytes)
+
+
+def test_postgres_dispatch_commit_failure_returns_no_envelope_and_rolls_back(execution_world):
+    w = execution_world
+    w.reserve()
+    with w.connect() as conn:
+        conn.execute("""
+            CREATE FUNCTION public.synthetic_dispatch_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING CONSTRAINT = 'synthetic_dispatch_commit_failure';
+            END
+            $$
+        """)
+        conn.execute("""
+            CREATE CONSTRAINT TRIGGER synthetic_dispatch_commit_failure
+            AFTER INSERT ON public.response_audit_logs DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.event_type = 'execution_issued')
+            EXECUTE FUNCTION public.synthetic_dispatch_commit_failure()
+        """)
+    envelopes = []
+    try:
+        with pytest.raises(ResponseStorageError) as failure:
+            envelopes.append(w.mark_issued())
+        underlying = failure.value.__context__
+        assert isinstance(underlying, psycopg.errors.CheckViolation)
+        assert underlying.diag.constraint_name == "synthetic_dispatch_commit_failure"
+        assert envelopes == []
+        assert w.response.get_action(w.identity.action_id, w.admin).execution_state is ExecutionState.QUEUED
+        assert w.attempt_row() == ("RESERVED", None) and w.authorization_row() == (None, None, None)
+        assert "execution_issued" not in action_events(w.connect, w.identity.action_id)[1]
+    finally:
+        with w.connect() as conn:
+            conn.execute("DROP TRIGGER synthetic_dispatch_commit_failure ON public.response_audit_logs")
+            conn.execute("DROP FUNCTION public.synthetic_dispatch_commit_failure()")
+    assert isinstance(w.mark_issued(), bytes)
+
+
+@pytest.mark.parametrize("failure", ["expiry_during_commit", "database_clock_read_failure"])
+def test_postgres_freshness_failure_preserves_committed_issuance(execution_world, monkeypatch, failure):
+    from hashlib import sha256
+
+    from app.response import dispatch
+    from app.response.execution_persistence import ExecutionRepository
+
+    w = execution_world
+    digests = []
+    sign = dispatch._sign_action
+
+    def observe_signature(*args, **kwargs):
+        wire = sign(*args, **kwargs)
+        digests.append(sha256(wire).hexdigest())
+        return wire
+
+    monkeypatch.setattr(dispatch, "_sign_action", observe_signature)
+    if failure == "expiry_during_commit":
+        with w.connect() as conn:
+            conn.execute("""
+                CREATE FUNCTION public.synthetic_dispatch_commit_delay() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_sleep(greatest(extract(epoch FROM authorization_expires_at - clock_timestamp()), 0)
+                                     + 0.02)
+                    FROM public.response_execution_attempts
+                    WHERE action_id = NEW.action_id AND state = 'DISPATCHED';
+                    RETURN NEW;
+                END
+                $$
+            """)
+            conn.execute("""
+                CREATE CONSTRAINT TRIGGER synthetic_dispatch_commit_delay
+                AFTER INSERT ON public.response_audit_logs DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW WHEN (NEW.event_type = 'execution_issued')
+                EXECUTE FUNCTION public.synthetic_dispatch_commit_delay()
+            """)
+    try:
+        reservation = w.reserve(lease_seconds=4 if failure == "expiry_during_commit" else 60)
+        if failure == "database_clock_read_failure":
+            original_now = ExecutionRepository.now
+            clock_reads = []
+
+            def fail_post_commit_read(repo):
+                clock_reads.append(len(clock_reads) + 1)
+                if len(clock_reads) == 3:
+                    repo.cursor.execute("SELECT 1 / 0")
+                return original_now(repo)
+
+            monkeypatch.setattr(ExecutionRepository, "now", fail_post_commit_read)
+        reason = "expired before return" if failure == "expiry_during_commit" else "freshness could not be established"
+        envelopes = []
+        with pytest.raises(dispatch.CommittedAuthorizationUnavailable, match=reason):
+            envelopes.append(w.mark_issued())
+        assert envelopes == [] and len(digests) == 1
+        assert w.response.get_action(w.identity.action_id, w.admin).execution_state is ExecutionState.DISPATCHED
+        assert w.attempt_row() == ("DISPATCHED", None)
+        issued_at, expiry, digest = w.authorization_row()
+        assert reservation.created_at <= issued_at < expiry == reservation.lease_expires_at
+        assert digest == digests[0]
+        assert action_events(w.connect, w.identity.action_id)[1].count("execution_issued") == 1
+
+        with pytest.raises(ResponseConflict, match="issued once"):
+            w.mark_issued()
+        assert len(digests) == 1
+        if failure == "expiry_during_commit":
+            unresolved = w.service.expire_lease(w.identity.action_id, w.identity.attempt_id)
+            assert unresolved.state == "UNKNOWN" and unresolved.authorization_digest == digest
+            with pytest.raises(ResponseConflict):
+                w.service.reserve(replace(w.identity, attempt_id=uuid4()), lease_seconds=60)
+    finally:
+        if failure == "expiry_during_commit":
+            with w.connect() as conn:
+                conn.execute("DROP TRIGGER synthetic_dispatch_commit_delay ON public.response_audit_logs")
+                conn.execute("DROP FUNCTION public.synthetic_dispatch_commit_delay()")

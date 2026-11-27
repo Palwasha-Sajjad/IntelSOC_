@@ -7,17 +7,27 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
 
+from app.response.action_signing_keys import ActionSigningKey, TrustedActionKeys, _encode_base64url
 from app.response.agent_service import AgentPrincipal
 from app.response.agent_secrets import CREDENTIAL_PREFIX, generate_agent_secret
 from app.response.domain import Actor, ExecutionState, ProtectedTargets
+from app.response.dispatch import ResponseDispatchService
 from app.response.execution import ResponseExecutionService, VerifiedOutcome
 from app.response.execution_persistence import AttemptIdentity, AttemptState, ExecutionAttempt, OutcomeCode
 from app.response.service import ResponseConflict, ResponseForbidden, ResponseStorageError
 
 from test_response_agent import agent
 from test_response_service import NOW, setup
+
+
+def ephemeral_dispatch_key():
+    private_key = Ed25519PrivateKey.generate()
+    public = _encode_base64url(private_key.public_key().public_bytes_raw())
+    signing_key = ActionSigningKey(_encode_base64url(private_key.private_bytes_raw()), public)
+    return signing_key, TrustedActionKeys({signing_key.key_id: public})
 
 
 @pytest.fixture
@@ -27,7 +37,8 @@ def execution(setup, agent, monkeypatch):
     approved = setup.service.create_manual(action_request, setup.principal, directly_authorized=True)
     queued = replace(approved, execution_state=ExecutionState.QUEUED)
     verifier = Mock(return_value=None)
-    service = ResponseExecutionService(outcome_verifier=verifier)
+    signing_key, trusted_keys = ephemeral_dispatch_key()
+    service = ResponseDispatchService(signing_key=signing_key, outcome_verifier=verifier)
     monkeypatch.setattr(service, "_transaction", setup.service._transaction)
     principal = agent.service.authenticate(agent.credential, source_ip=None)
     identity = AttemptIdentity(queued.action_id, uuid4(), agent.device, agent.credential_id, uuid4())
@@ -66,9 +77,9 @@ def execution(setup, agent, monkeypatch):
     def reserve(*, lease_seconds=45):
         return service.reserve(identity, lease_seconds=lease_seconds)
 
-    def issue(**adjust):
-        kwargs = {"authorization_digest": "a" * 64, "authorization_expires_at": NOW + timedelta(seconds=30)}
-        return service.record_authorization_issued(identity, **(kwargs | adjust))
+    def issue():
+        service.dispatch(identity)
+        return state.attempts[identity.attempt_id]
 
     def proof(outcome):
         verifier.return_value = outcome
@@ -272,8 +283,10 @@ def test_agent_identity_and_current_binding_rechecked_during_acknowledgement(exe
 def test_issuance_rechecks_readiness_deadline_and_expiry_bounds(execution):
     r = execution
     r.reserve()
+    r.state.action = replace(r.queued, execution_deadline=NOW)
     with pytest.raises(ResponseConflict):
-        r.issue(authorization_expires_at=NOW + timedelta(seconds=46))
+        r.issue()
+    r.state.action = r.queued
     r.repo.execution_readiness.return_value = None
     with pytest.raises(ResponseConflict):
         r.issue()
@@ -287,8 +300,8 @@ def test_result_metadata_rejects_unbounded_or_secret_strings(execution):
     with pytest.raises(ValueError) as caught:
         r.service.report_outcome(r.identity, r.principal, secret)
     assert secret not in str(caught.value)
-    with pytest.raises(ValueError) as caught:
-        r.issue(authorization_digest=secret)
+    with pytest.raises(TypeError) as caught:
+        r.service.dispatch(r.identity, authorization_digest=secret)
     assert secret not in str(caught.value)
     assert not r.repo.method_calls
 
