@@ -206,17 +206,19 @@ class AgentConfig:
         return ConnectionProfile(self.server_url, os.fspath(self.ca_file), self.connect_timeout, self.request_timeout)
 
     @classmethod
-    def from_environment(cls, values: Mapping[str, str]) -> "AgentConfig":
+    def from_environment(cls, values: Mapping[str, str], *, public_keys: Mapping[str, str] | None = None) -> "AgentConfig":
         prefix = "INTELSOC_RESPONSE_"
         try:
-            raw_keys = values[prefix + "TRUSTED_KEYS"]
-            if len(raw_keys) > 4096:
-                raise ValueError
+            if public_keys is None:
+                raw_keys = values[prefix + "TRUSTED_KEYS"]
+                if len(raw_keys) > 4096:
+                    raise ValueError
+                public_keys = json.loads(raw_keys, object_pairs_hook=_unique_object)
             return cls(
                 server_url=values[prefix + "URL"],
                 device_id=values[prefix + "DEVICE_ID"],
                 ca_file=values[prefix + "CA_FILE"],
-                public_keys=json.loads(raw_keys, object_pairs_hook=_unique_object),
+                public_keys=public_keys,
                 agent_version=values.get(prefix + "AGENT_VERSION", "0.1.0"),
                 protocol_version=int(values.get(prefix + "PROTOCOL_VERSION", "1")),
                 poll_interval=float(values.get(prefix + "POLL_INTERVAL", "5")),

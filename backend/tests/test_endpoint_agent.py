@@ -317,6 +317,12 @@ def test_default_cli_rejects_network_ca_before_drive_filesystem_or_tls(monkeypat
 def test_default_cli_loads_local_ca_without_http(tls, profile, credential, monkeypatch):
     config, _, _ = tls
     cli_environment(monkeypatch, profile | {"ca_file": config.ca_file}, credential)
+    manifest = Path(config.ca_file).with_name("trusted-keys.json")
+    raw = json.dumps(profile["public_keys"]).encode()
+    manifest.write_bytes(raw)
+    monkeypatch.setenv("INTELSOC_RESPONSE_TRUSTED_KEYS_FILE", str(manifest))
+    monkeypatch.setenv("INTELSOC_RESPONSE_TRUSTED_KEYS_SHA256", sha256(raw).hexdigest())
+    monkeypatch.setenv("INTELSOC_RESPONSE_TRUSTED_KEY_FINGERPRINTS", json.dumps(list(profile["public_keys"])))
     observed = intercept_http(monkeypatch, lambda _: pytest.fail("unexpected endpoint request"))
     assert agent_cli.main([]) == 0
     assert observed == []
