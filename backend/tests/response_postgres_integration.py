@@ -937,6 +937,113 @@ def operator_api(world, monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("change", "status"), [("revoke", 401), ("demote", 403)])
+def test_postgres_admin_attempt_reads_recheck_session_and_role(operator_api, change, status):
+    api = operator_api
+    action = api.service.create_manual(api.request, api.admin)
+    path = f"/actions/{action.action_id}/attempts"
+    query = {"action_id": str(action.action_id), "attempt_id": str(uuid4())}
+    assert api.send("admin", "GET", path).json() == []
+    assert api.send("admin", "GET", "/audit", params=query).status_code == 404
+    with api.connect() as conn:
+        if change == "revoke":
+            conn.execute("UPDATE public.auth_sessions SET revoked_at=now() WHERE user_id=%s", (api.admin.user_id,))
+        else:
+            conn.execute("UPDATE public.users SET role='analyst' WHERE user_id=%s", (api.admin.user_id,))
+    assert api.send("admin", "GET", path).status_code == status
+    assert api.send("admin", "GET", "/audit", params=query).status_code == status
+
+
+def test_postgres_admin_attempt_history_and_audit_are_bounded_correlated_reads(operator_api, execution_world):
+    from psycopg.types.json import Jsonb
+
+    from app.response.execution_persistence import OutcomeCode
+
+    api, w = operator_api, execution_world
+    action_id, attempt_id = w.action.action_id, w.identity.attempt_id
+    foreign = api.service.create_manual(replace(api.request, idempotency_key="separate-history"), api.admin).action_id
+    assert w.reserve()
+    w.mark_issued()
+    w.service.report_outcome(w.identity, w.principal, OutcomeCode.INCONCLUSIVE)
+
+    older_attempts = sorted((uuid4(), uuid4()), reverse=True)
+    tied_audits = sorted((uuid4(), uuid4()))
+    older = w.action.created_at - timedelta(seconds=10)
+    hidden = "synthetic-database-audit-content"
+    with api.connect() as conn:
+        for older_attempt in older_attempts:
+            conn.execute("""
+                INSERT INTO public.response_execution_attempts
+                    (attempt_id, action_id, device_id, credential_id, owner_id, state, created_at,
+                     updated_at, lease_started_at, lease_expires_at, completed_at, outcome_code)
+                VALUES (%s, %s, %s, %s, %s, 'ABANDONED', %s, %s, %s, %s, %s, 'lease_expired')
+            """, (older_attempt, action_id, w.device, w.issued.credential_id, uuid4(),
+                  older, older, older, older + timedelta(seconds=1), older))
+        for audit_id, audit_action, audit_attempt in (
+            (tied_audits[1], action_id, attempt_id),
+            (tied_audits[0], action_id, attempt_id),
+            (uuid4(), action_id, older_attempts[0]),
+            (uuid4(), foreign, attempt_id),
+        ):
+            conn.execute("""
+                INSERT INTO public.response_audit_logs
+                    (audit_id, action_id, actor_type, event_type, from_state, to_state, reason_code, metadata, created_at)
+                VALUES (%s, %s, 'service', 'execution_reserved', 'QUEUED', 'QUEUED', %s, %s, %s)
+            """, (audit_id, audit_action, hidden,
+                  Jsonb({"attempt_id": str(audit_attempt), "command_output": hidden, "reason": hidden}), older))
+
+    def snapshot():
+        with api.connect() as conn:
+            return (
+                conn.execute("SELECT to_jsonb(a) FROM public.response_actions a WHERE action_id=%s", (action_id,)).fetchall(),
+                conn.execute("""
+                    SELECT to_jsonb(t) FROM public.response_execution_attempts t
+                    WHERE action_id=%s ORDER BY attempt_id
+                """, (action_id,)).fetchall(),
+                conn.execute("""
+                    SELECT to_jsonb(l) FROM public.response_audit_logs l
+                    WHERE action_id IN (%s,%s) ORDER BY audit_id
+                """, (action_id, foreign)).fetchall(),
+            )
+
+    before = snapshot()
+    path = f"/actions/{action_id}/attempts"
+    pages = [api.send("admin", "GET", path, params={"limit": 1, "offset": offset}) for offset in range(4)]
+    assert all(page.status_code == 200 and len(page.json()) <= 1 for page in pages)
+    attempts = [record for page in pages for record in page.json()]
+    assert [a["attempt_id"] for a in attempts] == [str(value) for value in (attempt_id, *older_attempts)]
+    assert all(a["action_id"] == str(action_id) and a["device_id"] == str(w.device) for a in attempts)
+    current, *history = attempts
+    assert current["state"] == "UNKNOWN" and current["uncertainty_reason"] == "inconclusive"
+    assert current["dispatched_at"] and current["authorization_expires_at"]
+    assert current["acknowledged_at"] is None and current["completed_at"] is None
+    assert all(a["state"] == "ABANDONED" and a["uncertainty_reason"] is None for a in history)
+    assert api.send("admin", "GET", f"/actions/{foreign}/attempts").json() == []
+    assert api.send("analyst", "GET", path).status_code == 403
+
+    params = {"action_id": str(action_id), "attempt_id": str(attempt_id)}
+    filtered = api.send("admin", "GET", "/audit", params=params)
+    assert filtered.status_code == 200
+    events = filtered.json()["items"]
+    assert [event["audit_id"] for event in events[:2]] == [str(value) for value in tied_audits]
+    assert {event["event_type"] for event in events} == {"execution_reserved", "execution_issued", "execution_outcome"}
+    assert len(events) == 5 and all(event["action_id"] == str(action_id) for event in events)
+    assert any(event["to_state"] == "UNKNOWN" for event in events)
+    paged_audit = api.send("admin", "GET", "/audit", params=params | {"limit": 1, "offset": 1})
+    assert paged_audit.json()["items"] == events[1:2]
+    assert api.send("admin", "GET", "/audit", params=params | {"action_id": str(foreign)}).json() == {
+        "detail": {"code": "attempt_not_found", "message": "Response execution attempt not found"},
+    }
+    assert api.send("admin", "GET", "/audit", params=params | {"action_id": str(uuid4())}).json()["detail"]["code"] == (
+        "action_not_found"
+    )
+    assert api.send("analyst", "GET", "/audit", params=params).status_code == 403
+    for value in (hidden, w.issued.credential, str(w.issued.credential_id), str(w.identity.owner_id),
+                  w.authorization_row()[2], "8.8.8.8"):
+        assert all(value not in response.text for response in [*pages, filtered])
+    assert snapshot() == before
+
+
 def test_api_database_idempotency_and_authorized_decision(operator_api):
     api = operator_api
     first = api.send("analyst", "POST", "/actions", json=api.block)

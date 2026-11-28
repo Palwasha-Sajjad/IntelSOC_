@@ -128,7 +128,7 @@ https://localhost:8443 {
 
     @response_read {
         method GET
-        path_regexp response_read ^/api/v1/response/(actions(/[^/]+)?|policies|audit)$
+        path_regexp response_read ^/api/v1/response/(actions(/[^/]+)?|actions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attempts|policies|audit)$
     }
 
     handle @response_read {

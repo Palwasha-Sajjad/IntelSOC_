@@ -137,6 +137,40 @@ class ResponseRepository:
             values,
         ).fetchall()
 
+    def action_exists(self, action_id: UUID) -> bool:
+        return self._one("SELECT 1 FROM public.response_actions WHERE action_id = %s", (action_id,)) is not None
+
+    def attempt_history(self, action_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self.cursor.execute(
+            """
+            SELECT action_id, attempt_id, device_id, state,
+                   CASE WHEN state = 'UNKNOWN' THEN outcome_code END AS uncertainty_reason,
+                   created_at, updated_at, lease_started_at, lease_expires_at, dispatched_at,
+                   authorization_expires_at, acknowledged_at, completed_at
+            FROM public.response_execution_attempts
+            WHERE action_id = %s
+            ORDER BY created_at DESC, attempt_id DESC LIMIT %s OFFSET %s
+            """,
+            (action_id, limit, offset),
+        ).fetchall()
+
+    def attempt_exists(self, action_id: UUID, attempt_id: UUID) -> bool:
+        return self._one(
+            "SELECT 1 FROM public.response_execution_attempts WHERE action_id = %s AND attempt_id = %s",
+            (action_id, attempt_id),
+        ) is not None
+
+    def attempt_audit(self, action_id: UUID, attempt_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self.cursor.execute(
+            """
+            SELECT audit_id, action_id, actor_type, actor_user_id, event_type, from_state, to_state, created_at
+            FROM public.response_audit_logs
+            WHERE action_id = %s AND metadata ->> 'attempt_id' = %s
+            ORDER BY created_at, audit_id LIMIT %s OFFSET %s
+            """,
+            (action_id, str(attempt_id), limit, offset),
+        ).fetchall()
+
     def policy_audit(self, limit: int, offset: int) -> list[dict[str, Any]]:
         return self.cursor.execute(
             """

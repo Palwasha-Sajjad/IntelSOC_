@@ -241,6 +241,32 @@ def test_gateway_exposes_only_canonical_post_communication_routes():
     assert "@response_agent_communication" not in private
 
 
+def test_gateway_allows_attempt_history_only_on_private_get():
+    config = (Path(__file__).resolve().parents[2] / "config/caddy/Caddyfile").read_text(encoding="utf-8")
+    public, private = config.split("# Private IntelSOC dashboard gateway.")
+    pattern, = re.findall(
+        r"@response_read\s*\{\s*method GET\s+path_regexp response_read (\^.*\$)\s*\}", private,
+    )
+    assert re.search(r"handle @response_read\s*\{\s*reverse_proxy 127\.0\.0\.1:8000\s*\}", private)
+    assert re.search(r"https://localhost:8443\s*\{\s*bind 127\.0\.0\.1", private)
+    assert "response_read" not in public and "/attempts" not in public
+    for listener in (public, private):
+        assert re.search(r'handle\s*\{\s*respond "Not Found" 404\s*\}', listener)
+
+    base = "/api/v1/response"
+    action_id = "01234567-89ab-4cde-8fab-0123456789ab"
+    for path in (
+        "/actions", f"/actions/{action_id}", f"/actions/{action_id}/attempts",
+        f"/actions/{action_id.upper()}/attempts", "/policies", "/audit",
+    ):
+        assert re.fullmatch(pattern, base + path)
+    for path in (
+        "/actions/not-a-uuid/attempts", f"/actions/{action_id}/attempts/",
+        f"/actions/{action_id}/attempts/extra", f"/actions/{action_id}/approve", "/agent/poll",
+    ):
+        assert not re.fullmatch(pattern, base + path)
+
+
 @pytest.mark.parametrize("operation, expected", [("poll", (2400, 24)), ("ack", (1200, 60)), ("result", (1200, 60))])
 def test_agent_communication_quotas_use_separate_source_and_credential_keys(monkeypatch, operation, expected):
     redis_client = MagicMock()

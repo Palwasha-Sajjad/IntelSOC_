@@ -11,6 +11,7 @@ from pydantic import (
 
 from app.response.agent_secrets import contains_agent_secret
 from app.response.domain import ActionType, Actor, AuthorizationMode, ExecutionState, PARAMETER_MODELS
+from app.response.execution_persistence import AttemptState
 from app.response.persistence import ResponseAction
 from app.response.policy import PolicySettings
 
@@ -69,11 +70,14 @@ class ActionQuery(Page):
 class AuditQuery(Page):
     scope: Literal["actions", "policies"] = "actions"
     action_id: UUID | None = None
+    attempt_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_scope(self) -> "AuditQuery":
-        if self.scope == "policies" and self.action_id is not None:
-            raise ValueError("action_id is only supported for action audit")
+        if self.scope == "policies" and (self.action_id is not None or self.attempt_id is not None):
+            raise ValueError("identifiers are only supported for action audit")
+        if self.attempt_id is not None and self.action_id is None:
+            raise ValueError("attempt_id requires action_id")
         return self
 
 
@@ -110,6 +114,22 @@ class ActionView(BaseModel):
             return cls(**fields, parameters={})
         parameters = PARAMETER_MODELS[action.action_type].model_validate(action.parameters)
         return cls(**fields, parameters=parameters.model_dump())
+
+
+class AttemptView(BaseModel):
+    action_id: UUID
+    attempt_id: UUID
+    device_id: UUID
+    state: AttemptState
+    uncertainty_reason: Literal["inconclusive", "lease_expired"] | None
+    created_at: datetime
+    updated_at: datetime
+    lease_started_at: datetime
+    lease_expires_at: datetime
+    dispatched_at: datetime | None
+    authorization_expires_at: datetime | None
+    acknowledged_at: datetime | None
+    completed_at: datetime | None
 
 
 class PolicyView(BaseModel):

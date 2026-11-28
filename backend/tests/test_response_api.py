@@ -76,6 +76,7 @@ def api(monkeypatch, setup):
     repo.insert_action.side_effect = insert
     repo.find_by_key.side_effect = find_key
     repo.get.side_effect = lambda action_id, **_: actions.get(action_id)
+    repo.action_exists.side_effect = actions.__contains__
     repo.update_state.side_effect = update
     repo.list.side_effect = listing
     monkeypatch.setenv("INTELSOC_DASHBOARD_ORIGIN", ORIGIN)
@@ -104,7 +105,8 @@ def test_viewer_denied_on_all_response_endpoints_and_monitoring_still_available(
 
     api.user["role"] = "viewer"
     paths = [
-        ("GET", "/actions"), ("GET", f"/actions/{uuid4()}"), ("POST", "/actions"),
+        ("GET", "/actions"), ("GET", f"/actions/{uuid4()}"), ("GET", f"/actions/{uuid4()}/attempts"),
+        ("POST", "/actions"),
         ("POST", f"/actions/{uuid4()}/approve"), ("POST", f"/actions/{uuid4()}/reject"),
         ("POST", f"/actions/{uuid4()}/cancel"), ("GET", "/policies"), ("PATCH", "/policies"), ("GET", "/audit"),
     ]
@@ -330,6 +332,110 @@ def test_safe_admin_audit_and_pagination(api):
         assert api.send("GET", path, params=params).status_code == 422
 
 
+@pytest.mark.parametrize(("token", "session_role", "database_role", "database_status", "status"), [
+    (None, "administrator", "administrator", "active", 401),
+    ("revoked", "administrator", "administrator", "active", 401),
+    ("synthetic", "analyst", "analyst", "active", 403),
+    ("synthetic", "administrator", "analyst", "active", 403),
+    ("synthetic", "administrator", "administrator", "disabled", 403),
+])
+def test_attempt_reads_enforce_current_administrator(api, token, session_role, database_role, database_status, status):
+    api.user["role"] = session_role
+    api.repo.operator.side_effect = lambda _: (database_role, database_status)
+    action, attempt = uuid4(), uuid4()
+
+    assert api.send("GET", f"/actions/{action}/attempts", token=token).status_code == status
+    assert api.send("GET", "/audit", token=token, params={
+        "action_id": str(action), "attempt_id": str(attempt),
+    }).status_code == status
+    api.repo.action_exists.assert_not_called()
+    api.repo.attempt_history.assert_not_called()
+    api.repo.attempt_exists.assert_not_called()
+    api.repo.attempt_audit.assert_not_called()
+
+
+def test_attempt_history_and_audit_projections_are_read_only(api):
+    api.user["role"] = "administrator"
+    action = api.create().json()
+    attempt_id = uuid4()
+    assert api.send("GET", f"/actions/{uuid4()}/attempts").status_code == 404
+    action_id = next(iter(api.actions))
+    attempts = f"/actions/{action_id}/attempts"
+    audit_query = {"action_id": str(action_id), "attempt_id": str(attempt_id)}
+    api.repo.attempt_history.return_value = []
+    assert api.send("GET", attempts).json() == []
+    api.repo.attempt_exists.return_value = False
+    missing = api.send("GET", "/audit", params=audit_query)
+    assert missing.status_code == 404 and missing.json()["detail"]["code"] == "attempt_not_found"
+    api.repo.attempt_audit.assert_not_called()
+
+    api.repo.attempt_history.return_value = [{
+        "action_id": action_id, "attempt_id": attempt_id, "device_id": action["device_id"],
+        "state": "UNKNOWN", "uncertainty_reason": "inconclusive", "created_at": NOW, "updated_at": NOW,
+        "lease_started_at": NOW, "lease_expires_at": NOW + timedelta(seconds=60), "dispatched_at": NOW,
+        "authorization_expires_at": NOW + timedelta(seconds=30), "acknowledged_at": None, "completed_at": None,
+        "credential_id": "TEST-SECRET", "owner_id": "TEST-SECRET", "authorization_digest": "TEST-SECRET",
+        "parameters": {"profile": "TEST-SECRET"},
+    }]
+    api.repo.attempt_exists.return_value = True
+    api.repo.attempt_audit.return_value = [{
+        "audit_id": uuid4(), "action_id": action_id, "actor_type": "agent_gateway", "actor_user_id": None,
+        "event_type": "execution_outcome", "from_state": "DISPATCHED", "to_state": "UNKNOWN", "created_at": NOW,
+        "metadata": {"reason": "TEST-SECRET"}, "reason_code": "TEST-SECRET",
+    }]
+    api.repo.reset_mock()
+    api.charged.clear()
+
+    history = api.send("GET", attempts, params={"limit": 1, "offset": 2})
+    audit = api.send("GET", "/audit", params=audit_query | {"limit": 1, "offset": 3})
+    for result in (history, audit):
+        assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+        assert "TEST-SECRET" not in result.text
+    item, = history.json()
+    assert set(item) == {
+        "action_id", "attempt_id", "device_id", "state", "uncertainty_reason", "created_at", "updated_at",
+        "lease_started_at", "lease_expires_at", "dispatched_at", "authorization_expires_at", "acknowledged_at",
+        "completed_at",
+    }
+    assert (item["action_id"], item["attempt_id"], item["device_id"]) == (
+        str(action_id), str(attempt_id), action["device_id"],
+    )
+    assert (item["state"], item["uncertainty_reason"], item["acknowledged_at"], item["completed_at"]) == (
+        "UNKNOWN", "inconclusive", None, None,
+    )
+    event, = audit.json()["items"]
+    assert (event["action_id"], event["event_type"], event["to_state"]) == (
+        str(action_id), "execution_outcome", "UNKNOWN",
+    )
+    assert "metadata" not in event and "reason_code" not in event
+    api.repo.attempt_history.assert_called_once_with(action_id, 1, 2)
+    api.repo.attempt_audit.assert_called_once_with(action_id, attempt_id, 1, 3)
+    api.repo.update_state.assert_not_called()
+    api.repo.append_audit.assert_not_called()
+    assert api.actions[action_id].execution_state.value == action["execution_state"]
+    assert api.charged == []
+
+
+@pytest.mark.parametrize(("path", "params"), [
+    ("/actions/{action}/attempts", {"limit": 0}),
+    ("/actions/{action}/attempts", {"limit": 101}),
+    ("/actions/{action}/attempts", {"offset": 100001}),
+    ("/actions/{action}/attempts", {"role": "administrator"}),
+    ("/audit", {"attempt_id": "{attempt}"}),
+    ("/audit", {"scope": "policies", "action_id": "{action}", "attempt_id": "{attempt}"}),
+    ("/audit", {"action_id": "{action}", "attempt_id": "synthetic-invalid"}),
+])
+def test_invalid_attempt_history_or_audit_query_is_rejected(api, path, params):
+    api.user["role"] = "administrator"
+    ids = {"action": str(uuid4()), "attempt": str(uuid4())}
+    result = api.send("GET", path.format(**ids), params={
+        key: value.format(**ids) if isinstance(value, str) else value for key, value in params.items()
+    })
+    assert result.status_code == 422 and "synthetic-invalid" not in result.text
+    api.repo.attempt_history.assert_not_called()
+    api.repo.attempt_audit.assert_not_called()
+
+
 def test_safe_error_and_router_inventory(api):
     assert api.send("GET", f"/actions/{uuid4()}").status_code == 404
     api.repo.list.side_effect = ResponseStorageError("SQL private TEST-SECRET")
@@ -342,7 +448,8 @@ def test_safe_error_and_router_inventory(api):
         for method in methods
     }
     assert routes_in_app == {
-        ("GET", "/actions"), ("GET", "/actions/{action_id}"), ("POST", "/actions"),
+        ("GET", "/actions"), ("GET", "/actions/{action_id}"), ("GET", "/actions/{action_id}/attempts"),
+        ("POST", "/actions"),
         ("POST", "/actions/{action_id}/approve"), ("POST", "/actions/{action_id}/reject"),
         ("POST", "/actions/{action_id}/cancel"), ("GET", "/policies"), ("PATCH", "/policies"), ("GET", "/audit"),
     }

@@ -41,6 +41,10 @@ class ResponseNotFound(LookupError):
     pass
 
 
+class ResponseAttemptNotFound(ResponseNotFound):
+    pass
+
+
 class ResponseConflict(ValueError):
     pass
 
@@ -493,15 +497,32 @@ class ResponseService:
             self._operator(repo, principal)
             return repo.list(limit, offset, **filters)
 
+    def list_attempts(
+        self, action_id: UUID, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        _page(limit, offset)
+        with self._transaction() as (_, repo):
+            self._administrator(repo, principal)
+            if not repo.action_exists(action_id):
+                raise ResponseNotFound("response action not found")
+            return repo.attempt_history(action_id, limit, offset)
+
     def get_action_audit(
         self, action_id: UUID | str | None, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+        attempt_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
         _page(limit, offset)
         with self._transaction() as (_, repo):
             self._administrator(repo, principal)
             identifier = normalize_device_id(action_id) if action_id is not None else None
-            if identifier is not None and repo.get(identifier) is None:
+            if identifier is not None and not repo.action_exists(identifier):
                 raise ResponseNotFound("response action not found")
+            if attempt_id is not None:
+                if identifier is None:
+                    raise ValueError("attempt audit requires an action identifier")
+                if not repo.attempt_exists(identifier, attempt_id):
+                    raise ResponseAttemptNotFound("response execution attempt not found")
+                return repo.attempt_audit(identifier, attempt_id, limit, offset)
             return repo.action_audit(identifier, limit, offset)
 
     def get_policy_audit(

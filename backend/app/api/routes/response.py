@@ -12,13 +12,13 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from app.api.response_schemas import (
-    ActionQuery, ActionView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest,
+    ActionQuery, ActionView, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
     ErrorResponse, PolicyReplacement, PolicyView, ReasonRequest,
 )
 from app.response.authorization import OperatorPrincipal, require_response_operator
 from app.response.domain import Actor
 from app.response.service import (
-    ActionRequest, IdempotencyConflict, ResponseConflict, ResponseForbidden, ResponseNotFound,
+    ActionRequest, IdempotencyConflict, ResponseAttemptNotFound, ResponseConflict, ResponseForbidden, ResponseNotFound,
     ResponseService, ResponseStorageError,
 )
 from app.services.auth_rate_limit_service import (
@@ -103,6 +103,8 @@ def _invoke(operation: Callable, *args, conflict_code: str = "response_conflict"
         return operation(*args, **kwargs)
     except ResponseForbidden:
         raise _error(403, "forbidden", "Operation forbidden") from None
+    except ResponseAttemptNotFound:
+        raise _error(404, "attempt_not_found", "Response execution attempt not found") from None
     except ResponseNotFound:
         raise _error(404, "action_not_found", "Response action not found") from None
     except IdempotencyConflict:
@@ -122,6 +124,11 @@ def list_actions(query: Annotated[ActionQuery, Query()], operator: Operator, ser
 @router.get("/actions/{action_id}", response_model=ActionView)
 def get_action(action_id: UUID, operator: Operator, service: Service):
     return ActionView.from_action(_invoke(service.get_action, action_id, operator))
+
+
+@router.get("/actions/{action_id}/attempts", response_model=list[AttemptView])
+def list_attempts(action_id: UUID, query: Annotated[Page, Query()], operator: Operator, service: Service):
+    return _invoke(service.list_attempts, action_id, operator, **query.model_dump())
 
 
 @router.post("/actions", response_model=ActionView)
@@ -191,13 +198,13 @@ def list_audit(query: Annotated[AuditQuery, Query()], operator: Operator, servic
             for row in rows
         ]
     else:
-        rows = _invoke(service.get_action_audit, query.action_id, operator, **page)
+        rows = _invoke(service.get_action_audit, query.action_id, operator, attempt_id=query.attempt_id, **page)
         items = [
             AuditEvent(
                 audit_id=row["audit_id"], action_id=row["action_id"], event_type=row["event_type"],
                 actor_type=row["actor_type"], actor_user_id=row["actor_user_id"],
                 from_state=row["from_state"], to_state=row["to_state"], created_at=row["created_at"],
-                policy_revision=_revision(row["metadata"].get("policy_revision")),
+                policy_revision=_revision(row.get("metadata", {}).get("policy_revision")),
             )
             for row in rows
         ]
