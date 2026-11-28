@@ -30,6 +30,10 @@ class EnrollmentUncertain(AgentError):
     """The exchange must be reconciled by an administrator before another enrollment."""
 
 
+class ReconciliationRequired(AgentError):
+    """A poll committed an authorization whose delivery must be reconciled."""
+
+
 class RetryLater(AgentError):
     def __init__(self, retry_after: int | None = None):
         super().__init__("response agent service is temporarily unavailable")
@@ -51,6 +55,19 @@ def _json_response(response: AgentReply) -> dict:
         return value
     except (TypeError, ValueError, RecursionError):
         raise ProtocolError("malformed response agent JSON") from None
+
+
+def _check_poll_unavailability(response: AgentReply) -> None:
+    body = _json_response(response)
+    detail = body.get("detail")
+    if (body.keys() != {"detail"} or type(detail) is not dict
+            or detail.keys() != {"code", "message"} or type(detail["message"]) is not str):
+        raise ProtocolError("invalid poll unavailability response")
+    code = detail["code"]
+    if code == "authorization_committed_unavailable":
+        raise ReconciliationRequired("response authorization delivery requires reconciliation")
+    if code not in ("unavailable", "signing_unavailable"):
+        raise ProtocolError("unknown poll unavailability response")
 
 
 def _timestamp(value) -> datetime:
@@ -130,6 +147,8 @@ class AgentClient:
             raise ProtocolError("invalid response agent response")
         if response.header("Content-Encoding") not in (None, "identity"):
             raise ProtocolError("unsupported response agent content encoding")
+        if path == POLL and response.status == 503:
+            _check_poll_unavailability(response)
         if response.status == 429 or response.status >= 500:
             error = RateLimited if response.status == 429 else RetryLater
             raise error(_retry_after(response.header("Retry-After"), self.config.max_backoff, datetime.now(timezone.utc)))

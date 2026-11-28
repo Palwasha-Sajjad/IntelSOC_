@@ -2780,3 +2780,122 @@ def test_postgres_agent_poll_finishes_scan_during_continuous_arrivals(agent_comm
     restarted = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
     assert restarted.status_code == 200
     assert restarted.json()["payload"]["action_id"] == str(w.action.action_id)
+
+
+@pytest.mark.parametrize("interruption", ["lost_ack", "lost_result", "rotated_credential"])
+def test_postgres_endpoint_journal_preserves_uncertain_communication(
+    agent_communication_world, tmp_path, interruption,
+):
+    import asyncio
+    from hashlib import sha256
+
+    from app.endpoint_agent.client import AgentClient
+    from app.endpoint_agent.config import AgentConfig, AgentCredential
+    from app.endpoint_agent.journal import ExecutionJournal, JournalConflict, JournalState, LocalObservation
+    from app.endpoint_agent.transport import AgentReply
+    from app.response.action_protocol import _encode_base64url
+
+    from test_endpoint_journal import Credentials
+
+    w = agent_communication_world
+    key_id = w.signing_key.key_id
+    public_key = w.trusted_keys.get(key_id).public_bytes_raw()
+    config = AgentConfig(
+        "https://fixture.invalid", w.device, str(tmp_path / "fixture-ca.pem"),
+        {key_id: _encode_base64url(public_key)},
+    )
+    credential = AgentCredential(w.issued.credential)
+    credentials = Credentials(w.device, credential)
+    private_dir = tmp_path / "private"
+    private_dir.mkdir(mode=0o700)
+    path = private_dir / "journal.sqlite3"
+    journal = ExecutionJournal.initialize(path, config, credentials)
+
+    class InProcessTransport:
+        async def post(self, route, body, *, bearer, response_limit):
+            response = w.client.post(
+                route, content=body,
+                headers={"Authorization": "Bearer " + bearer, "Content-Type": "application/json"},
+            )
+            assert len(response.content) <= response_limit
+            return AgentReply(response.status_code, tuple(response.headers.multi_items()), response.content)
+
+    client = AgentClient(config, InProcessTransport())
+    delivery = asyncio.run(client.poll_delivery(credential))
+    assert delivery is not None
+    proof = delivery.authorization
+    assert (proof.action_id, proof.action.device_id, proof.credential_id) == (
+        w.action.action_id, w.device, credential.identifier,
+    )
+    action_id, attempt_id = proof.action_id, proof.attempt_id
+    assert journal.receive(delivery.wire)
+    assert not journal.receive(delivery.wire)
+    digest = sha256(delivery.wire).hexdigest()
+    assert journal.get(action_id).digest == digest
+    assert journal.get(action_id).authorization == proof
+    assert journal.begin_acknowledgement(action_id, attempt_id)
+    url = f"{_AGENT_API}/actions/{action_id}"
+    body = {"attempt_id": str(attempt_id)}
+
+    if interruption == "rotated_credential":
+        replacement = exchange(w.agents, w.device, w.agents.authorize_enrollment(
+            w.device, w.admin, replaces=credential.identifier,
+        ))
+        rejected = w.client.post(url + "/ack", json=body, headers=w.headers)
+        assert rejected.status_code == 401
+        assert credential.value.encode() not in rejected.content
+        assert replacement.credential.encode() not in rejected.content
+        credentials.current = AgentCredential(replacement.credential)
+        backend_state, ack_count, outcome_count = ExecutionState.DISPATCHED, 0, 0
+    else:
+        acknowledgement = w.client.post(url + "/ack", json=body, headers=w.headers)
+        assert acknowledgement.status_code == 200
+        assert acknowledgement.json() == body | {"state": "EXECUTING"}
+        backend_state, ack_count, outcome_count = ExecutionState.EXECUTING, 1, 0
+        if interruption == "lost_result":
+            assert journal.confirm_acknowledgement(action_id, attempt_id)
+            instruction = journal.claim_instruction(action_id, attempt_id, expected_digest=digest)
+            assert instruction is not None and instruction.action == proof.action
+            assert journal.record_outcome(action_id, attempt_id, LocalObservation.EFFECT_UNVERIFIED)
+            report = w.client.post(url + "/result", json=body | {"outcome": "inconclusive"}, headers=w.headers)
+            assert report.status_code == 200
+            assert report.json() == body | {"state": "UNKNOWN", "outcome_verified": False}
+            backend_state, outcome_count = ExecutionState.UNKNOWN, 1
+            # Simulate a lost reply by never marking the journal record reported.
+        # A lost acknowledgement likewise never reaches the journal.
+
+    reopened = ExecutionJournal.reopen(path, config, credentials, expected_instance_id=journal.instance_id)
+    if interruption == "lost_result":
+        assert reopened.recover() == 0
+        assert reopened.get(action_id).state is JournalState.OUTCOME_RECORDED
+        assert reopened.get(action_id).history[-1].code == "EFFECT_UNVERIFIED"
+    else:
+        assert reopened.recover() == 1
+        assert reopened.get(action_id).state is JournalState.RECOVERY_REQUIRED
+        assert reopened.get(action_id).history[-1].code == "ACK_UNCERTAIN"
+    assert reopened.recover() == 0
+    assert reopened.get(action_id).authorization == proof
+    if interruption == "lost_result":
+        assert reopened.claim_instruction(action_id, attempt_id, expected_digest=digest) is None
+    else:
+        with pytest.raises(JournalConflict):
+            reopened.claim_instruction(action_id, attempt_id, expected_digest=digest)
+
+    assert asyncio.run(client.poll_delivery(credentials.current)) is None
+    assert w.response.get_action(action_id, w.admin).execution_state is backend_state
+    with w.connect() as conn:
+        assert conn.execute("""
+            SELECT attempt_id, credential_id, state, authorization_digest
+            FROM public.response_execution_attempts WHERE action_id=%s
+        """, (action_id,)).fetchall() == [(attempt_id, credential.identifier, backend_state.value, digest)]
+        audits = conn.execute("""
+            SELECT event_type, row_to_json(audit)::text FROM public.response_audit_logs AS audit
+            WHERE action_id=%s
+        """, (action_id,)).fetchall()
+    events = [event for event, _ in audits]
+    assert events.count("execution_issued") == 1
+    assert events.count("execution_acknowledged") == ack_count
+    assert events.count("execution_outcome") == outcome_count
+    for secret in {credential.value, credentials.current.value}:
+        assert not any(secret in audit for _, audit in audits)
+        assert secret.encode() not in path.read_bytes()

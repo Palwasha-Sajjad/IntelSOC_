@@ -307,3 +307,59 @@ def test_cursor_with_foreign_action_uuid_cannot_change_device_scope(communicatio
     assert response.status_code == 204
     r.repo.queued_candidates.assert_called_once_with(r.identity.device_id, NOW, cursor, 12)
     r.repo.insert_attempt.assert_not_called()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_endpoint_poll_withholds_authorization_after_backend_unavailability(
+    communication, tmp_path, monkeypatch, committed,
+):
+    import asyncio
+
+    from app.endpoint_agent.client import AgentClient, ReconciliationRequired, RetryLater
+    from app.endpoint_agent.config import AgentConfig, AgentCredential
+    from app.endpoint_agent.transport import AgentReply
+    from app.response.action_protocol import _encode_base64url
+
+    r, api, headers, _, _ = communication
+    if committed:
+        monkeypatch.setattr(r.service, "_require_fresh_authorization", Mock(
+            side_effect=dispatch.CommittedAuthorizationUnavailable("synthetic private reason"),
+        ))
+    else:
+        monkeypatch.setattr(r.service, "_issue_on_poll", Mock(
+            side_effect=ResponseStorageError("synthetic private reason"),
+        ))
+
+    key_id = r.signing_key.key_id
+    public_key = r.trusted_keys.get(key_id).public_bytes_raw()
+    config = AgentConfig(
+        "https://fixture.invalid", r.identity.device_id, str(tmp_path / "fixture-ca.pem"),
+        {key_id: _encode_base64url(public_key)},
+    )
+    credential = AgentCredential(headers["Authorization"].removeprefix("Bearer "))
+    replies = []
+
+    class InProcessTransport:
+        async def post(self, path, body, *, bearer, response_limit):
+            response = api.post(
+                path, content=body,
+                headers={"Authorization": "Bearer " + bearer, "Content-Type": "application/json"},
+            )
+            assert len(response.content) <= response_limit
+            replies.append(response)
+            return AgentReply(response.status_code, tuple(response.headers.multi_items()), response.content)
+
+    expected = ReconciliationRequired if committed else RetryLater
+    with pytest.raises(expected) as failure:
+        asyncio.run(AgentClient(config, InProcessTransport()).poll_delivery(credential, now=NOW))
+
+    assert type(failure.value) is expected
+    if committed:
+        assert not isinstance(failure.value, RetryLater)
+    reply, = replies
+    assert reply.status_code == 503
+    assert reply.json()["detail"]["code"] == ("authorization_committed_unavailable" if committed else "unavailable")
+    assert "synthetic private reason" not in str(failure.value)
+    assert credential.value not in str(failure.value)
+    assert not any(value in reply.text for value in ("signature", "synthetic private reason", credential.value))
+    assert [row.state for row in r.state.attempts.values()] == ([AttemptState.DISPATCHED] if committed else [])

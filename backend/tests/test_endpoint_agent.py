@@ -20,7 +20,9 @@ import httpx
 import pytest
 
 from app.endpoint_agent import __main__ as agent_cli, config as settings, runtime, transport
-from app.endpoint_agent.client import AgentClient, CredentialRejected, EnrollmentUncertain, RateLimited, RetryLater
+from app.endpoint_agent.client import (
+    AgentClient, CredentialRejected, EnrollmentUncertain, RateLimited, ReconciliationRequired, RetryLater,
+)
 from app.endpoint_agent.config import AgentConfig, AgentCredential, ConfigurationError
 from app.endpoint_agent.transport import (
     ENROLL, HEARTBEAT, POLL, MAX_METADATA_BYTES, AgentReply, HttpsTransport, NetworkError, PollingDisabled, ProtocolError,
@@ -646,6 +648,59 @@ def test_poll_rejects_malformed_or_unexpected_continuations(profile, credential,
         run(client.poll(credential, now=NOW))
     run(client.poll(credential, now=NOW))
     assert fake.posts[-1][1] == {}
+
+
+@pytest.mark.parametrize(
+    ("status", "operation", "code", "expected"),
+    [
+        (503, "poll", "unavailable", RetryLater),
+        (503, "poll", "signing_unavailable", RetryLater),
+        (503, "poll", "authorization_committed_unavailable", ReconciliationRequired),
+        (503, "heartbeat", "authorization_committed_unavailable", RetryLater),
+        (500, "poll", "authorization_committed_unavailable", RetryLater),
+    ],
+)
+def test_unavailability_classification_is_scoped_to_poll_503(profile, credential, status, operation, code, expected):
+    fake = SyntheticTransport(reply(
+        status, {"detail": {"code": code, "message": credential.value}}, headers=(("Retry-After", "37"),),
+    ))
+    client = AgentClient(AgentConfig(**profile), fake)
+    with pytest.raises(expected) as error:
+        run(getattr(client, operation)(credential))
+
+    assert type(error.value) is expected
+    if expected is RetryLater:
+        assert error.value.retry_after == 37
+    else:
+        assert not hasattr(error.value, "retry_after")
+    assert credential.value not in str(error.value)
+    assert len(fake.posts) == 1
+
+
+@pytest.mark.parametrize("variant", ["empty", "html", "malformed", "duplicate", "wrong_shape", "unknown_code"])
+def test_ambiguous_poll_503_fails_with_sanitized_protocol_error(profile, credential, variant):
+    secret = credential.value.encode()
+    headers = (("Content-Type", "application/json"),)
+    if variant == "empty":
+        response = reply(503)
+    elif variant == "html":
+        response = AgentReply(503, (("Content-Type", "text/html"),), b"<html>" + secret + b"</html>")
+    elif variant == "malformed":
+        response = AgentReply(503, headers, b'{"detail":"' + secret)
+    elif variant == "duplicate":
+        body = b'{"detail":{"code":"unavailable","code":"authorization_committed_unavailable","message":"'
+        response = AgentReply(503, headers, body + secret + b'"}}')
+    elif variant == "wrong_shape":
+        response = reply(503, {"detail": {"code": "authorization_committed_unavailable"}, "secret": credential.value})
+    else:
+        response = reply(503, {"detail": {"code": credential.value, "message": "synthetic unknown error"}})
+
+    fake = SyntheticTransport(response)
+    with pytest.raises(ProtocolError) as error:
+        run(AgentClient(AgentConfig(**profile), fake).poll_delivery(credential, now=NOW))
+
+    assert credential.value not in str(error.value)
+    assert len(fake.posts) == 1
 
 
 def synthetic_wire(signing, credential):
