@@ -1,7 +1,7 @@
 """Real local SQLite journal tests with synthetic signed authorizations."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
@@ -12,7 +12,7 @@ import stat
 from threading import Barrier
 import time
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -577,3 +577,196 @@ def test_v1_payload_only_journal_is_refused_without_reset(persisted):
     with pytest.raises(JournalError):
         ExecutionJournal.initialize(persisted.path, persisted.config, persisted.credentials)
     assert persisted.path.read_bytes() == before
+
+
+def test_complete_local_history_remains_consistent_across_reopens(persisted):
+    wire = persisted.wire()
+    assert persisted.journal.receive(wire)
+    received = persisted.reopen().get(persisted.ids[0])
+    steps = (
+        ("begin_acknowledgement", JournalState.ACK_PENDING, ()),
+        ("confirm_acknowledgement", JournalState.ACKNOWLEDGED, ()),
+        ("claim_execution", JournalState.EXECUTING, ()),
+        ("record_outcome", JournalState.OUTCOME_RECORDED, (LocalObservation.EFFECT_UNVERIFIED,)),
+        ("mark_reported", JournalState.REPORTED, ()),
+    )
+    expected = [(JournalState.RECEIVED, NOW)]
+    for second, (method, state, extra) in enumerate(steps, 1):
+        persisted.at = NOW + timedelta(seconds=second)
+        writer = persisted.reopen()
+        assert getattr(writer, method)(*persisted.ids, *extra)
+        expected.append((state, persisted.at))
+        saved = persisted.reopen().get(persisted.ids[0])
+        assert [(event.state, event.at) for event in saved.history] == expected
+        assert saved.digest == received.digest
+        assert saved.authorization == received.authorization
+        assert not getattr(persisted.reopen(), method)(*persisted.ids, *extra)
+        assert persisted.reopen().get(persisted.ids[0]) == saved
+    assert not persisted.reopen().receive(wire)
+
+
+@pytest.mark.parametrize("starting, method, extra", [
+    (JournalState.RECEIVED, "mark_reported", ()),
+    (JournalState.ACK_PENDING, "claim_execution", ()),
+    (JournalState.ACKNOWLEDGED, "record_outcome", (LocalObservation.HANDLER_ERROR,)),
+    (JournalState.EXECUTING, "mark_reported", ()),
+])
+def test_out_of_order_transition_cannot_change_durable_history(persisted, starting, method, extra):
+    persisted.establish(starting)
+    before = persisted.reopen().get(persisted.ids[0])
+    with pytest.raises(JournalConflict):
+        getattr(persisted.journal, method)(*persisted.ids, *extra)
+    assert persisted.reopen().get(persisted.ids[0]) == before
+
+
+@pytest.mark.parametrize("field", ["missing_action", "missing_attempt", "raw_action", "zero_attempt"])
+def test_ack_confirmation_requires_exact_canonical_identifiers(persisted, field):
+    persisted.establish(JournalState.ACK_PENDING)
+    before = persisted.reopen().get(persisted.ids[0])
+    action, attempt = persisted.ids
+    candidate = {
+        "missing_action": (uuid4(), attempt),
+        "missing_attempt": (action, uuid4()),
+        "raw_action": (str(action), attempt),
+        "zero_attempt": (action, UUID(int=0)),
+    }[field]
+    with pytest.raises(JournalError):
+        persisted.reopen().confirm_acknowledgement(*candidate)
+    assert persisted.reopen().get(action) == before
+    assert persisted.journal.confirm_acknowledgement(action, attempt)
+
+
+@pytest.mark.parametrize("observation", ["EFFECT_UNVERIFIED", {"code": "HANDLER_ERROR"}, "x" * 4096])
+def test_untyped_observation_cannot_change_executing_record(persisted, observation):
+    persisted.establish(JournalState.EXECUTING)
+    before = persisted.reopen().get(persisted.ids[0])
+    with pytest.raises(JournalConflict):
+        persisted.reopen().record_outcome(*persisted.ids, observation)
+    assert persisted.reopen().get(persisted.ids[0]) == before
+    assert persisted.journal.record_outcome(*persisted.ids, LocalObservation.HANDLER_ERROR)
+
+
+@pytest.mark.parametrize("after_commit", [False, True], ids=["before-commit", "after-commit"])
+@pytest.mark.parametrize("starting, method, target, extra", [
+    (JournalState.RECEIVED, "begin_acknowledgement", JournalState.ACK_PENDING, ()),
+    (JournalState.ACK_PENDING, "confirm_acknowledgement", JournalState.ACKNOWLEDGED, ()),
+    (JournalState.ACKNOWLEDGED, "claim_execution", JournalState.EXECUTING, ()),
+    (JournalState.EXECUTING, "record_outcome", JournalState.OUTCOME_RECORDED, (LocalObservation.EFFECT_UNVERIFIED,)),
+    (JournalState.OUTCOME_RECORDED, "mark_reported", JournalState.REPORTED, ()),
+], ids=["ack-intent", "ack-confirmation", "claim", "observation", "reported-marker"])
+def test_interruption_at_local_transition_commit_preserves_recovery_state(
+    persisted, monkeypatch, starting, method, target, extra, after_commit,
+):
+    persisted.establish(starting)
+    before = persisted.reopen().get(persisted.ids[0])
+    real_connect = sqlite3.connect
+
+    class InterruptedConnection(sqlite3.Connection):
+        def commit(self):
+            if after_commit:
+                super().commit()
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patches:
+        patches.setattr(local.sqlite3, "connect", lambda *a, **kw: real_connect(*a, **kw, factory=InterruptedConnection))
+        with pytest.raises(KeyboardInterrupt):
+            getattr(persisted.journal, method)(*persisted.ids, *extra)
+
+    restarted = persisted.reopen()
+    saved = restarted.get(persisted.ids[0])
+    assert saved.state is (target if after_commit else starting)
+    assert saved.digest == before.digest and saved.authorization == before.authorization
+    if after_commit:
+        assert saved.history[:-1] == before.history
+    else:
+        assert saved == before
+    codes = {
+        JournalState.ACK_PENDING: "ACK_UNCERTAIN",
+        JournalState.ACKNOWLEDGED: "ACKNOWLEDGED_UNSTARTED",
+        JournalState.EXECUTING: "EXECUTION_INTERRUPTED",
+    }
+    if saved.state in codes:
+        assert restarted.recover() == 1
+        reconciled = persisted.reopen().get(persisted.ids[0])
+        assert reconciled.state is JournalState.RECOVERY_REQUIRED
+        assert reconciled.history[:-1] == saved.history
+        assert reconciled.history[-1].code == codes[saved.state]
+    else:
+        assert restarted.recover() == 0
+        assert persisted.reopen().get(persisted.ids[0]) == saved
+    assert restarted.recover() == 0
+
+
+@pytest.mark.parametrize("shared", ["action", "attempt"])
+def test_concurrent_conflicting_receipts_keep_one_signed_record(persisted, shared):
+    original = persisted.wire()
+    if shared == "action":
+        alternative = persisted.wire(attempt_id=uuid4())
+    else:
+        candidate = replace(persisted.signing.action, action_id=uuid4())
+        alternative = persisted.wire(candidate=candidate)
+    rival = persisted.reopen()
+    gate = Barrier(2, timeout=5)
+
+    def receive(journal, wire):
+        gate.wait()
+        try:
+            assert journal.receive(wire) is True
+        except JournalConflict:
+            return "conflict"
+        return "accepted"
+
+    with ThreadPoolExecutor(2) as pool:
+        results = [pool.submit(receive, journal, wire) for journal, wire in
+                   ((persisted.journal, original), (rival, alternative))]
+        outcomes = [result.result(timeout=5) for result in results]
+    assert sorted(outcomes) == ["accepted", "conflict"]
+    accepted, rejected = (original, alternative) if outcomes[0] == "accepted" else (alternative, original)
+    reopened = persisted.reopen()
+    assert reopened.receive(accepted) is False
+    with pytest.raises(JournalConflict):
+        reopened.receive(rejected)
+    with closing(sqlite3.connect(persisted.path)) as db:
+        assert db.execute("SELECT digest FROM receipts").fetchall() == [(sha256(accepted).hexdigest(),)]
+
+
+def test_reported_unverified_effect_still_blocks_other_acknowledgement_after_restart(persisted):
+    persisted.establish(JournalState.REPORTED)
+    other = replace(persisted.signing.action, action_id=uuid4())
+    new_attempt = uuid4()
+    assert persisted.journal.receive(persisted.wire(candidate=other, attempt_id=new_attempt))
+    restarted = persisted.reopen()
+    assert restarted.recover() == 0
+    with pytest.raises(JournalConflict):
+        restarted.begin_acknowledgement(other.action_id, new_attempt)
+    assert restarted.get(other.action_id).state is JournalState.RECEIVED
+    assert restarted.get(persisted.ids[0]).state is JournalState.REPORTED
+
+
+def test_recovery_rolls_back_the_entire_batch_if_the_second_update_fails(persisted, monkeypatch):
+    persisted.establish(JournalState.RECEIVED)
+    other = replace(persisted.signing.action, action_id=uuid4())
+    assert persisted.journal.receive(persisted.wire(candidate=other, attempt_id=uuid4()))
+    persisted.at = persisted.signing.opts["expires_at"]
+    original = persisted.journal._advance
+    calls = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal calls
+        result = original(*args, **kwargs)
+        calls += 1
+        if calls == 2:
+            raise sqlite3.OperationalError("synthetic failure after recovery update")
+        return result
+
+    monkeypatch.setattr(persisted.journal, "_advance", fail_second)
+    with pytest.raises(JournalError, match="unavailable or inconsistent"):
+        persisted.journal.recover()
+    assert calls == 2
+    restarted = persisted.reopen()
+    for action in (persisted.ids[0], other.action_id):
+        assert restarted.get(action).state is JournalState.RECEIVED
+    assert restarted.recover() == 2
+    assert restarted.recover() == 0
+    for action in (persisted.ids[0], other.action_id):
+        assert restarted.get(action).state is JournalState.EXPIRED
