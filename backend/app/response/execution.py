@@ -15,7 +15,9 @@ from app.response.execution_persistence import (
     AttemptIdentity, AttemptState, ExecutionAttempt, ExecutionRepository, OutcomeCode,
 )
 from app.response.policy import ResponsePolicy
-from app.response.service import ResponseConflict, ResponseForbidden, ResponseService, response_transaction
+from app.response.service import (
+    ResponseConflict, ResponseForbidden, ResponseNotFound, ResponseService, response_transaction,
+)
 
 
 MAX_LEASE_SECONDS = 300
@@ -98,8 +100,8 @@ class ResponseExecutionService(ResponseService):
             raise ResponseConflict("execution lease is unavailable")
 
     @staticmethod
-    def _bound_device(repo, identity):
-        device = repo.device(identity.device_id)
+    def _bound_device(repo, identity, *, exclusive: bool = False):
+        device = repo.device(identity.device_id, exclusive=True) if exclusive else repo.device(identity.device_id)
         if device is None or device.status != "active" or device.platform not in {"windows", "linux"}:
             raise ResponseForbidden("execution device is unavailable")
         credential = repo.credential(identity.device_id, identity.credential_id)
@@ -107,11 +109,12 @@ class ResponseExecutionService(ResponseService):
             raise ResponseForbidden("execution credential is unavailable")
         return device
 
-    def _eligibility(self, repo, action, identity, policy: ResponsePolicy) -> datetime:
+    def _eligibility(self, repo, action, identity, policy: ResponsePolicy, *, exclusive_device: bool = False) -> datetime:
         if action.execution_state is not ExecutionState.QUEUED or action.device_id != identity.device_id:
             raise ResponseConflict("response action is not eligible for reservation or issuance")
         approval = self._require_execution_approval(repo, action)
-        device = self._bound_device(repo, identity)
+        device = (self._bound_device(repo, identity, exclusive=True) if exclusive_device
+                  else self._bound_device(repo, identity))
         ready = repo.execution_readiness(identity.device_id, identity.credential_id)
         spec = self._validate_execution_authority(repo, action, approval, device, policy)
         now = repo.now()
@@ -149,12 +152,26 @@ class ResponseExecutionService(ResponseService):
                     raise ResponseConflict("execution reservation identity is already in use")
                 self._require_live(existing, now)
                 return existing
-            attempt = repo.insert_attempt(identity, now, now + duration)
-            if attempt is None:
-                raise ResponseConflict("response action already has an unresolved execution attempt")
-            repo.append_audit(action, Actor.SERVICE, None, "execution_reserved", action.execution_state,
-                              now, attempt_id=identity.attempt_id)
-            return attempt
+            return self._reserve_attempt(repo, action, identity, now, duration)
+
+    @staticmethod
+    def _reserve_attempt(repo, action, identity, now, duration):
+        attempt = repo.insert_attempt(identity, now, now + duration)
+        if attempt is None:
+            raise ResponseConflict("response action already has an unresolved execution attempt")
+        repo.append_audit(action, Actor.SERVICE, None, "execution_reserved", action.execution_state,
+                          now, attempt_id=identity.attempt_id)
+        return attempt
+
+    def agent_attempt_identity(self, action_id: UUID, attempt_id: UUID, principal: AgentPrincipal) -> AttemptIdentity:
+        if type(principal) is not AgentPrincipal or not principal.is_authenticated():
+            raise ResponseForbidden("invalid execution agent identity")
+        with self._transaction() as (_, repo):
+            self._bound_device(repo, principal)
+            identity = repo.agent_attempt_identity(action_id, attempt_id, principal.device_id, principal.credential_id)
+            if identity is None:
+                raise ResponseNotFound("execution attempt is unavailable")
+            return identity
 
     def renew(self, identity: AttemptIdentity, *, lease_seconds: int) -> ExecutionAttempt:
         _require_identity(identity)
@@ -189,6 +206,8 @@ class ResponseExecutionService(ResponseService):
             self._require_live(attempt, now)
             if attempt.state is not AttemptState.DISPATCHED:
                 raise ResponseConflict("execution attempt is not awaiting acknowledgement")
+            if attempt.authorization_expires_at is None or now >= attempt.authorization_expires_at:
+                raise ResponseConflict("execution authorization has expired")
             return self._transition(repo, action, attempt, ExecutionState.EXECUTING, Actor.AGENT_GATEWAY,
                                     "execution_acknowledged", now, acknowledged_at=now)
 

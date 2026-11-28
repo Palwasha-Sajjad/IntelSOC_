@@ -1,13 +1,13 @@
-"""Privileged enrollment and administrator-only Response Agent lifecycle routes."""
+"""Response Agent enrollment, communication and administrator routes."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, BeforeValidator, Field, SecretStr, StringConstraints, field_validator
 
 from app.api.response_schemas import Page, ResponseRequest
 from app.api.routes.response import (
@@ -19,9 +19,13 @@ from app.response.agent_state import (
     HEARTBEAT_BODY_LIMIT, HEARTBEAT_INTERVAL, Availability, Capability, HeartbeatReport, Platform,
 )
 from app.response.domain import normalize_device_id
+from app.response.execution import ResponseExecutionService
+from app.response.execution_persistence import AttemptState, OutcomeCode, PollCursor
+from app.response.service import ResponseConflict, ResponseForbidden
 from app.services.auth_rate_limit_service import (
     RateLimitUnavailable, ResponseMutationRateLimitExceeded, enforce_response_agent_enrollment_identifier_limit,
     enforce_response_agent_enrollment_source_limit, enforce_response_agent_heartbeat_source_limit,
+    enforce_response_agent_communication_source_limit,
 )
 
 
@@ -234,3 +238,181 @@ def heartbeat(
 
 
 router.include_router(heartbeat_router)
+
+
+
+COMMUNICATION_BODY_LIMIT = 2048
+_CURSOR_HEADER = "X-IntelSOC-Poll-Cursor"
+
+
+def _agent_uuid(value) -> UUID:
+    if type(value) is not str or len(value) != 36:
+        raise ValueError("invalid response identifier")
+    identifier = UUID(value)
+    if not identifier.int or str(identifier) != value:
+        raise ValueError("invalid response identifier")
+    return identifier
+
+
+AgentIdentifier = Annotated[UUID, BeforeValidator(_agent_uuid)]
+
+
+def _cursor_timestamp(timestamp: str) -> datetime:
+    instant = datetime.fromisoformat(timestamp)
+    if instant.utcoffset() != timedelta(0) or instant.isoformat(timespec="microseconds") != timestamp:
+        raise ValueError("invalid poll cursor")
+    return instant
+
+
+def _parse_cursor(cursor: str) -> PollCursor:
+    raw_cutoff, raw_created_at, action_id = cursor.split("|")
+    cutoff = _cursor_timestamp(raw_cutoff)
+    created_at = _cursor_timestamp(raw_created_at)
+    if created_at >= cutoff:
+        raise ValueError("invalid poll cursor")
+    return PollCursor(cutoff, created_at, _agent_uuid(action_id))
+
+
+def _format_cursor(cursor: PollCursor) -> str:
+    cutoff = cursor.cutoff.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    created = cursor.created_at.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return f"{cutoff}|{created}|{cursor.action_id}"
+
+
+class PollRequest(ResponseRequest):
+    cursor: Annotated[str, StringConstraints(strict=True, min_length=102, max_length=102)] | None = None
+
+    @field_validator("cursor")
+    @classmethod
+    def validate_cursor(cls, value):
+        if value is not None:
+            _parse_cursor(value)
+        return value
+
+
+class AcknowledgeRequest(ResponseRequest):
+    attempt_id: AgentIdentifier
+
+
+class OutcomeRequest(AcknowledgeRequest):
+    outcome: Literal[
+        OutcomeCode.POSTCONDITION_VERIFIED, OutcomeCode.ALREADY_SATISFIED,
+        OutcomeCode.EXECUTION_FAILED, OutcomeCode.INCONCLUSIVE,
+    ]
+
+
+class AttemptAccepted(BaseModel):
+    attempt_id: UUID
+    state: AttemptState
+
+
+class OutcomeAccepted(AttemptAccepted):
+    outcome_verified: bool
+
+
+class CommunicationRoute(ResponseRoute):
+    def _request_handler(self):
+        handle = super()._request_handler()
+        operation = self.path.rsplit("/", 1)[-1]
+
+        async def check_request(request: Request):
+            await run_in_threadpool(
+                _agent_call, enforce_response_agent_communication_source_limit, operation, _source(request),
+            )
+            received = 0
+
+            async def receive():
+                nonlocal received
+                message = await request.receive()
+                received += len(message.get("body", b""))
+                if received > COMMUNICATION_BODY_LIMIT:
+                    raise _error(413, "body_too_large", "Response agent request body is too large")
+                return message
+
+            return await handle(Request(request.scope, receive))
+
+        return check_request
+
+
+def require_communication_agent(request: Request, service: AgentService) -> AgentPrincipal:
+    operation = request.scope["route"].path.rsplit("/", 1)[-1]
+    return _agent_call(service.authenticate_communication, _bearer_credential(request), operation)
+
+
+def get_execution_service() -> ResponseExecutionService:
+    return ResponseExecutionService()
+
+
+def get_poll_service():
+    # Signing is loaded only for authenticated polling. Enrollment and startup
+    # retain their existing dependency boundaries.
+    try:
+        from app.response.action_signing_keys import SigningKeyError, load_action_signing_key
+        from app.response.dispatch import ResponseDispatchService
+    except (ImportError, OSError):
+        raise _error(503, "signing_unavailable", "Response authorization signing unavailable") from None
+    try:
+        return ResponseDispatchService(signing_key=load_action_signing_key())
+    except SigningKeyError:
+        raise _error(503, "signing_unavailable", "Response authorization signing unavailable") from None
+
+
+CommunicationAgent = Annotated[AgentPrincipal, Depends(require_communication_agent)]
+ExecutionService = Annotated[ResponseExecutionService, Depends(get_execution_service)]
+communication_router = APIRouter(route_class=CommunicationRoute)
+
+
+@communication_router.post(
+    "/agent/poll", response_class=Response, responses={
+        200: {"description": "Canonical v1 signed authorization", "content": {"application/json": {}}},
+        204: {"description": "No instruction; optional X-IntelSOC-Poll-Cursor continuation"},
+    },
+)
+def poll(body: PollRequest, agent: CommunicationAgent, service=Depends(get_poll_service)):
+    from app.response.action_signing_keys import SigningKeyError
+    from app.response.dispatch import CommittedAuthorizationUnavailable, InvalidPollCursor
+    from app.response.signed_actions import ActionAuthorizationError
+
+    after = _parse_cursor(body.cursor) if body.cursor is not None else None
+    try:
+        wire, continuation = service.poll(agent, after)
+    except InvalidPollCursor:
+        raise _error(422, "invalid_request", "Invalid poll cursor") from None
+    except CommittedAuthorizationUnavailable:
+        raise _error(503, "authorization_committed_unavailable", "Committed authorization could not be delivered") from None
+    except (ActionAuthorizationError, SigningKeyError):
+        raise _error(503, "signing_unavailable", "Response authorization signing unavailable") from None
+    except ResponseForbidden:
+        raise _error(403, "poll_unavailable", "Response poll unavailable") from None
+    except ResponseConflict:
+        raise _error(409, "poll_unavailable", "Response poll unavailable") from None
+    if wire is not None:
+        return Response(content=wire, media_type="application/json", headers=NO_STORE)
+    headers = dict(NO_STORE)
+    if continuation is not None:
+        headers[_CURSOR_HEADER] = _format_cursor(continuation)
+    return Response(status_code=204, headers=headers)
+
+
+@communication_router.post("/agent/actions/{action_id}/ack", response_model=AttemptAccepted)
+def acknowledge(action_id: AgentIdentifier, body: AcknowledgeRequest, response: Response,
+                agent: CommunicationAgent, service: ExecutionService):
+    response.headers.update(NO_STORE)
+    identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
+    attempt = _invoke(service.acknowledge, identity, agent)
+    return AttemptAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state)
+
+
+@communication_router.post("/agent/actions/{action_id}/result", response_model=OutcomeAccepted)
+def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: Response,
+                   agent: CommunicationAgent, service: ExecutionService):
+    response.headers.update(NO_STORE)
+    identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
+    attempt = _invoke(service.report_outcome, identity, agent, body.outcome)
+    return OutcomeAccepted(
+        attempt_id=attempt.identity.attempt_id, state=attempt.state,
+        outcome_verified=attempt.state in {AttemptState.SUCCEEDED, AttemptState.NO_OP, AttemptState.FAILED},
+    )
+
+
+router.include_router(communication_router)

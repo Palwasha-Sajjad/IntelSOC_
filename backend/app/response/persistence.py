@@ -84,9 +84,10 @@ class ResponseRepository:
         )
         return (row["role"], row["status"]) if row else None
 
-    def device(self, device_id: UUID) -> RegisteredDevice | None:
+    def device(self, device_id: UUID, *, exclusive: bool = False) -> RegisteredDevice | None:
+        lock = "FOR UPDATE" if exclusive else "FOR SHARE"
         row = self._one(
-            "SELECT platform, status, criticality FROM public.registered_devices WHERE device_id = %s FOR SHARE",
+            "SELECT platform, status, criticality FROM public.registered_devices WHERE device_id = %s " + lock,
             (device_id,),
         )
         return RegisteredDevice(**row) if row else None

@@ -2416,3 +2416,367 @@ def test_postgres_worker_finishes_full_sweep_and_recovers_failed_expiry(world, m
         job.process_cycle()
     assert service.get_action(late[0], admin).execution_state is ExecutionState.EXPIRED
     assert all(conn.closed for conn in opened)
+
+
+
+_AGENT_API = "/api/v1/response/agent"
+_AGENT_POLL = _AGENT_API + "/poll"
+
+
+@pytest.fixture
+def agent_communication_world(execution_world, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import response_agents as routes
+    from app.main import app
+    from app.response import agent_service
+    from app.response.dispatch import ResponseDispatchService
+
+    w = execution_world
+    dispatch = ResponseDispatchService(connect=w.connect, signing_key=w.signing_key)
+    monkeypatch.setattr(routes, "enforce_response_agent_communication_source_limit", lambda *_: None)
+    monkeypatch.setattr(agent_service, "enforce_response_agent_communication_credential_limit", lambda *_: None)
+    monkeypatch.setattr(app, "dependency_overrides", {
+        routes.get_agent_service: lambda: w.agents,
+        routes.get_poll_service: lambda: dispatch,
+        routes.get_execution_service: lambda: dispatch,
+    })
+    w.api_dispatch = dispatch
+    w.client = TestClient(app)
+    w.headers = {"Authorization": "Bearer " + w.issued.credential}
+    return w
+
+
+def test_postgres_agent_communication_binds_wire_ack_and_results(agent_communication_world):
+    from hashlib import sha256
+
+    from app.response.signed_actions import verify_action_envelope
+
+    w = agent_communication_world
+    issued = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+    assert issued.status_code == 200 and issued.headers["cache-control"] == "no-store"
+    with w.connect() as conn:
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        persisted = conn.execute("""
+            SELECT device_id, credential_id, state, authorization_digest, authorization_expires_at, owner_id
+            FROM public.response_execution_attempts WHERE action_id=%s
+        """, (w.action.action_id,)).fetchone()
+    proof = verify_action_envelope(
+        issued.content, trusted_keys=w.trusted_keys, expected_device_id=w.device,
+        expected_credential_id=w.issued.credential_id, now=now, protected_targets=ProtectedTargets(),
+    )
+    assert proof.action_id == w.action.action_id
+    assert persisted[:5] == (
+        w.device, w.issued.credential_id, "DISPATCHED", sha256(issued.content).hexdigest(), proof.expires_at,
+    )
+    assert persisted[-1].int and str(persisted[-1]) not in issued.text
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+    body = {"attempt_id": str(proof.attempt_id)}
+    url = f"{_AGENT_API}/actions/{w.action.action_id}"
+    assert w.client.post(f"{_AGENT_API}/actions/{uuid4()}/ack", json=body, headers=w.headers).status_code == 404
+    assert w.client.post(url + "/ack", json={"attempt_id": str(uuid4())}, headers=w.headers).status_code == 404
+
+    for _ in range(2):
+        response = w.client.post(url + "/ack", json=body, headers=w.headers)
+        assert response.status_code == 200 and response.json()["state"] == "EXECUTING"
+    response = w.client.post(url + "/result", json=body | {"outcome": "execution_failed"}, headers=w.headers)
+    assert response.status_code == 200 and response.json() == body | {"state": "EXECUTING", "outcome_verified": False}
+    response = w.client.post(url + "/result", json=body | {"outcome": "inconclusive"}, headers=w.headers)
+    assert response.status_code == 200 and response.json() == body | {"state": "UNKNOWN", "outcome_verified": False}
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+    _, audits = action_events(w.connect, w.action.action_id)
+    assert audits.count("execution_acknowledged") == 1 and audits.count("execution_outcome") == 1
+    assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.UNKNOWN
+
+
+@pytest.mark.parametrize("different_actions", [False, True])
+def test_postgres_concurrent_agent_polls_serialize_per_device(agent_communication_world, monkeypatch, different_actions):
+    w = agent_communication_world
+    second = w.response.create_manual(
+        replace(w.request, idempotency_key="poll-competitor"), w.admin, directly_authorized=True,
+    )
+    w.response.queue(second.action_id)
+    from app.api.routes.response_agents import _format_cursor
+    from app.response.execution_persistence import PollCursor
+
+    with w.connect() as conn:
+        cutoff = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    after_first = _format_cursor(PollCursor(cutoff, w.action.created_at, w.action.action_id))
+    both = Barrier(2)
+    original = w.api_dispatch._issue_on_poll
+    actions = []
+
+    def synchronized(principal, action_id):
+        actions.append(action_id)
+        if len(actions) <= 2:
+            both.wait(timeout=8)
+        return original(principal, action_id)
+
+    monkeypatch.setattr(w.api_dispatch, "_issue_on_poll", synchronized)
+    payloads = [{}, {"cursor": after_first} if different_actions else {}]
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        futures = [callers.submit(w.client.post, _AGENT_POLL, json=body, headers=w.headers) for body in payloads]
+        responses = [future.result(timeout=15) for future in futures]
+    assert sorted(response.status_code for response in responses) == [200, 204]
+    assert len(set(actions[:2])) == (2 if different_actions else 1)
+    with w.connect() as conn:
+        assert conn.execute("""
+            SELECT state, count(*) FROM public.response_execution_attempts WHERE device_id=%s GROUP BY state
+        """, (w.device,)).fetchall() == [("DISPATCHED", 1)]
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+
+
+@pytest.mark.parametrize("phase", ["before_issuance", "after_commit"])
+def test_postgres_agent_poll_revalidates_replaced_credential(agent_communication_world, monkeypatch, phase):
+    w = agent_communication_world
+    ready, proceed = Event(), Event()
+    method = "_issue_on_poll" if phase == "before_issuance" else "_require_fresh_authorization"
+    original = getattr(w.api_dispatch, method)
+
+    def pause(*args, **kwargs):
+        ready.set()
+        assert proceed.wait(timeout=8)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(w.api_dispatch, method, pause)
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        future = caller.submit(w.client.post, _AGENT_POLL, json={}, headers=w.headers)
+        try:
+            assert ready.wait(timeout=8)
+            replacement = exchange(w.agents, w.device, w.agents.authorize_enrollment(
+                w.device, w.admin, replaces=w.issued.credential_id,
+            ))
+        finally:
+            proceed.set()
+        response = future.result(timeout=12)
+    if phase == "before_issuance":
+        assert response.status_code == 403
+        assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.QUEUED
+        assert "execution_issued" not in action_events(w.connect, w.action.action_id)[1]
+    else:
+        assert response.status_code == 503 and response.json()["detail"]["code"] == "authorization_committed_unavailable"
+        assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.DISPATCHED
+        assert w.client.post(_AGENT_POLL, json={}, headers={"Authorization": "Bearer " + replacement.credential}).status_code == 204
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 401
+    assert "signature" not in response.text
+
+
+def test_postgres_agent_cross_device_and_revoked_credential_cannot_report(agent_communication_world):
+    w = agent_communication_world
+    payload = w.client.post(_AGENT_POLL, json={}, headers=w.headers).json()["payload"]
+    other = uuid4()
+    with w.connect() as conn:
+        conn.execute("""
+            INSERT INTO public.registered_devices(device_id, hostname, platform, status)
+            VALUES (%s,'synthetic other','linux','active')
+        """, (other,))
+    another = exchange(w.agents, other, w.agents.authorize_enrollment(other, w.admin))
+    body = {"attempt_id": payload["attempt_id"]}
+    other_headers = {"Authorization": "Bearer " + another.credential}
+    base = f"{_AGENT_API}/actions/{payload['action_id']}"
+    assert w.client.post(base + "/ack", json=body, headers=other_headers).status_code == 404
+    assert w.client.post(_AGENT_POLL, json={}, headers=other_headers).status_code == 204
+    w.agents.revoke_credential(w.device, w.issued.credential_id, w.admin)
+    assert w.client.post(base + "/result", json=body | {"outcome": "inconclusive"}, headers=w.headers).status_code == 401
+    assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.DISPATCHED
+
+
+@pytest.mark.parametrize("operation", ["poll", "ack", "result"])
+def test_postgres_agent_communication_rolls_back_audit_failure(agent_communication_world, operation):
+    from psycopg import sql
+
+    w = agent_communication_world
+    if operation == "poll":
+        path, body, before, event = _AGENT_POLL, {}, ExecutionState.QUEUED, "execution_issued"
+    else:
+        wire = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+        assert wire.status_code == 200
+        payload = wire.json()["payload"]
+        body = {"attempt_id": payload["attempt_id"]}
+        base = f"{_AGENT_API}/actions/{payload['action_id']}"
+        path = base + "/" + operation
+        before, event = ExecutionState.DISPATCHED, "execution_acknowledged"
+        if operation == "result":
+            assert w.client.post(base + "/ack", json=body, headers=w.headers).status_code == 200
+            body["outcome"] = "inconclusive"
+            before, event = ExecutionState.EXECUTING, "execution_outcome"
+    with w.connect() as conn:
+        conn.execute(sql.SQL("""
+            ALTER TABLE public.response_audit_logs ADD CONSTRAINT synthetic_communication_failure
+            CHECK (event_type <> {}) NOT VALID
+        """).format(sql.Literal(event)))
+    try:
+        response = w.client.post(path, json=body, headers=w.headers)
+        assert response.status_code == 503 and "signature" not in response.text
+        assert w.response.get_action(w.action.action_id, w.admin).execution_state is before
+        _, events = action_events(w.connect, w.action.action_id)
+        assert event not in events
+        if operation == "poll":
+            assert "execution_reserved" not in events
+        with w.connect() as conn:
+            rows = conn.execute("""
+                SELECT state FROM public.response_execution_attempts WHERE action_id=%s
+            """, (w.action.action_id,)).fetchall()
+        assert rows == ([] if operation == "poll" else [(before.value,)])
+    finally:
+        with w.connect() as conn:
+            conn.execute("ALTER TABLE public.response_audit_logs DROP CONSTRAINT synthetic_communication_failure")
+    assert w.client.post(path, json=body, headers=w.headers).status_code == 200
+
+
+def test_postgres_agent_poll_commit_failure_exposes_no_authorization(agent_communication_world):
+    w = agent_communication_world
+    with w.connect() as conn:
+        conn.execute("""
+            CREATE FUNCTION public.synthetic_poll_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE check_violation USING MESSAGE = 'synthetic private failure';
+            END
+            $$
+        """)
+        conn.execute("""
+            CREATE CONSTRAINT TRIGGER synthetic_poll_commit_failure
+            AFTER INSERT ON public.response_audit_logs DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.event_type = 'execution_issued')
+            EXECUTE FUNCTION public.synthetic_poll_commit_failure()
+        """)
+    try:
+        failed = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+        assert failed.status_code == 503 and failed.json()["detail"]["code"] == "unavailable"
+        assert "signature" not in failed.text and "synthetic" not in failed.text
+        assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.QUEUED
+        assert "execution_reserved" not in action_events(w.connect, w.action.action_id)[1]
+        with w.connect() as conn:
+            assert conn.execute("""
+                SELECT count(*) FROM public.response_execution_attempts WHERE action_id=%s
+            """, (w.action.action_id,)).fetchone() == (0,)
+    finally:
+        with w.connect() as conn:
+            conn.execute("DROP TRIGGER synthetic_poll_commit_failure ON public.response_audit_logs")
+            conn.execute("DROP FUNCTION public.synthetic_poll_commit_failure()")
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 200
+
+
+def test_postgres_agent_poll_post_commit_expiry_returns_no_authorization(agent_communication_world, monkeypatch):
+    w = agent_communication_world
+    with w.connect() as conn:
+        conn.execute("""
+            UPDATE public.response_actions SET execution_deadline=clock_timestamp()+interval '3 seconds'
+            WHERE action_id=%s
+        """, (w.action.action_id,))
+    original = w.api_dispatch._require_fresh_authorization
+
+    def delay(checked, expires, **kwargs):
+        with w.connect() as conn:
+            remaining = conn.execute("SELECT extract(epoch FROM %s - clock_timestamp())", (expires,)).fetchone()[0]
+        if remaining > 0:
+            sleep(float(remaining) + 0.02)
+        return original(checked, expires, **kwargs)
+
+    monkeypatch.setattr(w.api_dispatch, "_require_fresh_authorization", delay)
+    response = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "authorization_committed_unavailable"
+    assert "signature" not in response.text
+    assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.DISPATCHED
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+    assert action_events(w.connect, w.action.action_id)[1].count("execution_issued") == 1
+
+
+def test_postgres_agent_poll_continuation_advances_past_incompatible_actions(agent_communication_world):
+    from app.response.dispatch import POLL_CANDIDATE_LIMIT
+
+    w = agent_communication_world
+    w.response.cancel(w.action.action_id, w.admin, reason="Synthetic queue setup")
+    for index in range(POLL_CANDIDATE_LIMIT):
+        request = replace(temporary_block(w.request), idempotency_key=f"poll-incompatible-{index}")
+        action = w.response.create_manual(request, w.admin, directly_authorized=True)
+        w.response.queue(action.action_id)
+    allowed = w.response.create_manual(
+        replace(w.request, idempotency_key="poll-compatible"), w.admin, directly_authorized=True,
+    )
+    w.response.queue(allowed.action_id)
+    only_scan = heartbeat_report("linux").model_copy(update={"reported_capabilities": ("scan_endpoint",)})
+    w.agents.heartbeat(w.principal, only_scan)
+    page = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+    assert page.status_code == 204 and not page.content
+    continuation = page.headers["X-IntelSOC-Poll-Cursor"]
+    delivered = w.client.post(_AGENT_POLL, json={"cursor": continuation}, headers=w.headers)
+    assert delivered.status_code == 200
+    assert delivered.json()["payload"]["action_id"] == str(allowed.action_id)
+
+
+
+def test_postgres_agent_poll_finishes_scan_during_continuous_arrivals(agent_communication_world):
+    from app.api.routes.response_agents import _parse_cursor
+
+    w = agent_communication_world
+    template = w.response.create_manual(
+        replace(temporary_block(w.request), idempotency_key="finite-scan-template"), w.admin,
+        directly_authorized=True,
+    )
+    w.response.queue(template.action_id)
+
+    def append_candidates(count):
+        identifiers = sorted(uuid4() for _ in range(count))
+        with w.connect() as conn:
+            conn.execute("""
+                INSERT INTO public.response_actions
+                    (action_id, device_id, action_type, authorization_mode, execution_state,
+                     target_key, parameters, requested_by, mitigation_duration_seconds, reason,
+                     created_at, updated_at, execution_deadline, policy_snapshot)
+                SELECT unnest(%s::uuid[]), device_id, action_type, authorization_mode, execution_state,
+                       target_key, parameters, requested_by, mitigation_duration_seconds, reason,
+                       statement_timestamp(), statement_timestamp(), execution_deadline, policy_snapshot
+                FROM public.response_actions WHERE action_id=%s
+            """, (identifiers, template.action_id))
+            conn.execute("""
+                INSERT INTO public.response_approvals
+                    (approval_id, action_id, decision, actor_type, actor_user_id, reason, authorization_policy_revision,
+                     decided_at)
+                SELECT id, id, 'approved', 'administrator', %s, 'Synthetic approval', 1, clock_timestamp()
+                FROM unnest(%s::uuid[]) AS id
+            """, (w.admin.user_id, identifiers))
+        return identifiers
+
+    # Old scan has thirteen full pages. Most candidates share one ordering timestamp.
+    initial = [w.action.action_id, template.action_id, *append_candidates(154)]
+    incompatible = heartbeat_report("linux").model_copy(update={"reported_capabilities": ("sinkhole_domain",)})
+    w.agents.heartbeat(w.principal, incompatible)
+    response = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+    assert response.status_code == 204
+    cursor = response.headers["X-IntelSOC-Poll-Cursor"]
+    cutoff = _parse_cursor(cursor).cutoff
+    assert _parse_cursor(cursor).action_id == initial[11]
+
+    scan_only = heartbeat_report("linux").model_copy(update={"reported_capabilities": ("scan_endpoint",)})
+    w.agents.heartbeat(w.principal, scan_only)
+    arrivals = []
+    for page in range(1, 13):
+        arrivals.extend(append_candidates(12))
+        response = w.client.post(_AGENT_POLL, json={"cursor": cursor}, headers=w.headers)
+        assert response.status_code == 204 and not response.content
+        cursor = response.headers["X-IntelSOC-Poll-Cursor"]
+        checkpoint = _parse_cursor(cursor)
+        assert checkpoint.cutoff == cutoff and checkpoint.action_id == initial[12 * (page + 1) - 1]
+
+    arrivals.extend(append_candidates(12))
+    response = w.client.post(_AGENT_POLL, json={"cursor": cursor}, headers=w.headers)
+    assert response.status_code == 204 and "X-IntelSOC-Poll-Cursor" not in response.headers
+    with w.connect() as conn:
+        assert conn.execute("""
+            SELECT count(*) FROM public.response_actions WHERE action_id=ANY(%s) AND created_at >= %s
+        """, (arrivals, cutoff)).fetchone() == (len(arrivals),)
+    # A fresh scan can select newly committed work. A caller-supplied cursor still
+    # only changes its paging position, and all candidates recheck eligibility.
+    from app.api.routes.response_agents import _format_cursor
+    from app.response.execution_persistence import PollCursor
+    with w.connect() as conn:
+        fresh = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    tail = _parse_cursor(cursor)
+    moved = w.client.post(_AGENT_POLL, json={
+        "cursor": _format_cursor(PollCursor(fresh, tail.created_at, tail.action_id)),
+    }, headers=w.headers)
+    assert moved.status_code == 204 and _parse_cursor(moved.headers["X-IntelSOC-Poll-Cursor"]).action_id in arrivals
+    restarted = w.client.post(_AGENT_POLL, json={}, headers=w.headers)
+    assert restarted.status_code == 200
+    assert restarted.json()["payload"]["action_id"] == str(w.action.action_id)

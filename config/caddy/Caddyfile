@@ -25,6 +25,17 @@ https://{$INTELSOC_GATEWAY_HOST}:8445 {
 		reverse_proxy 127.0.0.1:8000
 	}
 
+	@response_agent_communication {
+		method POST
+		path_regexp response_agent_communication ^/api/v1/response/agent/(poll|actions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(ack|result))$
+	}
+	handle @response_agent_communication {
+		request_body {
+			max_size 2048
+		}
+		reverse_proxy 127.0.0.1:8000
+	}
+
 	handle /api/v1/health {
 		reverse_proxy 127.0.0.1:8000
 	}

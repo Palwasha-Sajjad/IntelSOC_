@@ -1,0 +1,309 @@
+"""Agent communication HTTP contracts and isolated service boundary tests."""
+
+from datetime import timedelta
+from hashlib import sha256
+from pathlib import Path
+import re
+from unittest.mock import MagicMock, Mock
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.api.routes import response_agents as routes
+from app.main import app
+from app.response import agent_service, dispatch
+from app.response.domain import ProtectedTargets
+from app.response.execution_persistence import AttemptState, PollCursor
+from app.response.service import ResponseForbidden, ResponseStorageError
+from app.response.signed_actions import verify_action_envelope
+from app.services import auth_rate_limit_service as quotas
+
+from test_response_agent import agent
+from test_response_execution import execution
+from test_response_service import NOW, setup
+
+
+BASE = "/api/v1/response/agent"
+POLL = BASE + "/poll"
+
+
+@pytest.fixture
+def communication(execution, agent, monkeypatch):
+    r = execution
+    source = Mock()
+    credential = Mock()
+    monkeypatch.setattr(routes, "enforce_response_agent_communication_source_limit", source)
+    monkeypatch.setattr(agent_service, "enforce_response_agent_communication_credential_limit", credential)
+    monkeypatch.setattr(app, "dependency_overrides", {
+        routes.get_agent_service: lambda: agent.service,
+        routes.get_poll_service: lambda: r.service,
+        routes.get_execution_service: lambda: r.service,
+    })
+    headers = {"Authorization": "Bearer " + agent.credential}
+
+    def busy(device):
+        return any(row.identity.device_id == device and row.state in {
+            AttemptState.RESERVED, AttemptState.DISPATCHED, AttemptState.EXECUTING, AttemptState.UNKNOWN,
+        } for row in r.state.attempts.values())
+
+    def identity(action_id, attempt_id, device_id, credential_id):
+        row = r.state.attempts.get(attempt_id)
+        if row and (action_id, device_id, credential_id) == (
+            row.identity.action_id, row.identity.device_id, row.identity.credential_id,
+        ):
+            return row.identity
+        return None
+
+    r.repo.device_has_unresolved_attempt.side_effect = busy
+    r.repo.queued_candidates.return_value = [{"action_id": r.identity.action_id, "created_at": NOW}]
+    r.repo.agent_attempt_identity.side_effect = identity
+    return r, TestClient(app), headers, source, credential
+
+
+def action_path(action_id, operation):
+    return f"{BASE}/actions/{action_id}/{operation}"
+
+
+def test_poll_returns_exact_wire_and_round_trips_acknowledgement_and_reports(communication):
+    r, client, headers, source, credential = communication
+    response = client.post(POLL, json={}, headers=headers)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    proof = verify_action_envelope(
+        response.content, trusted_keys=r.trusted_keys, expected_device_id=r.identity.device_id,
+        expected_credential_id=r.identity.credential_id, now=NOW, protected_targets=ProtectedTargets(),
+    )
+    assert proof.action_id == r.identity.action_id
+    record = r.state.attempts[proof.attempt_id]
+    assert record.authorization_digest == sha256(response.content).hexdigest()
+    assert record.identity.owner_id != r.identity.owner_id
+    assert [call.args[3] for call in r.repo.append_audit.call_args_list] == ["execution_reserved", "execution_issued"]
+    assert client.post(POLL, json={}, headers=headers).status_code == 204
+    ack = action_path(proof.action_id, "ack")
+    report = action_path(proof.action_id, "result")
+    body = {"attempt_id": str(proof.attempt_id)}
+    for _ in range(2):
+        response = client.post(ack, json=body, headers=headers)
+        assert response.status_code == 200 and response.json()["state"] == "EXECUTING"
+        assert response.headers["cache-control"] == "no-store"
+    for _ in range(2):
+        response = client.post(report, json=body | {"outcome": "postcondition_verified"}, headers=headers)
+        assert response.status_code == 200
+        assert response.json() == body | {"state": "EXECUTING", "outcome_verified": False}
+        assert response.headers["cache-control"] == "no-store"
+    response = client.post(report, json=body | {"outcome": "inconclusive"}, headers=headers)
+    assert response.json() == body | {"state": "UNKNOWN", "outcome_verified": False}
+    assert client.post(POLL, json={}, headers=headers).status_code == 204
+    assert [call.args[3] for call in r.repo.append_audit.call_args_list].count("execution_acknowledged") == 1
+    assert [call.args[3] for call in r.repo.append_audit.call_args_list].count("execution_outcome") == 1
+    assert source.call_args_list[0].args[0] == "poll"
+    assert credential.call_args_list[0].args == ("poll", r.identity.credential_id)
+
+
+@pytest.mark.parametrize("op", ["poll", "ack", "result"])
+@pytest.mark.parametrize("credential_kind", ["absent", "other_scheme", "duplicated", "invalid_token"])
+def test_communication_rejects_non_agent_authentication(communication, op, credential_kind):
+    r, client, headers, _, credential = communication
+    path = POLL if op == "poll" else action_path(r.identity.action_id, op)
+    body = {} if op == "poll" else {"attempt_id": str(r.identity.attempt_id)}
+    if op == "result":
+        body["outcome"] = "inconclusive"
+    cases = {
+        "absent": {"Cookie": "intelsoc_session=synthetic", "X-IntelSOC-Key": "synthetic-ingest"},
+        "other_scheme": {"Authorization": "IntelSOC synthetic"},
+        "duplicated": list(headers.items()) * 2,
+        "invalid_token": {"Authorization": "Bearer synthetic-invalid-token"},
+    }
+    response = client.post(path, json=body, headers=cases[credential_kind])
+    assert response.status_code == 401 and response.headers["cache-control"] == "no-store"
+    credential.assert_not_called()
+    r.repo.insert_attempt.assert_not_called()
+
+
+@pytest.mark.parametrize(("op", "body"), [
+    ("poll", {"device_id": "synthetic"}),
+    ("poll", {"cursor": "synthetic"}),
+    ("poll", {"cursor": 1}),
+    ("ack", {"attempt_id": 1}),
+    ("ack", {"attempt_id": str(uuid4()), "owner_id": str(uuid4())}),
+    ("result", {"attempt_id": str(uuid4()), "outcome": "inconclusive", "verified": True}),
+    ("result", {"attempt_id": str(uuid4()), "outcome": "inconclusive", "stdout": "synthetic"}),
+    ("result", {"attempt_id": str(uuid4()), "outcome": "lease_expired"}),
+])
+def test_communication_schema_rejects_unauthorized_input(communication, op, body):
+    r, client, headers, _, _ = communication
+    path = POLL if op == "poll" else action_path(r.identity.action_id, op)
+    response = client.post(path, json=body, headers=headers)
+    assert response.status_code == 422 and response.headers["cache-control"] == "no-store"
+    assert "synthetic" not in response.text and "stdout" not in response.text
+    r.repo.insert_attempt.assert_not_called()
+    r.repo.save_attempt.assert_not_called()
+
+
+def test_source_quota_precedes_parsing_and_body_limit_is_enforced(communication):
+    r, client, headers, source, credential = communication
+    source.side_effect = quotas.ResponseMutationRateLimitExceeded(7)
+    response = client.post(POLL, content=b"bad input", headers=headers | {"Content-Type": "application/json"})
+    assert response.status_code == 429 and response.headers["retry-after"] == "7"
+    source.side_effect = None
+    response = client.post(POLL, content=iter([b" " * 1100, b" " * 1100]), headers=headers)
+    assert response.status_code == 413 and response.headers["cache-control"] == "no-store"
+    credential.assert_not_called()
+    r.repo.insert_attempt.assert_not_called()
+
+
+def test_credential_quota_and_storage_fail_closed(communication):
+    r, client, headers, _, credential = communication
+    credential.side_effect = quotas.ResponseMutationRateLimitExceeded(11)
+    assert client.post(POLL, json={}, headers=headers).headers["retry-after"] == "11"
+    credential.side_effect = None
+    r.repo.queued_candidates.side_effect = ResponseStorageError("synthetic storage details")
+    response = client.post(POLL, json={}, headers=headers)
+    assert response.status_code == 503 and response.headers["cache-control"] == "no-store"
+    assert "synthetic" not in response.text
+    r.repo.insert_attempt.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_missing_or_invalid_signing_key_returns_sanitized_error(communication, monkeypatch, invalid):
+    r, client, headers, _, _ = communication
+    monkeypatch.delitem(app.dependency_overrides, routes.get_poll_service)
+    monkeypatch.delenv("INTELSOC_ACTION_SIGNING_PRIVATE_KEY", raising=False)
+    monkeypatch.delenv("INTELSOC_ACTION_SIGNING_PUBLIC_KEY", raising=False)
+    if invalid:
+        monkeypatch.setenv("INTELSOC_ACTION_SIGNING_PRIVATE_KEY", "synthetic-invalid")
+        monkeypatch.setenv("INTELSOC_ACTION_SIGNING_PUBLIC_KEY", "synthetic-invalid")
+    response = client.post(POLL, json={}, headers=headers)
+    assert "synthetic-invalid" not in response.text
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "signing_unavailable"
+    assert response.headers["cache-control"] == "no-store"
+    r.repo.insert_attempt.assert_not_called()
+
+
+def test_poll_cursor_carries_progress_after_an_ineligible_page(communication, monkeypatch):
+    r, client, headers, _, _ = communication
+    candidates = [{"action_id": uuid4(), "created_at": NOW + timedelta(seconds=index - dispatch.POLL_CANDIDATE_LIMIT)}
+                  for index in range(dispatch.POLL_CANDIDATE_LIMIT)]
+    r.repo.queued_candidates.side_effect = [candidates, [{"action_id": r.identity.action_id, "created_at": NOW}]]
+    issue = r.service._issue_on_poll
+    def selectively_issue(principal, action_id):
+        if action_id != r.identity.action_id:
+            raise ResponseForbidden("synthetic denied")
+        return issue(principal, action_id)
+    monkeypatch.setattr(r.service, "_issue_on_poll", selectively_issue)
+    first = client.post(POLL, json={}, headers=headers)
+    assert first.status_code == 204 and not first.content
+    cursor = first.headers["X-IntelSOC-Poll-Cursor"]
+    response = client.post(POLL, json={"cursor": cursor}, headers=headers)
+    assert response.status_code == 200
+    last = candidates[-1]
+    r.repo.queued_candidates.assert_called_with(
+        r.identity.device_id, NOW, PollCursor(NOW, last["created_at"], last["action_id"]), dispatch.POLL_CANDIDATE_LIMIT,
+    )
+
+
+def test_agent_action_and_attempt_are_exact_and_ack_expiry_boundary_is_exclusive(communication):
+    r, client, headers, _, _ = communication
+    response = client.post(POLL, json={}, headers=headers)
+    payload = response.json()["payload"]
+    action, attempt = payload["action_id"], payload["attempt_id"]
+    assert client.post(action_path(uuid4(), "ack"), json={"attempt_id": attempt}, headers=headers).status_code == 404
+    assert client.post(action_path("bad-id", "ack"), json={"attempt_id": attempt}, headers=headers).status_code == 422
+    record = next(iter(r.state.attempts.values()))
+    r.repo.now.return_value = record.authorization_expires_at
+    response = client.post(action_path(action, "ack"), json={"attempt_id": attempt}, headers=headers)
+    assert response.status_code == 409 and record.state is AttemptState.DISPATCHED
+
+
+def test_committed_unavailability_is_distinct_and_never_repolled(communication, monkeypatch):
+    r, client, headers, _, _ = communication
+    withheld = Mock(side_effect=dispatch.CommittedAuthorizationUnavailable("synthetic private reason"))
+    monkeypatch.setattr(r.service, "_require_fresh_authorization", withheld)
+    response = client.post(POLL, json={}, headers=headers)
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "authorization_committed_unavailable"
+    assert "synthetic" not in response.text and "signature" not in response.text
+    assert next(iter(r.state.attempts.values())).state is AttemptState.DISPATCHED
+    assert client.post(POLL, json={}, headers=headers).status_code == 204
+    withheld.assert_called_once()
+
+
+def test_gateway_exposes_only_canonical_post_communication_routes():
+    config = (Path(__file__).resolve().parents[2] / "config/caddy/Caddyfile").read_text(encoding="utf-8")
+    public, private = config.split("# Private IntelSOC dashboard gateway.")
+    matcher, = re.findall(r"(?m)^\s*path_regexp response_agent_communication (\^.*\$)$", public)
+    assert re.search(r"@response_agent_communication\s*\{\s*method POST", public)
+    assert re.search(r"handle @response_agent_communication\s*\{\s*request_body\s*\{\s*max_size 2048", public)
+    for path in (POLL, action_path(uuid4(), "ack"), action_path(uuid4(), "result")):
+        assert re.fullmatch(matcher, path)
+        assert not re.fullmatch(matcher, path + "/")
+    for path in ("/api/v1/response/actions", BASE + "-admin/devices", BASE + "/heartbeat", BASE + "/poll/other"):
+        assert not re.fullmatch(matcher, path)
+    assert "@response_agent_communication" not in private
+
+
+@pytest.mark.parametrize("operation, expected", [("poll", (2400, 24)), ("ack", (1200, 60)), ("result", (1200, 60))])
+def test_agent_communication_quotas_use_separate_source_and_credential_keys(monkeypatch, operation, expected):
+    redis_client = MagicMock()
+    evaluation = redis_client.return_value.__enter__.return_value.eval
+    evaluation.return_value = (1, 0)
+    monkeypatch.setattr(quotas.redis, "Redis", redis_client)
+    source, identifier = "192.0.2.1", uuid4()
+    quotas.enforce_response_agent_communication_source_limit(operation, source)
+    quotas.enforce_response_agent_communication_credential_limit(operation, identifier)
+    for call, bucket, raw, limit in zip(evaluation.call_args_list, ("ip", "id"), (source, str(identifier)), expected):
+        script, key_count, key, *args = call.args
+        assert script is quotas.PROVISIONING_RATE_LIMIT_SCRIPT and key_count == 1
+        assert key.startswith(f"intelsoc:response:agent:{operation}:{bucket}:") and raw not in key
+        assert args == [60, limit, 0, 0, 1]
+
+
+@pytest.mark.parametrize("variant", ["oversized", "malformed", "future", "same_time", "reversed", "noncanonical", "nil"])
+def test_poll_rejects_invalid_continuation_boundaries(communication, variant):
+    r, client, headers, _, _ = communication
+    cutoff, previous = NOW, NOW - timedelta(seconds=1)
+    if variant == "future":
+        cutoff += timedelta(seconds=1)
+    if variant == "same_time":
+        previous = cutoff
+    if variant == "reversed":
+        previous = cutoff + timedelta(seconds=1)
+    cursor = routes._format_cursor(PollCursor(cutoff, previous, r.identity.action_id))
+    if variant == "oversized":
+        cursor += "x"
+    if variant == "malformed":
+        cursor = cursor.replace("|", "/", 1)
+    if variant == "noncanonical":
+        cursor = cursor.replace("+00:00", "-00:00", 1)
+    if variant == "nil":
+        cursor = cursor[:-36] + "00000000-0000-0000-0000-000000000000"
+    response = client.post(POLL, json={"cursor": cursor}, headers=headers)
+    assert response.status_code == 422 and response.headers["cache-control"] == "no-store"
+    assert cursor not in response.text
+    r.repo.queued_candidates.assert_not_called()
+    r.repo.insert_attempt.assert_not_called()
+
+
+def test_poll_completion_discards_cursor_and_next_scan_reads_fresh_boundary(communication):
+    r, client, headers, _, _ = communication
+    cursor = PollCursor(NOW, NOW - timedelta(seconds=1), uuid4())
+    r.repo.queued_candidates.return_value = []
+    new_cutoff = NOW + timedelta(seconds=5)
+    r.repo.now.return_value = new_cutoff
+    completed = client.post(POLL, json={"cursor": routes._format_cursor(cursor)}, headers=headers)
+    assert completed.status_code == 204 and not completed.content
+    assert routes._CURSOR_HEADER not in completed.headers
+    r.repo.queued_candidates.assert_called_with(r.identity.device_id, NOW, cursor, 12)
+    started = client.post(POLL, json={}, headers=headers)
+    assert started.status_code == 204 and routes._CURSOR_HEADER not in started.headers
+    r.repo.queued_candidates.assert_called_with(r.identity.device_id, new_cutoff, None, 12)
+
+
+def test_cursor_with_foreign_action_uuid_cannot_change_device_scope(communication):
+    r, client, headers, _, _ = communication
+    foreign_action = uuid4()
+    cursor = PollCursor(NOW, NOW - timedelta(seconds=1), foreign_action)
+    r.repo.queued_candidates.return_value = []
+    response = client.post(POLL, json={"cursor": routes._format_cursor(cursor)}, headers=headers)
+    assert response.status_code == 204
+    r.repo.queued_candidates.assert_called_once_with(r.identity.device_id, NOW, cursor, 12)
+    r.repo.insert_attempt.assert_not_called()

@@ -68,6 +68,13 @@ class ExecutionAttempt:
         return cls(identity, **fields)
 
 
+@dataclass(frozen=True)
+class PollCursor:
+    cutoff: datetime
+    created_at: datetime
+    action_id: UUID
+
+
 class ExecutionRepository(AgentRepository):
     def execution_readiness(self, device_id: UUID, credential_id: UUID):
         return self._one(
@@ -85,6 +92,43 @@ class ExecutionRepository(AgentRepository):
             """, (action_id, attempt_id),
         )
         return ExecutionAttempt.from_row(row) if row else None
+
+    def queued_candidates(self, device_id: UUID, cutoff: datetime, after: PollCursor | None, limit: int):
+        query = """
+            SELECT created_at, action_id FROM public.response_actions
+            WHERE device_id=%s AND execution_state='QUEUED' AND execution_deadline > clock_timestamp()
+              AND created_at < %s
+            AND NOT EXISTS (
+                SELECT 1 FROM public.response_execution_attempts AS a
+                WHERE a.action_id=response_actions.action_id
+                  AND a.state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
+            )
+        """
+        parameters = (device_id, cutoff)
+        if after is not None:
+            query += " AND (created_at, action_id) > (%s, %s)"
+            parameters += (after.created_at, after.action_id)
+        return self.cursor.execute(
+            query + " ORDER BY created_at, action_id LIMIT %s", (*parameters, limit),
+        ).fetchall()
+
+    def device_has_unresolved_attempt(self, device_id: UUID) -> bool:
+        # Caller holds the device row exclusively for on-demand issuance.
+        return self._one("""
+            SELECT EXISTS (
+                SELECT 1 FROM public.response_execution_attempts
+                WHERE device_id=%s AND state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
+            ) AS busy
+        """, (device_id,))["busy"]
+
+    def agent_attempt_identity(
+        self, action_id: UUID, attempt_id: UUID, device_id: UUID, credential_id: UUID,
+    ) -> AttemptIdentity | None:
+        row = self._one("""
+            SELECT owner_id FROM public.response_execution_attempts
+            WHERE action_id=%s AND attempt_id=%s AND device_id=%s AND credential_id=%s
+        """, (action_id, attempt_id, device_id, credential_id))
+        return AttemptIdentity(action_id, attempt_id, device_id, credential_id, row["owner_id"]) if row else None
 
     def insert_attempt(self, identity: AttemptIdentity, now: datetime, expiry: datetime) -> ExecutionAttempt | None:
         row = self._one(

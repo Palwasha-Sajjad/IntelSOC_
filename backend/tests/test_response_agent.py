@@ -356,6 +356,9 @@ def test_agent_route_inventory_and_reason_redaction():
     device = ADMIN_PATH + "{device_id}"
     assert operations == {
         ("POST", EXCHANGE), ("POST", "/api/v1/response/agent/heartbeat"),
+        ("POST", "/api/v1/response/agent/poll"),
+        ("POST", "/api/v1/response/agent/actions/{action_id}/ack"),
+        ("POST", "/api/v1/response/agent/actions/{action_id}/result"),
         ("POST", device + "/enrollments"), ("GET", device),
         ("DELETE", device + "/enrollments/{enrollment_id}"), ("DELETE", device + "/credentials/{credential_id}"),
     }

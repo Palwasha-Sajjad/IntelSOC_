@@ -19,7 +19,7 @@ from app.response.service import (
 )
 from app.services.auth_rate_limit_service import (
     enforce_response_agent_enrollment_identifier_limit, enforce_response_agent_heartbeat_credential_limit,
-    enforce_response_agent_verification_limit,
+    enforce_response_agent_communication_credential_limit, enforce_response_agent_verification_limit,
 )
 from app.services.auth_security_service import hash_token
 
@@ -154,6 +154,12 @@ class ResponseAgentService:
         identifier = credential_identifier(credential, CREDENTIAL_PREFIX)
         principal = self._verify_credential(credential, identifier, None)
         enforce_response_agent_heartbeat_credential_limit(principal.credential_id)
+        return principal
+
+    def authenticate_communication(self, credential: str | None, operation: str) -> AgentPrincipal:
+        identifier = credential_identifier(credential, CREDENTIAL_PREFIX)
+        principal = self._verify_credential(credential, identifier, None)
+        enforce_response_agent_communication_credential_limit(operation, principal.credential_id)
         return principal
 
     def _verify_credential(

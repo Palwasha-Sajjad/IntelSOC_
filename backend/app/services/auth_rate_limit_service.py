@@ -598,6 +598,19 @@ def enforce_response_agent_heartbeat_credential_limit(identifier):
     _enforce_response_agent_single_limit("heartbeat", "id", str(identifier), 12)
 
 
+_AGENT_COMMUNICATION_LIMITS = {"poll": (2400, 24), "ack": (1200, 60), "result": (1200, 60)}
+
+
+def enforce_response_agent_communication_source_limit(operation, source_ip):
+    source_limit, _ = _AGENT_COMMUNICATION_LIMITS[operation]
+    _enforce_response_agent_single_limit(operation, "ip", _normalize_recovery_ip(source_ip), source_limit)
+
+
+def enforce_response_agent_communication_credential_limit(operation, identifier):
+    _, credential_limit = _AGENT_COMMUNICATION_LIMITS[operation]
+    _enforce_response_agent_single_limit(operation, "id", str(identifier), credential_limit)
+
+
 def enforce_response_agent_verification_limit(identifier, source_ip):
     """Charge the verification identifier and source quotas atomically."""
     prefix = "intelsoc:response:agent:verify:"
