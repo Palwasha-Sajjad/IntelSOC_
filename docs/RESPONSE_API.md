@@ -25,6 +25,8 @@ Use `GET /audit?scope=actions&action_id=<action_uuid>&attempt_id=<attempt_uuid>`
 
 Both reads require an active administrator. The responses omit credentials, owner identifiers, signed envelopes and their digests, target parameters, free-text reasons, and raw audit metadata. Review does not change response state or release unresolved attempts. Normal session validation still applies.
 
+For the same private GET route, clients may opt in with `include_adjudication=true`. Each attempt then has a `historical_adjudication` object, or `null` if no decision exists. The default and `false` retain the existing response shape. The object provides the stored conclusion, decision and reviewer IDs, opaque source ID, verifier and policy versions, and observation, verification and decision timestamps. Its `source` is `independently_verified`. The original attempt state and uncertainty reason remain separate. Evidence and authorization digests, request IDs, and raw evidence are excluded. The opt-in read rechecks the administrator's active session in the read transaction.
+
 ## Administrative evidence reviews
 
 Submit `disposition` (`recorded`, `insufficient`, or `conflicting`) and `evidence_reference` (an opaque UUIDv4 from the operator's evidence records). Submission stores the reference as provided by the operator. The server neither dereferences it nor verifies evidence. The contract accepts no raw evidence, notes, targets, credentials, or external addresses.

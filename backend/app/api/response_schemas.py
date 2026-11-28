@@ -61,6 +61,10 @@ class Page(ResponseRequest):
     offset: int = Field(default=0, ge=0, le=100000)
 
 
+class AttemptHistoryQuery(Page):
+    include_adjudication: bool = False
+
+
 class ActionQuery(Page):
     state: ExecutionState | None = None
     device_id: UUID | None = None
@@ -116,6 +120,20 @@ class ActionView(BaseModel):
         return cls(**fields, parameters=parameters.model_dump())
 
 
+class HistoricalAdjudicationView(BaseModel):
+    adjudication_id: UUID
+    reviewer_user_id: UUID
+    conclusion: Literal["postcondition_verified", "already_satisfied", "execution_failed"]
+    source: Literal["independently_verified"]
+    source_id: UUID
+    verifier_version: int
+    policy_version: int
+    observed_from: datetime
+    observed_to: datetime
+    verified_at: datetime
+    decided_at: datetime
+
+
 class AttemptView(BaseModel):
     action_id: UUID
     attempt_id: UUID
@@ -130,6 +148,7 @@ class AttemptView(BaseModel):
     authorization_expires_at: datetime | None
     acknowledged_at: datetime | None
     completed_at: datetime | None
+    historical_adjudication: HistoricalAdjudicationView | None = None
 
 
 class EvidenceReviewRequest(ResponseRequest):

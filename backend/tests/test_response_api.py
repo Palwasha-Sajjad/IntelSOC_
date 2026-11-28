@@ -408,7 +408,7 @@ def test_attempt_history_and_audit_projections_are_read_only(api):
         str(action_id), "execution_outcome", "UNKNOWN",
     )
     assert "metadata" not in event and "reason_code" not in event
-    api.repo.attempt_history.assert_called_once_with(action_id, 1, 2)
+    api.repo.attempt_history.assert_called_once_with(action_id, 1, 2, include_adjudication=False)
     api.repo.attempt_audit.assert_called_once_with(action_id, attempt_id, 1, 3)
     api.repo.update_state.assert_not_called()
     api.repo.append_audit.assert_not_called()
@@ -434,6 +434,22 @@ def test_invalid_attempt_history_or_audit_query_is_rejected(api, path, params):
     assert result.status_code == 422 and "synthetic-invalid" not in result.text
     api.repo.attempt_history.assert_not_called()
     api.repo.attempt_audit.assert_not_called()
+
+
+@pytest.mark.parametrize(("token", "current_role", "session_valid", "status"), [
+    (None, "administrator", True, 401),
+    ("revoked", "administrator", True, 401),
+    ("synthetic", "analyst", True, 403),
+    ("synthetic", "administrator", False, 403),
+])
+def test_adjudication_history_checks_session_and_current_role_before_lookup(api, token, current_role, session_valid, status):
+    api.user.update(role="administrator", session_id=uuid4())
+    api.repo.operator.side_effect = lambda _: (current_role, "active")
+    api.repo.active_operator_session.return_value = session_valid
+    response = api.send("GET", f"/actions/{uuid4()}/attempts", token=token, params={"include_adjudication": True})
+    assert response.status_code == status and response.headers["Cache-Control"] == "no-store"
+    api.repo.action_exists.assert_not_called()
+    api.repo.attempt_history.assert_not_called()
 
 
 @pytest.fixture

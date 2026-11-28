@@ -140,16 +140,47 @@ class ResponseRepository:
     def action_exists(self, action_id: UUID) -> bool:
         return self._one("SELECT 1 FROM public.response_actions WHERE action_id = %s", (action_id,)) is not None
 
-    def attempt_history(self, action_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
-        return self.cursor.execute(
+    def active_operator_session(self, user_id: UUID, session_id: UUID, idle_seconds: int) -> bool:
+        return self._one(
             """
-            SELECT action_id, attempt_id, device_id, state,
-                   CASE WHEN state = 'UNKNOWN' THEN outcome_code END AS uncertainty_reason,
-                   created_at, updated_at, lease_started_at, lease_expires_at, dispatched_at,
-                   authorization_expires_at, acknowledged_at, completed_at
-            FROM public.response_execution_attempts
-            WHERE action_id = %s
-            ORDER BY created_at DESC, attempt_id DESC LIMIT %s OFFSET %s
+            SELECT 1 FROM public.auth_sessions
+            WHERE session_id=%s AND user_id=%s AND revoked_at IS NULL
+              AND expires_at > clock_timestamp()
+              AND last_seen_at > clock_timestamp() - (%s * INTERVAL '1 second')
+            FOR SHARE
+            """,
+            (session_id, user_id, idle_seconds),
+        ) is not None
+
+    def attempt_history(
+        self, action_id: UUID, limit: int, offset: int, *, include_adjudication: bool = False,
+    ) -> list[dict[str, Any]]:
+        projection = """
+            , CASE WHEN decision.adjudication_id IS NOT NULL THEN jsonb_build_object(
+                'adjudication_id', decision.adjudication_id, 'reviewer_user_id', decision.reviewer_user_id,
+                'conclusion', decision.conclusion, 'source', 'independently_verified',
+                'source_id', decision.source_id, 'verifier_version', decision.verifier_version,
+                'policy_version', decision.policy_version, 'observed_from', decision.observed_from,
+                'observed_to', decision.observed_to, 'verified_at', decision.verified_at,
+                'decided_at', decision.decided_at
+            ) END AS historical_adjudication
+        """ if include_adjudication else ""
+        join = """
+            LEFT JOIN public.response_historical_adjudications AS decision
+            ON (decision.action_id, decision.attempt_id, decision.device_id) =
+               (attempt.action_id, attempt.attempt_id, attempt.device_id)
+        """ if include_adjudication else ""
+        return self.cursor.execute(
+            f"""
+            SELECT attempt.action_id, attempt.attempt_id, attempt.device_id, attempt.state,
+                   CASE WHEN attempt.state = 'UNKNOWN' THEN attempt.outcome_code END AS uncertainty_reason,
+                   attempt.created_at, attempt.updated_at, attempt.lease_started_at, attempt.lease_expires_at,
+                   attempt.dispatched_at, attempt.authorization_expires_at, attempt.acknowledged_at, attempt.completed_at
+                   {projection}
+            FROM public.response_execution_attempts AS attempt
+            {join}
+            WHERE attempt.action_id = %s
+            ORDER BY attempt.created_at DESC, attempt.attempt_id DESC LIMIT %s OFFSET %s
             """,
             (action_id, limit, offset),
         ).fetchall()

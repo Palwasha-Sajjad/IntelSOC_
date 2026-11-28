@@ -12,7 +12,7 @@ from fastapi.routing import APIRoute
 from pydantic import UUID4, ValidationError
 
 from app.api.response_schemas import (
-    ActionQuery, ActionView, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
+    ActionQuery, ActionView, AttemptHistoryQuery, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
     ErrorResponse, EvidenceReviewRequest, EvidenceReviewView, PolicyReplacement, PolicyView, ReasonRequest,
 )
 from app.response.authorization import OperatorPrincipal, require_response_operator
@@ -127,8 +127,8 @@ def get_action(action_id: UUID, operator: Operator, service: Service):
     return ActionView.from_action(_invoke(service.get_action, action_id, operator))
 
 
-@router.get("/actions/{action_id}/attempts", response_model=list[AttemptView])
-def list_attempts(action_id: UUID, query: Annotated[Page, Query()], operator: Operator, service: Service):
+@router.get("/actions/{action_id}/attempts", response_model=list[AttemptView], response_model_exclude_unset=True)
+def list_attempts(action_id: UUID, query: Annotated[AttemptHistoryQuery, Query()], operator: Operator, service: Service):
     return _invoke(service.list_attempts, action_id, operator, **query.model_dump())
 
 

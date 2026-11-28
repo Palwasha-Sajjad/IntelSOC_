@@ -7,18 +7,6 @@ from app.response.execution_persistence import ExecutionRepository
 
 
 class AdjudicationRepository(ExecutionRepository):
-    def active_operator_session(self, user_id: UUID, session_id: UUID, idle_seconds: int) -> bool:
-        return self._one(
-            """
-            SELECT 1 FROM public.auth_sessions
-            WHERE session_id=%s AND user_id=%s AND revoked_at IS NULL
-              AND expires_at > clock_timestamp()
-              AND last_seen_at > clock_timestamp() - (%s * INTERVAL '1 second')
-            FOR SHARE
-            """,
-            (session_id, user_id, idle_seconds),
-        ) is not None
-
     def evidence_review_count(self, attempt_id: UUID) -> int:
         return self._one(
             "SELECT count(*) AS count FROM public.response_evidence_reviews WHERE attempt_id=%s", (attempt_id,),

@@ -2052,6 +2052,74 @@ def historical_adjudication_world(evidence_review_world):
     return api, w, record, proof, snapshot
 
 
+def test_postgres_admin_adjudication_visibility_is_opt_in_and_read_only(historical_adjudication_world):
+    from app.response.domain import EvidenceDisposition
+
+    api, w, record, _, snapshot = historical_adjudication_world
+    path = f"/actions/{w.action.action_id}/attempts"
+    query = {"include_adjudication": "true"}
+    legacy = api.send("admin", "GET", path).json()
+    assert len(legacy) == 1 and "historical_adjudication" not in legacy[0]
+    assert api.send("admin", "GET", path, params=query).json() == [legacy[0] | {"historical_adjudication": None}]
+
+    w.response.record_evidence_review(
+        w.action.action_id, w.identity.attempt_id, w.admin, request_id=uuid4(),
+        disposition=EvidenceDisposition.RECORDED, evidence_reference=uuid4(),
+    )
+    before = snapshot()
+    decision = record()
+    with w.connect() as conn:
+        events_query = """
+            SELECT to_jsonb(a) FROM public.response_audit_logs a WHERE action_id=%s ORDER BY audit_id
+        """
+        events = conn.execute(events_query, (w.action.action_id,)).fetchall()
+
+    response = api.send("admin", "GET", path, params=query)
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+    item, = response.json()
+    historical = item.pop("historical_adjudication")
+    assert item == legacy[0] and item["state"] == "UNKNOWN" and item["uncertainty_reason"] == "lease_expired"
+    assert historical["source"] == "independently_verified" and historical["conclusion"] == decision["conclusion"]
+    assert set(historical) == {
+        "adjudication_id", "reviewer_user_id", "conclusion", "source", "source_id",
+        "verifier_version", "policy_version", "observed_from", "observed_to", "verified_at", "decided_at",
+    }
+    for key in ("adjudication_id", "reviewer_user_id", "source_id"):
+        assert historical[key] == str(decision[key])
+    for key in ("observed_from", "observed_to", "verified_at", "decided_at"):
+        assert datetime.fromisoformat(historical[key]) == decision[key]
+    for key in ("verifier_version", "policy_version"):
+        assert historical[key] == decision[key]
+    assert not any(str(decision[key]) in response.text for key in ("request_id", "authorization_digest", "evidence_digest"))
+    assert api.send("admin", "GET", path).json() == legacy
+    assert api.send("admin", "GET", path, params={"include_adjudication": "false"}).json() == legacy
+    reviews = api.send("admin", "GET", path + f"/{w.identity.attempt_id}/reviews").json()
+    assert len(reviews) == 1 and reviews[0]["source"] == "operator_reported" and "conclusion" not in reviews[0]
+    foreign = api.service.create_manual(replace(api.request, idempotency_key="foreign-adjudication-read"), api.admin)
+    assert api.send("admin", "GET", f"/actions/{foreign.action_id}/attempts", params=query).json() == []
+    assert api.send("admin", "GET", f"/actions/{uuid4()}/attempts", params=query).status_code == 404
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+    assert record() == decision and snapshot() == before
+    with w.connect() as conn:
+        assert conn.execute(events_query, (w.action.action_id,)).fetchall() == events
+
+
+@pytest.mark.parametrize(("change", "status"), [("revoke", 401), ("demote", 403)])
+def test_postgres_admin_adjudication_visibility_rejects_revoked_and_demoted(historical_adjudication_world, change, status):
+    api, w, record, _, _ = historical_adjudication_world
+    record()
+    path = f"/actions/{w.action.action_id}/attempts"
+    params = {"include_adjudication": "true"}
+    assert api.send("analyst", "GET", path, params=params).status_code == 403
+    with w.connect() as conn:
+        if change == "revoke":
+            conn.execute("UPDATE public.auth_sessions SET revoked_at=now() WHERE session_id=%s",
+                         (api.session_ids["admin"],))
+        else:
+            conn.execute("UPDATE public.users SET role='analyst' WHERE user_id=%s", (w.admin.user_id,))
+    assert api.send("admin", "GET", path, params=params).status_code == status
+
+
 @pytest.mark.parametrize("acknowledged", [False, True])
 def test_postgres_historical_adjudication_preserves_expired_lease_and_original_rows(historical_adjudication_world, acknowledged):
     api, w, record, _, snapshot = historical_adjudication_world

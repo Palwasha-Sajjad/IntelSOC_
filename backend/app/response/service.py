@@ -31,6 +31,7 @@ from app.response.domain import (
 )
 from app.response.persistence import ActionInsert, RegisteredDevice, ResponseAction, ResponseRepository
 from app.response.policy import PolicySettings, ResponsePolicy
+from app.services.auth_session_service import SESSION_IDLE_SECONDS
 
 
 class ResponseForbidden(PermissionError):
@@ -499,13 +500,18 @@ class ResponseService:
 
     def list_attempts(
         self, action_id: UUID, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+        include_adjudication: bool = False,
     ) -> list[dict[str, Any]]:
         _page(limit, offset)
         with self._transaction() as (_, repo):
-            self._administrator(repo, principal)
+            reviewer = self._administrator(repo, principal)
+            if include_adjudication and (type(principal.session_id) is not UUID or not repo.active_operator_session(
+                reviewer, principal.session_id, SESSION_IDLE_SECONDS,
+            )):
+                raise ResponseForbidden("an active administrator session is required")
             if not repo.action_exists(action_id):
                 raise ResponseNotFound("response action not found")
-            return repo.attempt_history(action_id, limit, offset)
+            return repo.attempt_history(action_id, limit, offset, include_adjudication=include_adjudication)
 
     def list_evidence_reviews(
         self, action_id: UUID, attempt_id: UUID, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
