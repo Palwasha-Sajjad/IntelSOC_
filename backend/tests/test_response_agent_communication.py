@@ -267,6 +267,30 @@ def test_gateway_allows_attempt_history_only_on_private_get():
         assert not re.fullmatch(pattern, base + path)
 
 
+def test_gateway_exposes_evidence_reviews_as_private_get_and_bounded_post():
+    config = (Path(__file__).resolve().parents[2] / "config/caddy/Caddyfile").read_text(encoding="utf-8")
+    public, private = config.split("# Private IntelSOC dashboard gateway.")
+    assert "/reviews" not in public and "@response_evidence_review_write" not in public
+    assert re.search(r"https://localhost:8443\s*\{\s*bind 127\.0\.0\.1", private)
+
+    read, = re.findall(r"@response_read\s*\{\s*method GET\s+path_regexp response_read (\^.*\$)\s*\}", private)
+    write, = re.findall(
+        r"@response_evidence_review_write\s*\{\s*method POST\s+"
+        r"path_regexp response_evidence_review_write (\^.*\$)\s*\}", private,
+    )
+    assert re.search(
+        r"handle @response_evidence_review_write\s*\{\s*request_body\s*\{\s*max_size 2KB\s*\}"
+        r"\s*reverse_proxy 127\.0\.0\.1:8000\s*\}", private,
+    )
+    base = f"/api/v1/response/actions/{uuid4()}/attempts"
+    path = f"{base}/{uuid4()}/reviews"
+    for pattern in (read, write):
+        assert re.fullmatch(pattern, path)
+        for denied in (path + "/", path + "/other", f"{base}/not-a-uuid/reviews", base + "/reviews"):
+            assert not re.fullmatch(pattern, denied)
+    assert not re.fullmatch(write, base)
+
+
 @pytest.mark.parametrize("operation, expected", [("poll", (2400, 24)), ("ack", (1200, 60)), ("result", (1200, 60))])
 def test_agent_communication_quotas_use_separate_source_and_credential_keys(monkeypatch, operation, expected):
     redis_client = MagicMock()

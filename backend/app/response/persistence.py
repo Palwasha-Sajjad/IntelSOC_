@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from psycopg import Cursor
 from psycopg.types.json import Jsonb
 
-from app.response.domain import ActionSpec, ActionType, Actor, AuthorizationMode, ExecutionState
+from app.response.domain import ActionSpec, ActionType, Actor, AuthorizationMode, EvidenceDisposition, ExecutionState
 from app.response.policy import ResponsePolicy
 
 
@@ -159,6 +159,47 @@ class ResponseRepository:
             "SELECT 1 FROM public.response_execution_attempts WHERE action_id = %s AND attempt_id = %s",
             (action_id, attempt_id),
         ) is not None
+
+    def locked_attempt_state(self, action_id: UUID, attempt_id: UUID) -> str | None:
+        row = self._one(
+            "SELECT state FROM public.response_execution_attempts WHERE action_id = %s AND attempt_id = %s FOR UPDATE",
+            (action_id, attempt_id),
+        )
+        return row["state"] if row is not None else None
+
+    def evidence_reviews(self, attempt_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
+        return self.cursor.execute(
+            """
+            SELECT review_id, attempt_id, reviewer_user_id, reviewed_at, disposition, evidence_reference
+            FROM public.response_evidence_reviews WHERE attempt_id = %s
+            ORDER BY reviewed_at DESC, review_id DESC LIMIT %s OFFSET %s
+            """,
+            (attempt_id, limit, offset),
+        ).fetchall()
+
+    def evidence_review_by_request(self, attempt_id: UUID, reviewer: UUID, request_id: UUID) -> dict | None:
+        return self._one(
+            """
+            SELECT review_id, attempt_id, reviewer_user_id, reviewed_at, disposition, evidence_reference
+            FROM public.response_evidence_reviews
+            WHERE attempt_id = %s AND reviewer_user_id = %s AND request_id = %s
+            """,
+            (attempt_id, reviewer, request_id),
+        )
+
+    def insert_evidence_review(
+        self, review_id: UUID, attempt_id: UUID, reviewer: UUID, request_id: UUID,
+        reviewed_at: datetime, disposition: EvidenceDisposition, evidence_reference: UUID,
+    ) -> dict[str, Any]:
+        return self._one(
+            """
+            INSERT INTO public.response_evidence_reviews
+                (review_id, attempt_id, reviewer_user_id, request_id, reviewed_at, disposition, evidence_reference)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING review_id, attempt_id, reviewer_user_id, reviewed_at, disposition, evidence_reference
+            """,
+            (review_id, attempt_id, reviewer, request_id, reviewed_at, disposition.value, evidence_reference),
+        )
 
     def attempt_audit(self, action_id: UUID, attempt_id: UUID, limit: int, offset: int) -> list[dict[str, Any]]:
         return self.cursor.execute(
@@ -365,7 +406,7 @@ class ResponseRepository:
     def append_audit(
         self, action: ResponseAction, actor: Actor, actor_id: UUID | None, event: str,
         previous: ExecutionState | None, now: datetime, *, reason: str | None = None,
-        policy_revision: int | None = None, attempt_id: UUID | None = None,
+        policy_revision: int | None = None, attempt_id: UUID | None = None, audit_id: UUID | None = None,
     ) -> None:
         metadata = {}
         if attempt_id is not None:
@@ -382,7 +423,7 @@ class ResponseRepository:
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
-                uuid4(), action.action_id, actor.value, actor_id, event,
+                audit_id if audit_id is not None else uuid4(), action.action_id, actor.value, actor_id, event,
                 previous.value if previous else None, action.execution_state.value, event,
                 Jsonb(metadata), now,
             ),

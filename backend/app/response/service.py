@@ -13,7 +13,7 @@ from hashlib import sha256
 import json
 import re
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import Connection, IsolationLevel, errors
@@ -25,7 +25,7 @@ from app.response.authorization import (
     OperatorPrincipal, RecommendationProducer, TRUSTED_RECOMMENDATION_PRODUCER,
 )
 from app.response.domain import (
-    ActionSpec, ActionType, Actor, AuthorizationMode, ExecutionState, InvalidTransition,
+    ActionSpec, ActionType, Actor, AuthorizationMode, EvidenceDisposition, ExecutionState, InvalidTransition,
     ProcessParameters, ProtectedTargets, ROLLBACK_TYPES, canonical_ip, executable_identity,
     initial_execution_state, normalize_device_id, transition_execution, validate_action,
 )
@@ -506,6 +506,49 @@ class ResponseService:
             if not repo.action_exists(action_id):
                 raise ResponseNotFound("response action not found")
             return repo.attempt_history(action_id, limit, offset)
+
+    def list_evidence_reviews(
+        self, action_id: UUID, attempt_id: UUID, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        _page(limit, offset)
+        with self._transaction() as (_, repo):
+            self._administrator(repo, principal)
+            if not repo.action_exists(action_id):
+                raise ResponseNotFound("response action not found")
+            if not repo.attempt_exists(action_id, attempt_id):
+                raise ResponseAttemptNotFound("response execution attempt not found")
+            return repo.evidence_reviews(attempt_id, limit, offset)
+
+    def record_evidence_review(
+        self, action_id: UUID, attempt_id: UUID, principal: OperatorPrincipal, *, request_id: UUID,
+        disposition: EvidenceDisposition, evidence_reference: UUID,
+    ) -> dict[str, Any]:
+        if (type(disposition) is not EvidenceDisposition
+                or any(type(value) is not UUID or value.version != 4 for value in (request_id, evidence_reference))):
+            raise ValueError("invalid execution evidence review")
+        with self._transaction() as (_, repo):
+            reviewer = self._administrator(repo, principal)
+            action = self._reviewable_action(repo, action_id)
+            attempt_state = repo.locked_attempt_state(action_id, attempt_id)
+            if attempt_state is None:
+                raise ResponseAttemptNotFound("response execution attempt not found")
+            existing = repo.evidence_review_by_request(attempt_id, reviewer, request_id)
+            if existing is not None:
+                if (existing["disposition"], existing["evidence_reference"]) != (disposition.value, evidence_reference):
+                    raise IdempotencyConflict("the idempotency key already identifies a different evidence review")
+                return existing
+            if action.execution_state is not ExecutionState.UNKNOWN or attempt_state != ExecutionState.UNKNOWN.value:
+                raise ResponseConflict("evidence reviews require an unresolved execution attempt")
+            now = repo.now()
+            review_id = uuid4()
+            review = repo.insert_evidence_review(
+                review_id, attempt_id, reviewer, request_id, now, disposition, evidence_reference,
+            )
+            repo.append_audit(
+                action, Actor.ADMINISTRATOR, reviewer, "execution_review_recorded", action.execution_state, now,
+                attempt_id=attempt_id, audit_id=review_id,
+            )
+            return review
 
     def get_action_audit(
         self, action_id: UUID | str | None, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,

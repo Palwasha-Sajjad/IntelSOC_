@@ -128,10 +128,22 @@ https://localhost:8443 {
 
     @response_read {
         method GET
-        path_regexp response_read ^/api/v1/response/(actions(/[^/]+)?|actions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attempts|policies|audit)$
+        path_regexp response_read ^/api/v1/response/(actions(/[^/]+)?|actions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attempts(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/reviews)?|policies|audit)$
     }
 
     handle @response_read {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    @response_evidence_review_write {
+        method POST
+        path_regexp response_evidence_review_write ^/api/v1/response/actions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attempts/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/reviews$
+    }
+
+    handle @response_evidence_review_write {
+        request_body {
+            max_size 2KB
+        }
         reverse_proxy 127.0.0.1:8000
     }
 

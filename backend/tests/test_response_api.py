@@ -436,6 +436,147 @@ def test_invalid_attempt_history_or_audit_query_is_rejected(api, path, params):
     api.repo.attempt_audit.assert_not_called()
 
 
+@pytest.fixture
+def evidence_review_api(api):
+    api.user["role"] = "administrator"
+    assert api.create().status_code == 200
+    action_id = next(iter(api.actions))
+    api.actions[action_id] = replace(api.actions[action_id], execution_state=ExecutionState.UNKNOWN)
+    attempt_id, key = uuid4(), str(uuid4())
+    path = f"/actions/{action_id}/attempts/{attempt_id}/reviews"
+    body = {"disposition": "recorded", "evidence_reference": str(uuid4())}
+    reviews = {}
+
+    def match(action, attempt):
+        return (action, attempt) == (action_id, attempt_id)
+
+    def insert(review_id, attempt, reviewer, request, reviewed_at, disposition, reference):
+        row = {
+            "review_id": review_id, "attempt_id": attempt, "reviewer_user_id": reviewer,
+            "reviewed_at": reviewed_at, "disposition": disposition.value, "evidence_reference": reference,
+        }
+        reviews[(attempt, reviewer, request)] = row
+        return row
+
+    api.repo.attempt_exists.side_effect = match
+    api.repo.locked_attempt_state.side_effect = lambda action, attempt: "UNKNOWN" if match(action, attempt) else None
+    api.repo.evidence_review_by_request.side_effect = lambda *scope: reviews.get(scope)
+    api.repo.insert_evidence_review.side_effect = insert
+    api.repo.evidence_reviews.side_effect = lambda _, limit, offset: list(reversed(reviews.values()))[offset:offset + limit]
+    api.repo.reset_mock()
+    return SimpleNamespace(**locals())
+
+
+def test_evidence_review_records_operator_report_and_audit_without_advancing_state(evidence_review_api):
+    fixture = evidence_review_api
+    api, path, key, body = fixture.api, fixture.path, fixture.key, fixture.body
+    assert api.send("GET", path).json() == []
+    first = api.send("POST", path, key=key, json=body)
+    assert first.status_code == 200
+    row = first.json()
+    assert set(row) == {
+        "review_id", "action_id", "attempt_id", "reviewer_user_id", "reviewed_at", "disposition",
+        "evidence_reference", "source",
+    }
+    assert row["action_id"] == str(fixture.action_id) and row["attempt_id"] == str(fixture.attempt_id)
+    assert row["reviewer_user_id"] == str(api.user["user_id"])
+    assert row["source"] == "operator_reported" and row["evidence_reference"] == body["evidence_reference"]
+    assert key not in first.text
+    assert api.send("POST", path, key=key, json=body).json() == row
+    assert api.send("POST", path, key=key, json=body | {"disposition": "conflicting"}).json()["detail"]["code"] == (
+        "idempotency_conflict"
+    )
+    listing = api.send("GET", path, params={"limit": 1, "offset": 0})
+    assert listing.status_code == 200 and listing.headers["Cache-Control"] == "no-store" and listing.json() == [row]
+    api.repo.evidence_reviews.assert_called_with(fixture.attempt_id, 1, 0)
+    api.repo.insert_evidence_review.assert_called_once()
+    api.repo.append_audit.assert_called_once()
+    event = api.repo.append_audit.call_args
+    assert event.args[2:5] == (api.user["user_id"], "execution_review_recorded", ExecutionState.UNKNOWN)
+    assert str(event.kwargs["audit_id"]) == row["review_id"] and event.kwargs["attempt_id"] == fixture.attempt_id
+    assert api.actions[fixture.action_id].execution_state is ExecutionState.UNKNOWN
+    api.repo.update_state.assert_not_called()
+
+
+@pytest.mark.parametrize(("token", "session_role", "stored_actor", "status"), [
+    (None, "administrator", ("administrator", "active"), 401),
+    ("revoked", "administrator", ("administrator", "active"), 401),
+    ("synthetic", "analyst", ("analyst", "active"), 403),
+    ("synthetic", "administrator", ("analyst", "active"), 403),
+    ("synthetic", "administrator", ("administrator", "disabled"), 403),
+])
+def test_evidence_review_requires_current_administrator(evidence_review_api, token, session_role, stored_actor, status):
+    fixture = evidence_review_api
+    api = fixture.api
+    api.user["role"] = session_role
+    api.repo.operator.side_effect = lambda _: stored_actor
+    assert api.send("GET", fixture.path, token=token).status_code == status
+    assert api.send("POST", fixture.path, token=token, key=fixture.key, json=fixture.body).status_code == status
+    api.repo.evidence_reviews.assert_not_called()
+    api.repo.insert_evidence_review.assert_not_called()
+    api.repo.append_audit.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["unknown_action", "foreign_attempt", "action_live", "attempt_live", "untrusted_origin"])
+def test_evidence_review_rejects_wrong_scope_and_non_uncertain_execution(evidence_review_api, case):
+    fixture = evidence_review_api
+    api, path, origin = fixture.api, fixture.path, ORIGIN
+    if case == "unknown_action":
+        path = path.replace(str(fixture.action_id), str(uuid4()))
+    elif case == "foreign_attempt":
+        path = path.replace(str(fixture.attempt_id), str(uuid4()))
+    elif case == "action_live":
+        api.actions[fixture.action_id] = replace(api.actions[fixture.action_id], execution_state=ExecutionState.EXECUTING)
+    elif case == "attempt_live":
+        api.repo.locked_attempt_state.side_effect = None
+        api.repo.locked_attempt_state.return_value = "EXECUTING"
+    else:
+        origin = "https://untrusted.example.invalid"
+    response = api.send("POST", path, key=fixture.key, json=fixture.body, origin=origin)
+    if case in {"unknown_action", "foreign_attempt"}:
+        assert response.status_code == 404
+        assert api.send("GET", path).status_code == 404
+    else:
+        assert response.status_code == (403 if case == "untrusted_origin" else 409)
+    api.repo.insert_evidence_review.assert_not_called()
+    api.repo.append_audit.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [
+    {"disposition": "SUCCEEDED"}, {"evidence_reference": "Bearer TEST-SECRET"},
+    {"evidence_reference": "00000000-0000-0000-0000-000000000000"},
+    {"authorization": "TEST-SECRET"}, {"notes": "TEST-SECRET"}, {"verified": True},
+    {"reviewer_user_id": "TEST-SECRET"}, {"reviewed_at": "TEST-SECRET"},
+])
+def test_evidence_review_validates_only_bounded_operator_metadata(evidence_review_api, changes):
+    fixture = evidence_review_api
+    result = fixture.api.send("POST", fixture.path, key=fixture.key, json=fixture.body | changes)
+    assert result.status_code == 422 and "TEST-SECRET" not in result.text
+    fixture.api.repo.insert_evidence_review.assert_not_called()
+
+
+@pytest.mark.parametrize("key", [None, "TEST-SECRET", "00000000-0000-0000-0000-000000000000"])
+def test_evidence_review_rejects_invalid_idempotency_keys(evidence_review_api, key):
+    fixture = evidence_review_api
+    result = fixture.api.send("POST", fixture.path, key=key, json=fixture.body)
+    assert result.status_code == 422 and "TEST-SECRET" not in result.text
+    fixture.api.repo.insert_evidence_review.assert_not_called()
+
+
+def test_evidence_review_rejects_duplicate_header_and_unbounded_pages(evidence_review_api):
+    fixture = evidence_review_api
+    api = fixture.api
+    duplicate = api.client.post(BASE + fixture.path, headers=[
+        ("Cookie", f"{SESSION_COOKIE}=synthetic"), ("Origin", ORIGIN),
+        ("Idempotency-Key", fixture.key), ("Idempotency-Key", str(uuid4())),
+    ], json=fixture.body)
+    assert duplicate.status_code == 422
+    for params in ({"limit": 101}, {"offset": -1}, {"offset": 100001}):
+        assert api.send("GET", fixture.path, params=params).status_code == 422
+    api.repo.insert_evidence_review.assert_not_called()
+    api.repo.evidence_reviews.assert_not_called()
+
+
 def test_safe_error_and_router_inventory(api):
     assert api.send("GET", f"/actions/{uuid4()}").status_code == 404
     api.repo.list.side_effect = ResponseStorageError("SQL private TEST-SECRET")
@@ -448,6 +589,8 @@ def test_safe_error_and_router_inventory(api):
         for method in methods
     }
     assert routes_in_app == {
+        ("GET", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
+        ("POST", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
         ("GET", "/actions"), ("GET", "/actions/{action_id}"), ("GET", "/actions/{action_id}/attempts"),
         ("POST", "/actions"),
         ("POST", "/actions/{action_id}/approve"), ("POST", "/actions/{action_id}/reject"),

@@ -6,11 +6,11 @@ from uuid import UUID
 
 from pydantic import (
     AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, StrictInt,
-    StringConstraints, field_validator, model_validator,
+    StringConstraints, UUID4, field_validator, model_validator,
 )
 
 from app.response.agent_secrets import contains_agent_secret
-from app.response.domain import ActionType, Actor, AuthorizationMode, ExecutionState, PARAMETER_MODELS
+from app.response.domain import ActionType, Actor, AuthorizationMode, EvidenceDisposition, ExecutionState, PARAMETER_MODELS
 from app.response.execution_persistence import AttemptState
 from app.response.persistence import ResponseAction
 from app.response.policy import PolicySettings
@@ -130,6 +130,22 @@ class AttemptView(BaseModel):
     authorization_expires_at: datetime | None
     acknowledged_at: datetime | None
     completed_at: datetime | None
+
+
+class EvidenceReviewRequest(ResponseRequest):
+    disposition: EvidenceDisposition
+    evidence_reference: UUID4
+
+
+class EvidenceReviewView(BaseModel):
+    review_id: UUID
+    action_id: UUID
+    attempt_id: UUID
+    reviewer_user_id: UUID
+    reviewed_at: datetime
+    disposition: EvidenceDisposition
+    evidence_reference: UUID
+    source: Literal["operator_reported"] = "operator_reported"
 
 
 class PolicyView(BaseModel):

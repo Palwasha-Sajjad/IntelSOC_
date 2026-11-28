@@ -9,11 +9,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
+from pydantic import UUID4, ValidationError
 
 from app.api.response_schemas import (
     ActionQuery, ActionView, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
-    ErrorResponse, PolicyReplacement, PolicyView, ReasonRequest,
+    ErrorResponse, EvidenceReviewRequest, EvidenceReviewView, PolicyReplacement, PolicyView, ReasonRequest,
 )
 from app.response.authorization import OperatorPrincipal, require_response_operator
 from app.response.domain import Actor
@@ -81,6 +81,7 @@ def get_response_service() -> ResponseService:
 Operator = Annotated[OperatorPrincipal, Depends(require_response_operator)]
 Service = Annotated[ResponseService, Depends(get_response_service)]
 IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[\x21-\x7e]{1,128}$")]
+ReviewIdempotencyKey = Annotated[UUID4, Header(alias="Idempotency-Key")]
 
 
 def _mutation_operator(operator: Operator) -> OperatorPrincipal:
@@ -129,6 +130,27 @@ def get_action(action_id: UUID, operator: Operator, service: Service):
 @router.get("/actions/{action_id}/attempts", response_model=list[AttemptView])
 def list_attempts(action_id: UUID, query: Annotated[Page, Query()], operator: Operator, service: Service):
     return _invoke(service.list_attempts, action_id, operator, **query.model_dump())
+
+
+@router.get("/actions/{action_id}/attempts/{attempt_id}/reviews", response_model=list[EvidenceReviewView])
+def list_evidence_reviews(
+    action_id: UUID, attempt_id: UUID, query: Annotated[Page, Query()], operator: Operator, service: Service,
+):
+    rows = _invoke(service.list_evidence_reviews, action_id, attempt_id, operator, **query.model_dump())
+    return [EvidenceReviewView(action_id=action_id, **row) for row in rows]
+
+
+@router.post("/actions/{action_id}/attempts/{attempt_id}/reviews", response_model=EvidenceReviewView)
+def record_evidence_review(
+    action_id: UUID, attempt_id: UUID, body: EvidenceReviewRequest, request: Request, key: ReviewIdempotencyKey,
+    operator: MutationOperator, service: Service,
+):
+    if len(request.headers.getlist("Idempotency-Key")) != 1:
+        raise _error(422, "invalid_request", "Exactly one Idempotency-Key header is required")
+    row = _invoke(
+        service.record_evidence_review, action_id, attempt_id, operator, request_id=key, **body.model_dump(),
+    )
+    return EvidenceReviewView(action_id=action_id, **row)
 
 
 @router.post("/actions", response_model=ActionView)

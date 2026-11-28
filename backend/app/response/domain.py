@@ -59,6 +59,12 @@ class MitigationState(StrEnum):
     ROLLBACK_FAILED = "ROLLBACK_FAILED"
 
 
+class EvidenceDisposition(StrEnum):
+    RECORDED = "recorded"
+    INSUFFICIENT = "insufficient"
+    CONFLICTING = "conflicting"
+
+
 class Actor(StrEnum):
     ANALYST = "analyst"
     ADMINISTRATOR = "administrator"

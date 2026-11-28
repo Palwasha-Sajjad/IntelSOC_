@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-019
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-020
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. The caller verifies Docker isolation and removes the instance.
 """
@@ -759,6 +759,34 @@ def test_upgrade_preserves_migration_015_history_and_constraints(verified_connec
         assert conn.execute("SELECT to_jsonb(s) FROM public.response_agent_state s").fetchall() == state_before
         assert conn.execute("SELECT to_jsonb(a) FROM public.auth_audit_logs a").fetchall() == audit_before
         assert conn.execute("SELECT count(*) FROM public.response_execution_attempts").fetchone() == (0,)
+
+        action_id, attempt_id = original_actions[0], uuid4()
+        conn.execute("UPDATE public.response_actions SET execution_state='UNKNOWN' WHERE action_id=%s", (action_id,))
+        conn.execute("""
+            INSERT INTO public.response_execution_attempts
+                (attempt_id, action_id, device_id, credential_id, owner_id, state, created_at, updated_at,
+                 lease_started_at, lease_expires_at, dispatched_at, authorization_expires_at,
+                 authorization_digest, outcome_code)
+            VALUES (%s,%s,%s,%s,%s,'UNKNOWN',now(),now(),now(),now()+interval '30 seconds',now(),
+                    now()+interval '15 seconds',repeat('a',64),'inconclusive')
+        """, (attempt_id, action_id, device, credential_id, uuid4()))
+        conn.execute("""
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, event_type, from_state, to_state, reason_code, metadata)
+            VALUES (%s,%s,'agent_gateway','execution_outcome','DISPATCHED','UNKNOWN','execution_outcome',
+                    jsonb_build_object('attempt_id',%s::text))
+        """, (uuid4(), action_id, str(attempt_id)))
+        attempts_query = "SELECT to_jsonb(t) FROM public.response_execution_attempts t ORDER BY attempt_id"
+        constraints_query = """
+            SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+            WHERE conrelid='public.response_execution_attempts'::regclass ORDER BY conname
+        """
+        before_020 = history(conn), conn.execute(attempts_query).fetchall(), conn.execute(constraints_query).fetchall()
+        conn.execute((folder / "020_create_response_evidence_reviews.sql").read_text(encoding="utf-8"))
+        assert (history(conn), conn.execute(attempts_query).fetchall(), conn.execute(constraints_query).fetchall()) == (
+            before_020
+        )
+        assert conn.execute("SELECT count(*) FROM public.response_evidence_reviews").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "missing", "wrong-device", "no-event", "wrong-alert"])
@@ -1656,6 +1684,297 @@ def execution_world(world, agent_world):
             """, (identity.attempt_id,)).fetchone()
 
     return SimpleNamespace(**locals())
+
+
+@pytest.fixture
+def evidence_review_world(operator_api, agent_communication_world):
+    from app.response.execution_persistence import OutcomeCode
+
+    api, w = operator_api, agent_communication_world
+    assert w.reserve()
+    w.mark_issued()
+    w.service.report_outcome(w.identity, w.principal, OutcomeCode.INCONCLUSIVE)
+    action_id, attempt_id = w.action.action_id, w.identity.attempt_id
+    path = f"/actions/{action_id}/attempts/{attempt_id}/reviews"
+    body = {"disposition": "recorded", "evidence_reference": str(uuid4())}
+    return api, w, path, body
+
+
+def test_postgres_evidence_review_history_is_correlated_and_preserves_uncertainty(evidence_review_world, monkeypatch):
+    from app.response.persistence import ResponseRepository
+
+    api, w, path, body = evidence_review_world
+    action_id, attempt_id = w.action.action_id, w.identity.attempt_id
+
+    def execution_snapshot():
+        with w.connect() as conn:
+            return (
+                conn.execute("SELECT to_jsonb(a) FROM public.response_actions a WHERE action_id=%s", (action_id,)).fetchone(),
+                conn.execute("""
+                    SELECT to_jsonb(t) FROM public.response_execution_attempts t WHERE attempt_id=%s
+                """, (attempt_id,)).fetchone(),
+            )
+
+    before = execution_snapshot()
+    key = str(uuid4())
+    first = api.send("admin", "POST", path, key=key, json=body)
+    assert first.status_code == 200
+    review = first.json()
+    assert review["source"] == "operator_reported" and review["reviewer_user_id"] == str(w.admin.user_id)
+    assert key not in first.text
+    assert api.send("admin", "POST", path, key=key, json=body).json() == review
+    assert api.send("admin", "POST", path, key=key, json=body | {
+        "evidence_reference": str(uuid4()),
+    }).json()["detail"]["code"] == "idempotency_conflict"
+
+    with w.connect() as conn:
+        tied_time = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(ResponseRepository, "now", lambda _: tied_time)
+        tied = [
+            api.send("admin", "POST", path, key=str(uuid4()), json=body | {"disposition": value}).json()
+            for value in ("insufficient", "conflicting")
+        ]
+    expected = sorted(tied, key=lambda item: item["review_id"], reverse=True) + [review]
+    page = api.send("admin", "GET", path, params={"limit": 2})
+    assert page.status_code == 200 and page.json() == expected[:2]
+    second_page = api.send("admin", "GET", path, params={"limit": 2, "offset": 2})
+    assert second_page.json() == expected[2:]
+    assert api.send("analyst", "GET", path).status_code == 403
+    assert api.send("analyst", "POST", path, key=str(uuid4()), json=body).status_code == 403
+    foreign = api.service.create_manual(replace(api.request, idempotency_key="review-foreign-action"), api.admin)
+    foreign_path = path.replace(str(action_id), str(foreign.action_id))
+    assert api.send("admin", "GET", foreign_path).status_code == 404
+    assert api.send("admin", "POST", foreign_path, key=str(uuid4()), json=body).status_code == 404
+
+    response = api.send("admin", "GET", "/audit", params={"action_id": str(action_id), "attempt_id": str(attempt_id)})
+    events = [event for event in response.json()["items"] if event["event_type"] == "execution_review_recorded"]
+    assert {event["audit_id"] for event in events} == {item["review_id"] for item in expected}
+    for event in events:
+        assert event["from_state"] == event["to_state"] == "UNKNOWN"
+        assert event["actor_user_id"] == str(w.admin.user_id)
+    assert body["evidence_reference"] not in response.text and key not in response.text
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+    assert execution_snapshot() == before
+
+
+@pytest.mark.parametrize("interruption", ["revoke", "demote"])
+def test_postgres_evidence_review_denies_revoked_and_demoted_operators(evidence_review_world, interruption):
+    api, w, path, body = evidence_review_world
+    key = str(uuid4())
+    assert api.send("admin", "POST", path, key=key, json=body).status_code == 200
+    with w.connect() as conn:
+        if interruption == "revoke":
+            conn.execute("UPDATE public.auth_sessions SET revoked_at=now() WHERE user_id=%s", (w.admin.user_id,))
+        else:
+            conn.execute("UPDATE public.users SET role='analyst' WHERE user_id=%s", (w.admin.user_id,))
+    expected = 401 if interruption == "revoke" else 403
+    assert api.send("admin", "GET", path).status_code == expected
+    assert api.send("admin", "POST", path, key=key, json=body).status_code == expected
+    assert action_events(w.connect, w.action.action_id)[1].count("execution_review_recorded") == 1
+
+
+@pytest.mark.parametrize("scenario", ["identical", "conflicting", "separate_keys"])
+def test_postgres_evidence_review_concurrent_submissions_are_append_only(evidence_review_world, scenario):
+    from app.response.domain import EvidenceDisposition
+
+    api, w, _, _ = evidence_review_world
+    key, reference = uuid4(), uuid4()
+
+    def record(request, disposition):
+        return api.service.record_evidence_review(
+            w.action.action_id, w.identity.attempt_id, w.admin, request_id=request,
+            disposition=disposition, evidence_reference=reference,
+        )
+
+    first, second = race(
+        lambda: record(key, EvidenceDisposition.RECORDED),
+        lambda: record(
+            uuid4() if scenario == "separate_keys" else key,
+            EvidenceDisposition.CONFLICTING if scenario == "conflicting" else EvidenceDisposition.RECORDED,
+        ),
+    )
+    reviews = api.service.list_evidence_reviews(w.action.action_id, w.identity.attempt_id, w.admin)
+    if scenario == "identical":
+        assert len(reviews) == 1 and first == second == reviews[0]
+    elif scenario == "conflicting":
+        rejected = [row for row in (first, second) if isinstance(row, IdempotencyConflict)]
+        accepted = [row for row in (first, second) if not isinstance(row, IdempotencyConflict)]
+        assert len(rejected) == 1 and reviews == accepted
+    else:
+        assert len(reviews) == 2 and {row["review_id"] for row in reviews} == {first["review_id"], second["review_id"]}
+    assert action_events(w.connect, w.action.action_id)[1].count("execution_review_recorded") == len(reviews)
+
+
+def test_postgres_evidence_review_and_audit_rollback_together(evidence_review_world):
+    api, w, path, body = evidence_review_world
+    with w.connect() as conn:
+        conn.execute("""
+            ALTER TABLE public.response_audit_logs ADD CONSTRAINT synthetic_review_audit_failure
+            CHECK (event_type <> 'execution_review_recorded') NOT VALID
+        """)
+    key = str(uuid4())
+    try:
+        error = api.send("admin", "POST", path, key=key, json=body)
+        assert error.status_code == 503 and "synthetic_review_audit_failure" not in error.text
+        assert api.send("admin", "GET", path).json() == []
+        assert "execution_review_recorded" not in action_events(w.connect, w.action.action_id)[1]
+    finally:
+        with w.connect() as conn:
+            conn.execute("ALTER TABLE public.response_audit_logs DROP CONSTRAINT synthetic_review_audit_failure")
+    assert api.send("admin", "POST", path, key=key, json=body).status_code == 200
+    assert len(api.send("admin", "GET", path).json()) == 1
+    assert action_events(w.connect, w.action.action_id)[1].count("execution_review_recorded") == 1
+
+
+def test_postgres_evidence_review_migration_enforces_append_only_and_audit_link(evidence_review_world):
+    api, w, path, body = evidence_review_world
+    key = uuid4()
+    first = api.send("admin", "POST", path, key=str(key), json=body)
+    assert first.status_code == 200
+    review = first.json()
+    statements = (
+        "UPDATE public.response_evidence_reviews SET disposition='conflicting' WHERE review_id=%s",
+        "DELETE FROM public.response_evidence_reviews WHERE review_id=%s",
+        "TRUNCATE public.response_evidence_reviews",
+    )
+    for sql in statements:
+        with pytest.raises(psycopg.errors.CheckViolation, match="append-only"), w.connect() as conn:
+            conn.execute(sql, (review["review_id"],) if "%s" in sql else ())
+    insert = """
+        INSERT INTO public.response_evidence_reviews
+            (review_id, attempt_id, reviewer_user_id, request_id, reviewed_at, disposition, evidence_reference)
+        VALUES (%s,%s,%s,%s,clock_timestamp(),%s,%s)
+    """
+    values = w.identity.attempt_id, w.admin.user_id, uuid4()
+    with pytest.raises(psycopg.errors.CheckViolation), w.connect() as conn:
+        conn.execute(insert, (uuid4(), *values, "succeeded", uuid4()))
+    with pytest.raises(psycopg.errors.UniqueViolation), w.connect() as conn:
+        conn.execute(insert, (uuid4(), w.identity.attempt_id, w.admin.user_id, key, "recorded", uuid4()))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation) as failure, w.connect() as conn:
+        conn.execute(insert, (uuid4(), *values, "recorded", uuid4()))
+    assert failure.value.diag.constraint_name == "fk_response_evidence_review_audit"
+    assert api.send("admin", "GET", path).json() == [review]
+
+
+@pytest.mark.parametrize("mismatch", ["audit_id", "action", "attempt", "reviewer", "actor_type", "event_type"])
+def test_postgres_evidence_review_audit_binding_rejects_mismatch_and_rolls_back(evidence_review_world, world, mismatch):
+    from psycopg.types.json import Jsonb
+
+    api, w, path, _ = evidence_review_world
+    _, _, _, analyst, _ = world
+    foreign = api.service.create_manual(replace(api.request, idempotency_key="audit-binding-foreign"), api.admin)
+    review_id = uuid4()
+    audit_id = uuid4() if mismatch == "audit_id" else review_id
+    action_id = foreign.action_id if mismatch == "action" else w.action.action_id
+    attempt_id = uuid4() if mismatch == "attempt" else w.identity.attempt_id
+    actor_id = analyst.user_id if mismatch == "reviewer" else w.admin.user_id
+    actor_type = "analyst" if mismatch == "actor_type" else "administrator"
+    event_type = "created" if mismatch == "event_type" else "execution_review_recorded"
+    error = psycopg.errors.ForeignKeyViolation if mismatch == "audit_id" else psycopg.errors.CheckViolation
+
+    with pytest.raises(error) as failure, w.connect() as conn:
+        conn.execute("""
+            INSERT INTO public.response_evidence_reviews
+                (review_id, attempt_id, reviewer_user_id, request_id, reviewed_at, disposition, evidence_reference)
+            VALUES (%s,%s,%s,%s,clock_timestamp(),'recorded',%s)
+        """, (review_id, w.identity.attempt_id, w.admin.user_id, uuid4(), uuid4()))
+        conn.execute("""
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, actor_user_id, event_type, from_state, to_state, reason_code, metadata)
+            VALUES (%s,%s,%s,%s,%s,'UNKNOWN','UNKNOWN',%s,%s)
+        """, (audit_id, action_id, actor_type, actor_id, event_type, event_type,
+              Jsonb({"attempt_id": str(attempt_id)})))
+        assert conn.execute("SELECT 1 FROM public.response_evidence_reviews WHERE review_id=%s", (review_id,)).fetchone()
+        assert conn.execute("SELECT 1 FROM public.response_audit_logs WHERE audit_id=%s", (audit_id,)).fetchone()
+    assert failure.value.diag.constraint_name == (
+        "fk_response_evidence_review_audit" if mismatch == "audit_id" else "response_evidence_review_audit_binding"
+    )
+    assert api.send("admin", "GET", path).json() == []
+    with w.connect() as conn:
+        assert conn.execute("SELECT 1 FROM public.response_audit_logs WHERE audit_id=%s", (audit_id,)).fetchone() is None
+
+
+def test_postgres_evidence_review_audit_binding_rejects_preexisting_wrong_event(evidence_review_world):
+    api, w, path, _ = evidence_review_world
+    action_id, attempt_id = w.action.action_id, w.identity.attempt_id
+    with w.connect() as conn:
+        audit_id = conn.execute("""
+            SELECT audit_id FROM public.response_audit_logs WHERE action_id=%s AND event_type='execution_issued'
+        """, (action_id,)).fetchone()[0]
+    with pytest.raises(psycopg.errors.CheckViolation) as failure, w.connect() as conn:
+        conn.execute("""
+            INSERT INTO public.response_evidence_reviews
+                (review_id, attempt_id, reviewer_user_id, request_id, reviewed_at, disposition, evidence_reference)
+            VALUES (%s,%s,%s,%s,clock_timestamp(),'recorded',%s)
+        """, (audit_id, attempt_id, w.admin.user_id, uuid4(), uuid4()))
+    assert failure.value.diag.constraint_name == "response_evidence_review_audit_binding"
+    assert api.send("admin", "GET", path).json() == []
+    assert "execution_issued" in action_events(w.connect, action_id)[1]
+
+
+def test_postgres_evidence_review_audit_binding_cannot_be_changed_after_commit(evidence_review_world, world):
+    api, w, path, body = evidence_review_world
+    _, _, _, analyst, _ = world
+    response = api.send("admin", "POST", path, key=str(uuid4()), json=body)
+    assert response.status_code == 200
+    review = response.json()
+    review_id = UUID(review["review_id"])
+    attempt_id, action_id = w.identity.attempt_id, w.action.action_id
+    foreign = api.service.create_manual(replace(api.request, idempotency_key="audit-binding-move"), api.admin)
+    statements = (
+        ("audit_id=%s", uuid4()),
+        ("action_id=%s", foreign.action_id),
+        ("metadata=jsonb_build_object('attempt_id', %s::text)", str(uuid4())),
+        ("metadata=metadata - %s::text", "attempt_id"),
+        ("actor_user_id=%s", analyst.user_id),
+        ("actor_type=%s", "analyst"),
+        ("event_type=%s", "created"),
+    )
+    for assignment, value in statements:
+        with pytest.raises(psycopg.errors.CheckViolation, match="audit binding is immutable"), w.connect() as conn:
+            conn.execute(f"UPDATE public.response_audit_logs SET {assignment} WHERE audit_id=%s", (value, review_id))
+    with pytest.raises(psycopg.errors.CheckViolation, match="audit binding is immutable"), w.connect() as conn:
+        conn.execute("DELETE FROM public.response_audit_logs WHERE audit_id=%s", (review_id,))
+    with pytest.raises(psycopg.errors.CheckViolation, match="audit binding is immutable"), w.connect() as conn:
+        conn.execute("""
+            WITH deleted AS (
+                DELETE FROM public.response_audit_logs WHERE audit_id=%s
+                RETURNING audit_id, action_id, actor_type, actor_user_id
+            )
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, actor_user_id, event_type, reason_code)
+            SELECT audit_id, action_id, actor_type, actor_user_id, 'created', 'created' FROM deleted
+        """, (review_id,))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation) as failure, w.connect() as conn:
+        conn.execute("UPDATE public.response_execution_attempts SET action_id=%s WHERE attempt_id=%s",
+                     (foreign.action_id, attempt_id))
+    assert failure.value.diag.constraint_name == "fk_response_evidence_review_attempt_action"
+
+    with w.connect() as conn:
+        assert conn.execute("""
+            SELECT audit.action_id, audit.actor_user_id, audit.actor_type, audit.event_type,
+                   audit.metadata->>'attempt_id', attempt.action_id, review.action_id
+            FROM public.response_audit_logs audit
+            JOIN public.response_evidence_reviews review ON review.review_id=audit.audit_id
+            JOIN public.response_execution_attempts attempt ON attempt.attempt_id=review.attempt_id
+            WHERE review.review_id=%s
+        """, (review_id,)).fetchone() == (
+            action_id, w.admin.user_id, "administrator", "execution_review_recorded", str(attempt_id), action_id, action_id,
+        )
+        # The new guard is limited to review bindings; unrelated audit rows retain existing behavior.
+        assert conn.execute("""
+            UPDATE public.response_audit_logs SET metadata=jsonb_build_object('synthetic_note','updated')
+            WHERE action_id=%s AND event_type='created' RETURNING metadata->>'synthetic_note'
+        """, (foreign.action_id,)).fetchone() == ("updated",)
+        assert conn.execute("""
+            DELETE FROM public.response_audit_logs WHERE action_id=%s AND event_type='created' RETURNING action_id
+        """, (foreign.action_id,)).fetchone() == (foreign.action_id,)
+
+    assert api.send("admin", "GET", path).json() == [review]
+    audit = api.send("admin", "GET", "/audit", params={"action_id": str(action_id), "attempt_id": str(attempt_id)})
+    assert sum(event["audit_id"] == str(review_id) for event in audit.json()["items"]) == 1
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
 
 
 def test_postgres_concurrent_execution_reservation_has_one_owner(execution_world):
