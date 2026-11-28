@@ -1,0 +1,23 @@
+[Unit]
+Description=IntelSOC Response Heartbeat Pilot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=intelsoc-response
+Group=intelsoc-response
+WorkingDirectory=/opt/intelsoc-response
+EnvironmentFile=/etc/intelsoc-response/heartbeat.conf
+ExecStart=/opt/intelsoc-response/venv/bin/python -I -B /opt/intelsoc-response/launch.py --heartbeat
+Restart=no
+KillSignal=SIGTERM
+TimeoutStopSec=35s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+# Intentionally no Install section. The pilot is started by its operator.

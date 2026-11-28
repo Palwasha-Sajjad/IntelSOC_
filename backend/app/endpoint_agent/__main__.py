@@ -46,6 +46,24 @@ def _configuration(values) -> AgentConfig:
         raise ConfigurationError("invalid endpoint provisioning") from None
 
 
+def _load_credential(config: AgentConfig):
+    store = open_credential_store(config, os.environ.get("INTELSOC_RESPONSE_CREDENTIAL_DIR"))
+    return store, store.load(config.device_id)
+
+
+def _heartbeat_runtime(client: AgentClient, credential) -> AgentRuntime:
+    if credential is None:
+        raise ConfigurationError("response credential is missing")
+    return AgentRuntime(client, credential)
+
+
+def _windows_heartbeat_runtime() -> AgentRuntime:
+    config = _configuration(os.environ)
+    client = AgentClient(config, HttpsTransport(config))
+    _, credential = _load_credential(config)
+    return _heartbeat_runtime(client, credential)
+
+
 def _read_enrollment_token() -> str:
     try:
         with warnings.catch_warnings():
@@ -60,22 +78,24 @@ def main(args=None) -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--heartbeat", action="store_true", help="send provisioned heartbeats")
     modes.add_argument("--enroll", action="store_true", help="perform one enrollment using hidden input")
+    modes.add_argument("--windows-service", action="store_true", help="run heartbeat under Windows Service Control Manager")
     selected = parser.parse_args(args)
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     log = logging.getLogger(__name__)
     try:
+        if selected.windows_service:
+            from .windows_service import run_windows_service
+
+            return run_windows_service(_windows_heartbeat_runtime)
         config = _configuration(os.environ)
         client = AgentClient(config, HttpsTransport(config))
         if not (selected.heartbeat or selected.enroll):
             log.info("Response agent configuration valid. Polling and native execution disabled.")
             return 0
-        store = open_credential_store(config, os.environ.get("INTELSOC_RESPONSE_CREDENTIAL_DIR"))
-        credential = store.load(config.device_id)
+        store, credential = _load_credential(config)
         if selected.heartbeat:
-            if credential is None:
-                raise ConfigurationError("response credential is missing")
-            asyncio.run(_run(AgentRuntime(client, credential)))
+            asyncio.run(_run(_heartbeat_runtime(client, credential)))
         else:
             if credential is not None:
                 raise ConfigurationError("response credential already exists")
