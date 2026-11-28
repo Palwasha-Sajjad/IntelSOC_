@@ -11,9 +11,10 @@ from app.response.action_protocol import (
 )
 from app.response.agent_state import HEARTBEAT_INTERVAL, HeartbeatReport
 from app.response.agent_wire import ENROLLMENT_PREFIX, POLL_CURSOR_HEADER, agent_uuid, parse_poll_cursor
-from app.response.domain import AccountParameters, ProcessParameters, executable_identity
-
-from .config import AgentConfig, AgentCredential, AgentError, ConfigurationError, SecureCredentialStore, detect_platform, secret_identifier
+from .config import (
+    AgentConfig, AgentCredential, AgentError, ConfigurationError, SecureCredentialStore,
+    detect_platform, secret_identifier, validate_action_platform,
+)
 from .transport import (
     ENROLL, HEARTBEAT, MAX_METADATA_BYTES, MAX_REQUEST_BYTES, POLL, AgentReply, AgentTransport,
     HttpsTransport, ProtocolError,
@@ -200,10 +201,10 @@ class AgentClient:
                 expected_device_id=self.config.device_id, expected_credential_id=credential.identifier,
                 now=checked, protected_targets=self.config.protected_targets,
             )
-            params = verified.action.parameters
-            if (isinstance(params, ProcessParameters) and executable_identity(params.executable)[0] != self._platform
-                    or isinstance(params, AccountParameters) and (params.account_id.startswith("uid:") != (self._platform == "linux"))):
-                raise ActionAuthorizationError("invalid signed action platform")
+            try:
+                validate_action_platform(verified.action, self._platform)
+            except ValueError:
+                raise ActionAuthorizationError("invalid signed action platform") from None
             return verified
         except (CredentialRejected, ProtocolError, ActionAuthorizationError):
             self._cursor = None

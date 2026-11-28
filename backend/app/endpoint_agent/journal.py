@@ -1,0 +1,487 @@
+"""Durable endpoint receipt and local lifecycle. This module performs no delivery or execution."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import StrEnum
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import sqlite3
+import stat
+from uuid import UUID, uuid4
+
+from app.response.action_protocol import (
+    MAX_ENVELOPE_BYTES, ActionAuthorizationError, TrustedActionKeys, VerifiedActionAuthorization,
+    _canonical_json, _decode_base64url, _is_digest, _parse_time, _parse_uuid, _parse_wire,
+    _unique_object, _validate_authorization, _validate_header, _wire_time, _wire_uuid, verify_action_envelope,
+)
+from app.response.domain import ProtectedTargets
+
+from .config import (
+    AgentConfig, AgentCredential, AgentError, SecureCredentialStore, _ca_path_info, _local_ca_path,
+    _windows_drive_type, detect_platform, validate_action_platform,
+)
+
+
+_BUSY_MS = 250
+_APPLICATION_ID = 0x49534F43
+_SCHEMA_VERSION = 2
+_MAX_HISTORY_BYTES = 2048
+_SCHEMA = (
+    """CREATE TABLE journal_identity (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        device TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        instance TEXT NOT NULL
+    ) STRICT""",
+    f"""CREATE TABLE receipts (
+        action_id TEXT PRIMARY KEY NOT NULL,
+        attempt_id TEXT UNIQUE NOT NULL,
+        digest TEXT UNIQUE NOT NULL,
+        envelope BLOB NOT NULL CHECK (length(envelope) BETWEEN 1 AND {MAX_ENVELOPE_BYTES}),
+        received_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('RECEIVED', 'ACK_PENDING', 'ACKNOWLEDGED', 'EXECUTING',
+            'OUTCOME_RECORDED', 'REPORTED', 'RECOVERY_REQUIRED', 'EXPIRED')),
+        history BLOB NOT NULL CHECK (length(history) BETWEEN 1 AND 2048)
+    ) STRICT""",
+)
+
+
+class JournalError(AgentError):
+    """The journal cannot safely complete an operation."""
+
+
+class JournalConflict(JournalError):
+    """The requested change conflicts with recorded history or eligibility."""
+
+
+class JournalAuthorizationError(JournalError):
+    """The authorization failed local receipt verification."""
+
+
+class JournalState(StrEnum):
+    RECEIVED = "RECEIVED"
+    ACK_PENDING = "ACK_PENDING"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    EXECUTING = "EXECUTING"
+    OUTCOME_RECORDED = "OUTCOME_RECORDED"
+    REPORTED = "REPORTED"
+    RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
+    EXPIRED = "EXPIRED"
+
+
+class LocalObservation(StrEnum):
+    EFFECT_UNVERIFIED = "EFFECT_UNVERIFIED"
+    HANDLER_ERROR = "HANDLER_ERROR"
+
+
+_STATE = JournalState
+_RECOVERY_REASON = {
+    _STATE.ACK_PENDING: "ACK_UNCERTAIN",
+    _STATE.ACKNOWLEDGED: "ACKNOWLEDGED_UNSTARTED",
+    _STATE.EXECUTING: "EXECUTION_INTERRUPTED",
+}
+_NEXT = {
+    _STATE.RECEIVED: {_STATE.ACK_PENDING, _STATE.EXPIRED},
+    _STATE.ACK_PENDING: {_STATE.ACKNOWLEDGED, _STATE.RECOVERY_REQUIRED},
+    _STATE.ACKNOWLEDGED: {_STATE.EXECUTING, _STATE.RECOVERY_REQUIRED},
+    _STATE.EXECUTING: {_STATE.OUTCOME_RECORDED, _STATE.RECOVERY_REQUIRED},
+    _STATE.OUTCOME_RECORDED: {_STATE.REPORTED},
+}
+_REQUIRES_FRESH = {_STATE.ACK_PENDING, _STATE.ACKNOWLEDGED, _STATE.EXECUTING}
+_UNRESOLVED = (*_RECOVERY_REASON, _STATE.OUTCOME_RECORDED, _STATE.REPORTED, _STATE.RECOVERY_REQUIRED)
+
+
+@dataclass(frozen=True)
+class JournalEvent:
+    state: JournalState
+    at: datetime
+    code: str | None = None
+
+
+@dataclass(frozen=True)
+class JournalEntry:
+    """Historical record. Current trust is established separately before a claim."""
+
+    authorization: VerifiedActionAuthorization = field(repr=False)
+    digest: str
+    history: tuple[JournalEvent, ...]
+    _wire: bytes = field(repr=False)
+
+    @property
+    def state(self) -> JournalState:
+        return self.history[-1].state
+
+    @property
+    def received_at(self) -> datetime:
+        return self.history[0].at
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _bounded_json(raw: bytes, limit: int):
+    if type(raw) is not bytes or not 0 < len(raw) <= limit:
+        raise ValueError
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    if _canonical_json(value) != raw:
+        raise ValueError
+    return value
+
+
+def _journal_path(value) -> Path:
+    path = _local_ca_path(value)
+    windows = isinstance(path, PureWindowsPath)
+    if windows and _windows_drive_type(path.anchor) not in {2, 3, 5, 6}:
+        raise ValueError
+    for parent in reversed(path.parents):
+        info = _ca_path_info(parent)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError
+        if not windows and (info.st_uid not in {0, os.geteuid()} or info.st_mode & 0o022):
+            raise ValueError
+    if not windows and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError
+    return Path(path)
+
+
+def _check_file(path: Path):
+    info = _ca_path_info(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError
+    if os.name != "nt" and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+        raise ValueError
+    return info.st_dev, info.st_ino
+
+
+def _sidecars(path: Path, *, initializing: bool) -> None:
+    for suffix in ("-journal", "-wal", "-shm"):
+        try:
+            _check_file(path.with_name(path.name + suffix))
+        except FileNotFoundError:
+            continue
+        if initializing or suffix != "-journal":
+            raise ValueError
+
+
+def _read_entry(row) -> JournalEntry:
+    action_id, attempt_id, digest, wire, received, state, raw_history = row
+    envelope = _parse_wire(wire)
+    if not _is_digest(digest) or sha256(wire).hexdigest() != digest:
+        raise ValueError
+    _decode_base64url(envelope["signature"], 64)
+    received = _parse_time(received)
+    payload = envelope["payload"]
+    _validate_header(payload)
+    authorization = _validate_authorization(payload, now=received, protected_targets=ProtectedTargets())
+    if (authorization.action_fingerprint != payload["action_fingerprint"]
+            or authorization.action_id != _parse_uuid(action_id) or authorization.attempt_id != _parse_uuid(attempt_id)):
+        raise ValueError
+
+    raw_events = _bounded_json(raw_history, _MAX_HISTORY_BYTES)
+    if type(raw_events) is not list or not 1 <= len(raw_events) <= 7:
+        raise ValueError
+    events = []
+    for event in raw_events:
+        if type(event) is not list or len(event) != 3:
+            raise ValueError
+        step = _STATE(event[0])
+        at = _parse_time(event[1])
+        code = event[2]
+        if not events:
+            if step is not _STATE.RECEIVED or at != received:
+                raise ValueError
+        else:
+            previous = events[-1]
+            if step not in _NEXT.get(previous.state, ()) or at < previous.at:
+                raise ValueError
+        if step in _REQUIRES_FRESH and at >= authorization.expires_at:
+            raise ValueError
+        if step is _STATE.EXPIRED and at < authorization.expires_at:
+            raise ValueError
+        if step is _STATE.OUTCOME_RECORDED:
+            LocalObservation(code)
+        elif step is _STATE.RECOVERY_REQUIRED:
+            if code != _RECOVERY_REASON[events[-1].state]:
+                raise ValueError
+        elif code is not None:
+            raise ValueError
+        events.append(JournalEvent(step, at, code))
+    if state != events[-1].state:
+        raise ValueError
+    return JournalEntry(authorization, digest, tuple(events), wire)
+
+
+class ExecutionJournal:
+    """Explicitly initialize or reopen a pinned journal using a current credential store."""
+
+    def __init__(self, path, config, credentials, instance_id, clock):
+        if type(config) is not AgentConfig or not callable(clock) or not callable(getattr(credentials, "load", None)):
+            raise JournalError("invalid execution journal configuration")
+        try:
+            self._path = _journal_path(path)
+            self._identity = (_wire_uuid(config.device_id), config.server_url, _wire_uuid(instance_id))
+        except (OSError, ValueError, TypeError, OverflowError):
+            raise JournalError("unsafe execution journal path or identity") from None
+        self._config = config
+        self._credentials: SecureCredentialStore = credentials
+        self._clock = clock
+        self._file_identity: tuple[int, int] | None = None
+
+    @property
+    def instance_id(self) -> UUID:
+        return UUID(self._identity[2])
+
+    @classmethod
+    def initialize(cls, path, config: AgentConfig, credentials: SecureCredentialStore, *, clock=_now):
+        journal = cls(path, config, credentials, uuid4(), clock)
+        try:
+            _sidecars(journal._path, initializing=True)
+            fd = os.open(journal._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                if os.name != "nt":
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            journal._file_identity = _check_file(journal._path)
+            with journal._transaction(initializing=True) as db:
+                db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+                db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                db.execute("INSERT INTO journal_identity VALUES (1, ?, ?, ?)", journal._identity)
+            if os.name != "nt":
+                directory = os.open(journal._path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        except (OSError, ValueError, OverflowError):
+            raise JournalError("execution journal could not be initialized") from None
+        return journal
+
+    @classmethod
+    def reopen(cls, path, config: AgentConfig, credentials: SecureCredentialStore, *, expected_instance_id: UUID,
+               clock=_now):
+        journal = cls(path, config, credentials, expected_instance_id, clock)
+        try:
+            journal._file_identity = _check_file(journal._path)
+        except (OSError, ValueError, OverflowError):
+            raise JournalError("execution journal missing or unsafe") from None
+        with journal._transaction() as db:
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise JournalError("execution journal integrity check failed")
+            for row in db.execute("SELECT * FROM receipts"):
+                journal._entry(row)
+        return journal
+
+    @contextmanager
+    def _transaction(self, *, initializing=False):
+        try:
+            _journal_path(self._path)
+            _sidecars(self._path, initializing=False)
+            if _check_file(self._path) != self._file_identity:
+                raise JournalError("execution journal file changed")
+            db = sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=_BUSY_MS / 1000,
+                                 isolation_level=None)
+            try:
+                db.execute("PRAGMA trusted_schema = OFF")
+                db.execute("PRAGMA synchronous = FULL")
+                db.execute("PRAGMA temp_store = MEMORY")
+                if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    raise JournalError("unsupported execution journal mode")
+                db.execute("BEGIN IMMEDIATE")
+                if _check_file(self._path) != self._file_identity:
+                    raise JournalError("execution journal file changed")
+                if not initializing:
+                    self._check_identity(db)
+                yield db
+                db.commit()
+            finally:
+                db.close()  # An active transaction is rolled back on any failure or interruption.
+        except (sqlite3.Error, OSError, ValueError, TypeError, RecursionError, OverflowError, KeyError):
+            raise JournalError("execution journal unavailable or inconsistent") from None
+
+    def _check_identity(self, db):
+        if (db.execute("PRAGMA application_id").fetchone() != (_APPLICATION_ID,)
+                or db.execute("PRAGMA user_version").fetchone() != (_SCHEMA_VERSION,)):
+            raise JournalError("unsupported execution journal schema")
+        actual = {sql for (sql,) in db.execute("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
+        if actual != set(_SCHEMA):
+            raise JournalError("unexpected execution journal schema")
+        if db.execute("SELECT singleton, device, origin, instance FROM journal_identity").fetchall() != [(1, *self._identity)]:
+            raise JournalError("execution journal identity mismatch")
+
+    def _entry(self, row) -> JournalEntry:
+        entry = _read_entry(row)
+        if str(entry.authorization.action.device_id) != self._identity[0]:
+            raise JournalError("execution journal device mismatch")
+        return entry
+
+    def _current_credential(self) -> AgentCredential:
+        try:
+            credential = self._credentials.load(self._config.device_id)
+        except (AgentError, OSError, ValueError, TypeError):
+            raise JournalAuthorizationError("current response credential unavailable") from None
+        if type(credential) is not AgentCredential:
+            raise JournalAuthorizationError("current response credential unavailable")
+        return credential
+
+    def receive(self, wire: bytes) -> bool:
+        """Return True for a new verified receipt, False for identical replay."""
+        with self._transaction() as db:
+            credential = self._current_credential()
+            checked_at = self._checked_now()
+            try:
+                verified = verify_action_envelope(
+                    wire, trusted_keys=self._config.trusted_keys, expected_device_id=self._config.device_id,
+                    expected_credential_id=credential.identifier, now=checked_at, protected_targets=self._config.protected_targets,
+                )
+                validate_action_platform(verified.action, detect_platform())
+            except (ActionAuthorizationError, ValueError):
+                raise JournalAuthorizationError("invalid execution journal authorization") from None
+            at = self._checked_now()
+            if not checked_at <= at < verified.expires_at:
+                raise JournalAuthorizationError("execution journal authorization expired or clock moved")
+            digest = sha256(wire).hexdigest()
+            action, attempt = str(verified.action_id), str(verified.attempt_id)
+            rows = db.execute("SELECT * FROM receipts WHERE action_id = ? OR attempt_id = ? OR digest = ?",
+                              (action, attempt, digest)).fetchall()
+            if rows:
+                entries = tuple(self._entry(row) for row in rows)
+                if len(entries) == 1 and entries[0].digest == digest and entries[0].authorization == verified:
+                    return False
+                raise JournalConflict("execution journal authorization identity conflicts with prior receipt")
+            history = _canonical_json([[_STATE.RECEIVED, _wire_time(at), None]])
+            db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?, ?)", (
+                action, attempt, digest, wire, _wire_time(at),
+                _STATE.RECEIVED, history,
+            ))
+            return True
+
+    def get(self, action_id: UUID) -> JournalEntry | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM receipts WHERE action_id = ?", (_wire_uuid(action_id),)).fetchone()
+            return self._entry(row) if row is not None else None
+
+    def begin_acknowledgement(self, action_id: UUID, attempt_id: UUID) -> bool:
+        return self._change(action_id, attempt_id, _STATE.ACK_PENDING)
+
+    def confirm_acknowledgement(self, action_id: UUID, attempt_id: UUID) -> bool:
+        return self._change(action_id, attempt_id, _STATE.ACKNOWLEDGED)
+
+    def claim_execution(self, action_id: UUID, attempt_id: UUID) -> bool:
+        """Persist a new claim only. An existing claim returns False and cannot be reused."""
+        return self._change(action_id, attempt_id, _STATE.EXECUTING)
+
+    def record_outcome(self, action_id: UUID, attempt_id: UUID, observation: LocalObservation) -> bool:
+        if type(observation) is not LocalObservation:
+            raise JournalConflict("unsupported local execution observation")
+        return self._change(action_id, attempt_id, _STATE.OUTCOME_RECORDED, observation.value)
+
+    def mark_reported(self, action_id: UUID, attempt_id: UUID) -> bool:
+        """Persist a future observation-delivery marker. Unverified effects remain unresolved."""
+        return self._change(action_id, attempt_id, _STATE.REPORTED)
+
+    def _change(self, action_id, attempt_id, state, code=None):
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM receipts WHERE action_id = ? AND attempt_id = ?",
+                             (_wire_uuid(action_id), _wire_uuid(attempt_id))).fetchone()
+            if row is None:
+                raise JournalConflict("execution journal action or attempt not found")
+            entry = self._entry(row)
+            at = self._checked_now()
+            applied_at = self._advance(db, entry, state, at, code)
+        if applied_at is not None and state in _REQUIRES_FRESH:
+            # A rejected post-commit check leaves the durable transition for recovery.
+            with self._transaction() as db:
+                row = db.execute("SELECT * FROM receipts WHERE action_id = ? AND attempt_id = ?",
+                                 (_wire_uuid(action_id), _wire_uuid(attempt_id))).fetchone()
+                if row is None:
+                    raise JournalConflict("execution journal claim record changed")
+                saved = self._entry(row)
+                if (saved._wire != entry._wire or saved.history[:-1] != entry.history
+                        or saved.history[-1] != JournalEvent(state, applied_at, code)):
+                    raise JournalConflict("execution journal claim record changed")
+                verified_at = self._verify_claim(saved, applied_at)
+            self._check_claim_boundary(saved.authorization, verified_at)
+        return applied_at is not None
+
+    def _checked_now(self):
+        try:
+            return _parse_time(_wire_time(self._clock()))
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            raise JournalError("invalid execution journal clock") from None
+
+    def _verify_claim(self, entry: JournalEntry, previous: datetime) -> datetime:
+        credential = self._current_credential()
+        checked = self._checked_now()
+        try:
+            verified = verify_action_envelope(
+                entry._wire, trusted_keys=self._config.trusted_keys, expected_device_id=self._config.device_id,
+                expected_credential_id=credential.identifier, now=checked, protected_targets=self._config.protected_targets,
+            )
+            validate_action_platform(verified.action, detect_platform())
+        except (ActionAuthorizationError, ValueError):
+            raise JournalConflict("execution journal authorization is no longer eligible") from None
+        if checked < previous or verified != entry.authorization:
+            raise JournalConflict("execution journal authorization is no longer eligible")
+        return checked
+
+    def _check_claim_boundary(self, authorization: VerifiedActionAuthorization, previous: datetime) -> None:
+        credential = self._current_credential()
+        trusted = self._config.trusted_keys
+        if (not previous <= self._checked_now() < authorization.expires_at
+                or authorization.credential_id != credential.identifier or type(trusted) is not TrustedActionKeys
+                or trusted.get(authorization.key_id) is None):
+            raise JournalConflict("execution journal authorization is no longer eligible")
+
+    def _advance(self, db, entry, state, at, code=None):
+        for event in entry.history:
+            if event.state is state:
+                if event.code != code:
+                    raise JournalConflict("conflicting execution journal transition")
+                return None
+        if state not in _NEXT.get(entry.state, ()) or at < entry.history[-1].at:
+            raise JournalConflict("invalid execution journal transition")
+
+        authorization = entry.authorization
+        if state in _REQUIRES_FRESH:
+            if at >= authorization.expires_at:
+                raise JournalConflict("execution journal authorization is no longer eligible")
+            if state in {_STATE.ACK_PENDING, _STATE.EXECUTING}:
+                others = db.execute("SELECT * FROM receipts WHERE action_id != ?", (str(authorization.action_id),))
+                if any(self._entry(row).state in _UNRESOLVED for row in others):
+                    raise JournalConflict("another execution journal action is unresolved")
+            at = self._verify_claim(entry, at)
+
+        history = [[event.state, _wire_time(event.at), event.code] for event in entry.history]
+        history.append([state, _wire_time(at), code])
+        result = db.execute("UPDATE receipts SET state = ?, history = ? WHERE action_id = ? AND state = ?",
+                            (state, _canonical_json(history), str(authorization.action_id), entry.state))
+        if result.rowcount != 1:
+            raise JournalConflict("execution journal transition conflicted")
+        return at
+
+    def recover(self) -> int:
+        """Classify durable records after restart without dispatch, reporting or OS changes."""
+        with self._transaction() as db:
+            now = self._checked_now()
+            changed = 0
+            last = ""
+            while True:
+                rows = db.execute("SELECT * FROM receipts WHERE action_id > ? ORDER BY action_id LIMIT 128",
+                                  (last,)).fetchall()
+                if not rows:
+                    return changed
+                for row in rows:
+                    entry = self._entry(row)
+                    if entry.state in _RECOVERY_REASON:
+                        applied_at = self._advance(db, entry, _STATE.RECOVERY_REQUIRED, now, _RECOVERY_REASON[entry.state])
+                        changed += applied_at is not None
+                    elif entry.state is _STATE.RECEIVED and now >= entry.authorization.expires_at:
+                        changed += self._advance(db, entry, _STATE.EXPIRED, now) is not None
+                last = rows[-1][0]

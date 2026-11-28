@@ -15,7 +15,9 @@ from uuid import UUID
 
 from app.response.action_protocol import TrustedActionKeys, _decode_base64url, _unique_object
 from app.response.agent_wire import CREDENTIAL_PREFIX, agent_uuid, credential_identifier
-from app.response.domain import ProtectedTargets
+from app.response.domain import (
+    AccountParameters, ActionSpec, ProcessParameters, ProtectedTargets, executable_identity,
+)
 
 
 class AgentError(RuntimeError):
@@ -123,6 +125,13 @@ def detect_platform() -> str:
     if host in {"Linux", "Windows"}:
         return host.lower()
     raise ConfigurationError("unsupported endpoint operating system")
+
+
+def validate_action_platform(action: ActionSpec, platform_name: str) -> None:
+    params = action.parameters
+    if (isinstance(params, ProcessParameters) and executable_identity(params.executable)[0] != platform_name
+            or isinstance(params, AccountParameters) and (params.account_id.startswith("uid:") != (platform_name == "linux"))):
+        raise ValueError("invalid signed action platform")
 
 
 def secret_identifier(value: str, prefix: str) -> UUID:
