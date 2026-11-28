@@ -116,11 +116,11 @@ class SyntheticLifecycle:
             if not journal.confirm_acknowledgement(*ids):
                 return LifecycleResult.RECONCILIATION_REQUIRED
 
-            instruction = self._instruction(ids, digest, JournalState.ACKNOWLEDGED)
-            if instruction is None or not journal.claim_execution(*ids):
+            claim = journal.claim_instruction(*ids, expected_digest=digest)
+            if claim is None:
                 return LifecycleResult.RECONCILIATION_REQUIRED
             try:
-                observation = handler.observe(instruction)
+                observation = handler.observe(SyntheticInstruction(claim.action_id, claim.attempt_id, claim.action))
             except Exception:
                 return LifecycleResult.RECONCILIATION_REQUIRED
             if type(observation) is not LocalObservation or not journal.record_outcome(*ids, observation):

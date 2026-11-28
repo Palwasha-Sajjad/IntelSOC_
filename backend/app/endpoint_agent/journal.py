@@ -1,7 +1,7 @@
 """Durable endpoint receipt and local lifecycle. This module performs no delivery or execution."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from hashlib import sha256
@@ -17,7 +17,7 @@ from app.response.action_protocol import (
     _canonical_json, _decode_base64url, _is_digest, _parse_time, _parse_uuid, _parse_wire,
     _unique_object, _validate_authorization, _validate_header, _wire_time, _wire_uuid, verify_action_envelope,
 )
-from app.response.domain import ProtectedTargets
+from app.response.domain import ActionSpec, ProtectedTargets
 
 from .config import (
     AgentConfig, AgentCredential, AgentError, SecureCredentialStore, _ca_path_info, _local_ca_path,
@@ -117,6 +117,16 @@ class JournalEntry:
     @property
     def received_at(self) -> datetime:
         return self.history[0].at
+
+
+@dataclass(frozen=True)
+class ClaimedInstruction:
+    """Typed data from a newly reverified journal claim."""
+
+    action_id: UUID
+    attempt_id: UUID
+    digest: str
+    action: ActionSpec = field(repr=False)
 
 
 def _now() -> datetime:
@@ -368,34 +378,49 @@ class ExecutionJournal:
             return self._entry(row) if row is not None else None
 
     def begin_acknowledgement(self, action_id: UUID, attempt_id: UUID) -> bool:
-        return self._change(action_id, attempt_id, _STATE.ACK_PENDING)
+        return self._change(action_id, attempt_id, _STATE.ACK_PENDING) is not None
 
     def confirm_acknowledgement(self, action_id: UUID, attempt_id: UUID) -> bool:
-        return self._change(action_id, attempt_id, _STATE.ACKNOWLEDGED)
+        return self._change(action_id, attempt_id, _STATE.ACKNOWLEDGED) is not None
 
     def claim_execution(self, action_id: UUID, attempt_id: UUID) -> bool:
         """Persist a new claim only. An existing claim returns False and cannot be reused."""
-        return self._change(action_id, attempt_id, _STATE.EXECUTING)
+        return self._change(action_id, attempt_id, _STATE.EXECUTING) is not None
+
+    def claim_instruction(self, action_id: UUID, attempt_id: UUID, *, expected_digest: str) -> ClaimedInstruction | None:
+        """Return the data from a new claim of this exact envelope, or None for a repeat."""
+        if not _is_digest(expected_digest):
+            raise JournalConflict("invalid execution journal authorization digest")
+        entry = self._change(action_id, attempt_id, _STATE.EXECUTING, expected_digest=expected_digest)
+        if entry is None:
+            return None
+        authorization = entry.authorization
+        return ClaimedInstruction(authorization.action_id, authorization.attempt_id, entry.digest, authorization.action)
 
     def record_outcome(self, action_id: UUID, attempt_id: UUID, observation: LocalObservation) -> bool:
         if type(observation) is not LocalObservation:
             raise JournalConflict("unsupported local execution observation")
-        return self._change(action_id, attempt_id, _STATE.OUTCOME_RECORDED, observation.value)
+        return self._change(action_id, attempt_id, _STATE.OUTCOME_RECORDED, observation.value) is not None
 
     def mark_reported(self, action_id: UUID, attempt_id: UUID) -> bool:
         """Persist a future observation-delivery marker. Unverified effects remain unresolved."""
-        return self._change(action_id, attempt_id, _STATE.REPORTED)
+        return self._change(action_id, attempt_id, _STATE.REPORTED) is not None
 
-    def _change(self, action_id, attempt_id, state, code=None):
+    def _change(self, action_id, attempt_id, state, code=None, *, expected_digest=None) -> JournalEntry | None:
         with self._transaction() as db:
             row = db.execute("SELECT * FROM receipts WHERE action_id = ? AND attempt_id = ?",
                              (_wire_uuid(action_id), _wire_uuid(attempt_id))).fetchone()
             if row is None:
                 raise JournalConflict("execution journal action or attempt not found")
             entry = self._entry(row)
+            if expected_digest is not None and entry.digest != expected_digest:
+                raise JournalConflict("execution journal authorization digest mismatch")
             at = self._checked_now()
             applied_at = self._advance(db, entry, state, at, code)
-        if applied_at is not None and state in _REQUIRES_FRESH:
+        if applied_at is None:
+            return None
+        event = JournalEvent(state, applied_at, code)
+        if state in _REQUIRES_FRESH:
             # A rejected post-commit check leaves the durable transition for recovery.
             with self._transaction() as db:
                 row = db.execute("SELECT * FROM receipts WHERE action_id = ? AND attempt_id = ?",
@@ -404,11 +429,12 @@ class ExecutionJournal:
                     raise JournalConflict("execution journal claim record changed")
                 saved = self._entry(row)
                 if (saved._wire != entry._wire or saved.history[:-1] != entry.history
-                        or saved.history[-1] != JournalEvent(state, applied_at, code)):
+                        or saved.history[-1] != event):
                     raise JournalConflict("execution journal claim record changed")
-                verified_at = self._verify_claim(saved, applied_at)
-            self._check_claim_boundary(saved.authorization, verified_at)
-        return applied_at is not None
+                verified, verified_at = self._verify_claim(saved, applied_at)
+            self._check_claim_boundary(verified, verified_at)
+            return replace(saved, authorization=verified)
+        return replace(entry, history=(*entry.history, event))
 
     def _checked_now(self):
         try:
@@ -416,7 +442,7 @@ class ExecutionJournal:
         except (ValueError, TypeError, OverflowError, AttributeError):
             raise JournalError("invalid execution journal clock") from None
 
-    def _verify_claim(self, entry: JournalEntry, previous: datetime) -> datetime:
+    def _verify_claim(self, entry: JournalEntry, previous: datetime) -> tuple[VerifiedActionAuthorization, datetime]:
         credential = self._current_credential()
         checked = self._checked_now()
         try:
@@ -429,7 +455,7 @@ class ExecutionJournal:
             raise JournalConflict("execution journal authorization is no longer eligible") from None
         if checked < previous or verified != entry.authorization:
             raise JournalConflict("execution journal authorization is no longer eligible")
-        return checked
+        return verified, checked
 
     def _check_claim_boundary(self, authorization: VerifiedActionAuthorization, previous: datetime) -> None:
         credential = self._current_credential()
@@ -456,7 +482,7 @@ class ExecutionJournal:
                 others = db.execute("SELECT * FROM receipts WHERE action_id != ?", (str(authorization.action_id),))
                 if any(self._entry(row).state in _UNRESOLVED for row in others):
                     raise JournalConflict("another execution journal action is unresolved")
-            at = self._verify_claim(entry, at)
+            _, at = self._verify_claim(entry, at)
 
         history = [[event.state, _wire_time(event.at), event.code] for event in entry.history]
         history.append([state, _wire_time(at), code])

@@ -1,9 +1,10 @@
 """Synthetic orchestration against real disposable SQLite journals."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from hashlib import sha256
 import sqlite3
 from threading import Event
 from unittest.mock import Mock
@@ -11,14 +12,15 @@ from uuid import uuid4
 
 import pytest
 
+from app.endpoint_agent.client import AgentClient
 from app.endpoint_agent.config import AgentCredential
-from app.endpoint_agent.journal import JournalError, JournalState, LocalObservation
+from app.endpoint_agent.journal import ClaimedInstruction, JournalError, JournalState, LocalObservation
 from app.endpoint_agent.synthetic_lifecycle import (
     LifecycleResult, SyntheticAcknowledgement, SyntheticDelivery, SyntheticInstruction, SyntheticLifecycle,
 )
 from app.response.agent_secrets import CREDENTIAL_PREFIX, generate_agent_secret
 from app.response.domain import ActionType
-from test_endpoint_agent import credential, profile, signing
+from test_endpoint_agent import SyntheticTransport, credential, profile, run, signing, wire_reply
 from test_endpoint_journal import persisted
 from test_response_service import NOW, setup
 
@@ -177,7 +179,7 @@ def test_unbounded_or_ambiguous_handler_output_leaves_claim_for_recovery(persist
     ("receive", JournalState.RECEIVED, 0, 0),
     ("begin_acknowledgement", JournalState.ACK_PENDING, 0, 0),
     ("confirm_acknowledgement", JournalState.ACKNOWLEDGED, 1, 0),
-    ("claim_execution", JournalState.EXECUTING, 1, 0),
+    ("claim_instruction", JournalState.EXECUTING, 1, 0),
     ("record_outcome", JournalState.OUTCOME_RECORDED, 1, 1),
 ])
 def test_error_after_persisting_never_advances_to_next_step(
@@ -188,7 +190,11 @@ def test_error_after_persisting_never_advances_to_next_step(
     original = getattr(persisted.journal, method)
 
     def fail_after_commit(*args, **kwargs):
-        assert original(*args, **kwargs) is True
+        result = original(*args, **kwargs)
+        if method == "claim_instruction":
+            assert type(result) is ClaimedInstruction
+        else:
+            assert result is True
         raise JournalError("synthetic failure after commit")
 
     with monkeypatch.context() as patches:
@@ -309,3 +315,24 @@ def test_single_coordinator_and_independent_journal_block_competing_processing(p
     peer_handler.observe.assert_not_called()
     ack.acknowledge.assert_called_once()
     handler.observe.assert_called_once()
+
+def test_exact_poll_delivery_becomes_matching_durable_receipt_and_typed_claim(persisted, monkeypatch):
+    wire = persisted.wire()
+    transport = SyntheticTransport(wire_reply(wire))
+    client = AgentClient(persisted.config, transport)
+    delivery = run(client.poll_delivery(persisted.credentials.current, now=NOW))
+    coordinator, ack, handler = adapters(persisted)
+    verified = delivery.authorization
+    claim = Mock(wraps=persisted.journal.claim_instruction)
+    monkeypatch.setattr(persisted.journal, "claim_instruction", claim)
+    result = coordinator.process(SyntheticDelivery(verified.action_id, verified.attempt_id, delivery.wire))
+    assert result is LifecycleResult.OBSERVATION_RECORDED
+    digest = sha256(wire).hexdigest()
+    claim.assert_called_once_with(*persisted.ids, expected_digest=digest)
+    instruction, = handler.observe.call_args.args
+    assert instruction.action == verified.action
+    assert (instruction.action_id, instruction.attempt_id) == persisted.ids
+    assert history(persisted).digest == digest
+    with closing(sqlite3.connect(persisted.path)) as db:
+        assert db.execute("SELECT envelope, digest FROM receipts").fetchone() == (wire, digest)
+    ack.acknowledge.assert_called_once_with(*persisted.ids)

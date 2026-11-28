@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from hashlib import sha256
 import json
@@ -770,3 +770,134 @@ def test_recovery_rolls_back_the_entire_batch_if_the_second_update_fails(persist
     assert restarted.recover() == 0
     for action in (persisted.ids[0], other.action_id):
         assert restarted.get(action).state is JournalState.EXPIRED
+
+def test_typed_claim_matches_verified_instruction_and_legacy_result(persisted):
+    persisted.establish(JournalState.ACKNOWLEDGED)
+    historical = persisted.reopen().get(persisted.ids[0])
+    assert not isinstance(historical, local.ClaimedInstruction)
+    digest = sha256(persisted.wire()).hexdigest()
+    claim = persisted.journal.claim_instruction(*persisted.ids, expected_digest=digest)
+    assert type(claim) is local.ClaimedInstruction
+    assert (claim.action_id, claim.attempt_id, claim.digest, claim.action) == (
+        *persisted.ids, digest, historical.authorization.action,
+    )
+    with pytest.raises(FrozenInstanceError):
+        claim.digest = "0" * 64
+    with pytest.raises(FrozenInstanceError):
+        claim.action.target_key = "scan:inventory_only"
+    reopened = persisted.reopen()
+    assert reopened.get(persisted.ids[0]).state is JournalState.EXECUTING
+    assert reopened.claim_instruction(*persisted.ids, expected_digest=digest) is None
+    assert reopened.claim_execution(*persisted.ids) is False
+
+
+@pytest.mark.parametrize("candidate", ["0" * 64, "A" * 64, "not-a-digest", None])
+def test_typed_claim_rejects_wrong_or_invalid_expected_digest(persisted, candidate):
+    persisted.establish(JournalState.ACKNOWLEDGED)
+    with pytest.raises(JournalConflict, match="digest"):
+        persisted.journal.claim_instruction(*persisted.ids, expected_digest=candidate)
+    assert persisted.reopen().get(persisted.ids[0]).state is JournalState.ACKNOWLEDGED
+
+
+def test_typed_claim_rejects_different_valid_signed_envelope_with_same_ids(persisted):
+    persisted.establish(JournalState.ACKNOWLEDGED)
+    original = persisted.wire()
+    replacement = replace(
+        persisted.signing.action, parameters={"profile": "inventory_only"}, target_key="scan:inventory_only",
+    )
+    substitute = persisted.wire(candidate=replacement)
+    verified = persisted.signing.verify(substitute, expected_credential_id=persisted.credentials.current.identifier)
+    assert (verified.action_id, verified.attempt_id) == persisted.ids
+    assert verified.action.parameters.model_dump() != persisted.signing.action.parameters
+    update_db(persisted.path, "UPDATE receipts SET envelope=?, digest=?",
+              (substitute, sha256(substitute).hexdigest()))
+
+    with pytest.raises(JournalConflict, match="digest mismatch"):
+        persisted.journal.claim_instruction(*persisted.ids, expected_digest=sha256(original).hexdigest())
+    assert persisted.reopen().get(persisted.ids[0]).state is JournalState.ACKNOWLEDGED
+
+
+@pytest.mark.parametrize("use_legacy_peer", [False, True])
+def test_typed_claim_contends_with_typed_and_legacy_claims(persisted, use_legacy_peer):
+    persisted.establish(JournalState.ACKNOWLEDGED)
+    digest = sha256(persisted.wire()).hexdigest()
+    peer = persisted.reopen()
+    barrier = Barrier(2, timeout=5)
+
+    def claim(journal, legacy):
+        barrier.wait()
+        if legacy:
+            return journal.claim_execution(*persisted.ids)
+        return journal.claim_instruction(*persisted.ids, expected_digest=digest)
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(claim, persisted.journal, False)
+        second = pool.submit(claim, peer, use_legacy_peer)
+        results = (first.result(timeout=5), second.result(timeout=5))
+    accepted = [result for result in results if result]
+    assert len(accepted) == 1
+    if type(accepted[0]) is local.ClaimedInstruction:
+        winner = accepted[0]
+        assert (winner.action_id, winner.attempt_id, winner.digest) == (*persisted.ids, digest)
+    else:
+        assert use_legacy_peer and accepted[0] is True
+    assert persisted.reopen().get(persisted.ids[0]).state is JournalState.EXECUTING
+
+
+@pytest.mark.parametrize("change", ["expiry", "credential", "trust"])
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_typed_claim_returns_no_data_on_loss_of_current_eligibility(persisted, monkeypatch, change, after_commit):
+    persisted.establish(JournalState.ACKNOWLEDGED)
+    digest = sha256(persisted.wire()).hexdigest()
+
+    def invalidate():
+        if change == "expiry":
+            persisted.at = persisted.signing.opts["expires_at"]
+        elif change == "credential":
+            persisted.credentials.current = AgentCredential(generate_agent_secret(CREDENTIAL_PREFIX)[1])
+        else:
+            persisted.journal._config = AgentConfig(**(persisted.profile | {"public_keys": dict([new_public_key()])}))
+
+    if after_commit:
+        original = persisted.journal._transaction
+
+        @contextmanager
+        def commit_then_invalidate(**kwargs):
+            with original(**kwargs) as db:
+                yield db
+            invalidate()
+
+        monkeypatch.setattr(persisted.journal, "_transaction", commit_then_invalidate)
+    else:
+        invalidate()
+    with pytest.raises(JournalConflict):
+        persisted.journal.claim_instruction(*persisted.ids, expected_digest=digest)
+
+    # Expired, retired and rotated records remain readable with the current configuration.
+    reopened = persisted.reopen(config=persisted.journal._config)
+    saved = reopened.get(persisted.ids[0])
+    assert saved.digest == digest
+    assert saved.state is (JournalState.EXECUTING if after_commit else JournalState.ACKNOWLEDGED)
+    if after_commit:
+        assert reopened.recover() == 1
+        assert reopened.get(persisted.ids[0]).state is JournalState.RECOVERY_REQUIRED
+
+
+def test_interruption_after_typed_claim_commit_leaves_record_for_reconciliation(persisted, monkeypatch):
+    persisted.establish(JournalState.ACKNOWLEDGED)
+    digest = sha256(persisted.wire()).hexdigest()
+    original = persisted.journal._transaction
+
+    @contextmanager
+    def interrupt(**kwargs):
+        with original(**kwargs) as db:
+            yield db
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(persisted.journal, "_transaction", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        persisted.journal.claim_instruction(*persisted.ids, expected_digest=digest)
+    reopened = persisted.reopen()
+    assert reopened.get(persisted.ids[0]).state is JournalState.EXECUTING
+    assert reopened.claim_instruction(*persisted.ids, expected_digest=digest) is None
+    assert reopened.recover() == 1

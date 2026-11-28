@@ -1,5 +1,6 @@
 """Endpoint enrollment, heartbeat and synthetic polling protocol."""
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -75,6 +76,14 @@ def _retry_after(value: str | None, limit: float, now: datetime) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return seconds if seconds <= limit else None
+
+
+@dataclass(frozen=True)
+class PolledAuthorization:
+    """Exact response bytes paired with the typed result of verifying those bytes."""
+
+    wire: bytes = field(repr=False)
+    authorization: VerifiedActionAuthorization = field(repr=False)
 
 
 class AgentClient:
@@ -177,7 +186,12 @@ class AgentClient:
             raise ProtocolError("invalid heartbeat response") from None
 
     async def poll(self, credential: AgentCredential, *, now: datetime | None = None) -> VerifiedActionAuthorization | None:
-        """Exercise the polling contract with an injected synthetic transport."""
+        """Return the verified action for existing synthetic poll callers."""
+        delivery = await self.poll_delivery(credential, now=now)
+        return delivery.authorization if delivery is not None else None
+
+    async def poll_delivery(self, credential: AgentCredential, *, now: datetime | None = None) -> PolledAuthorization | None:
+        """Exercise the synthetic poll contract and preserve the original signed envelope."""
         if type(credential) is not AgentCredential:
             raise ConfigurationError("validated response agent credential is required")
         if credential != self._poll_credential:
@@ -205,7 +219,7 @@ class AgentClient:
                 validate_action_platform(verified.action, self._platform)
             except ValueError:
                 raise ActionAuthorizationError("invalid signed action platform") from None
-            return verified
+            return PolledAuthorization(response.body, verified)
         except (CredentialRejected, ProtocolError, ActionAuthorizationError):
             self._cursor = None
             raise

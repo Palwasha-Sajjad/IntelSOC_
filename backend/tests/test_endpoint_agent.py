@@ -734,3 +734,32 @@ def test_valid_http_date_retry_after_is_bounded():
     assert _retry_after(format_datetime(NOW + timedelta(seconds=23), usegmt=True), 120, NOW) == 23
     assert _retry_after("121", 120, NOW) is None
     assert _retry_after("invalid", 120, NOW) is None
+
+def test_poll_delivery_and_legacy_poll_share_cursor_and_verify_same_bytes(profile, credential, signing):
+    first = continuation(created_at=NOW - timedelta(seconds=2))
+    second = continuation(created_at=NOW - timedelta(seconds=1))
+    wire = synthetic_wire(signing, credential)
+    fake = SyntheticTransport(
+        reply(204, headers=((POLL_CURSOR_HEADER, first),)),
+        reply(204, headers=((POLL_CURSOR_HEADER, second),)),
+        wire_reply(wire), wire_reply(wire),
+    )
+    client = AgentClient(AgentConfig(**profile), fake)
+    assert run(client.poll_delivery(credential, now=NOW)) is None
+    assert run(client.poll(credential, now=NOW)) is None
+    delivery = run(client.poll_delivery(credential, now=NOW))
+    assert delivery.wire is wire
+    assert delivery.authorization == run(client.poll(credential, now=NOW))
+    assert wire.decode() not in repr(delivery)
+    with pytest.raises(FrozenInstanceError):
+        delivery.wire = b"changed"
+    assert [call[1] for call in fake.posts] == [{}, {"cursor": first}, {"cursor": second}, {}]
+
+
+def test_poll_delivery_rejects_bad_signature_without_exposing_delivery(profile, credential, signing):
+    wire = json.loads(synthetic_wire(signing, credential))
+    signature = wire["signature"]
+    wire["signature"] = ("A" if signature[0] != "A" else "B") + signature[1:]
+    client = AgentClient(AgentConfig(**profile), SyntheticTransport(wire_reply(encoded(wire))))
+    with pytest.raises(ActionAuthorizationError):
+        run(client.poll_delivery(credential, now=NOW))
