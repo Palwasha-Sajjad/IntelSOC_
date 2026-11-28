@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-020
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-021
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. The caller verifies Docker isolation and removes the instance.
 """
@@ -787,6 +787,30 @@ def test_upgrade_preserves_migration_015_history_and_constraints(verified_connec
             before_020
         )
         assert conn.execute("SELECT count(*) FROM public.response_evidence_reviews").fetchone() == (0,)
+        review_id = uuid4()
+        conn.execute("""
+            INSERT INTO public.response_evidence_reviews
+                (review_id, attempt_id, reviewer_user_id, request_id, reviewed_at, disposition, evidence_reference)
+            VALUES (%s,%s,%s,%s,now(),'insufficient',%s)
+        """, (review_id, attempt_id, admin, uuid4(), uuid4()))
+        conn.execute("""
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, actor_user_id, event_type, from_state, to_state, reason_code, metadata)
+            VALUES (%s,%s,'administrator',%s,'execution_review_recorded','UNKNOWN','UNKNOWN','execution_review_recorded',
+                    jsonb_build_object('attempt_id',%s::text))
+        """, (review_id, action_id, admin, str(attempt_id)))
+        conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        reviews_query = "SELECT to_jsonb(r) FROM public.response_evidence_reviews r ORDER BY review_id"
+        before_021 = (
+            history(conn), conn.execute(attempts_query).fetchall(), conn.execute(constraints_query).fetchall(),
+            conn.execute(reviews_query).fetchall(),
+        )
+        conn.execute((folder / "021_create_response_historical_adjudications.sql").read_text(encoding="utf-8"))
+        assert (
+            history(conn), conn.execute(attempts_query).fetchall(), conn.execute(constraints_query).fetchall(),
+            conn.execute(reviews_query).fetchall(),
+        ) == before_021
+        assert conn.execute("SELECT count(*) FROM public.response_historical_adjudications").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "missing", "wrong-device", "no-event", "wrong-alert"])
@@ -922,10 +946,11 @@ def operator_api(world, monkeypatch):
 
     service, request, admin, analyst, connect = world
     tokens = {role: auth_session_service.generate_secure_token() for role in ("admin", "analyst", "revoked", "expired")}
+    session_ids = {role: uuid4() for role in tokens}
     with connect() as connection:
         for role, token in tokens.items():
             user_id = admin.user_id if role == "admin" else analyst.user_id
-            session_id = uuid4()
+            session_id = session_ids[role]
             connection.execute("""
                 INSERT INTO public.auth_sessions (session_id, user_id, token_hash, created_at, expires_at, revoked_at)
                 VALUES (%s, %s, %s, now() - interval '10 minutes',
@@ -961,7 +986,7 @@ def operator_api(world, monkeypatch):
         "reason": "Synthetic API response request", "execution_deadline": request.deadline.isoformat(),
     }
     return SimpleNamespace(
-        service=service, request=request, admin=admin, connect=connect, send=send, block=block,
+        service=service, request=request, admin=admin, connect=connect, send=send, block=block, app=app, session_ids=session_ids,
     )
 
 
@@ -1975,6 +2000,374 @@ def test_postgres_evidence_review_audit_binding_cannot_be_changed_after_commit(e
     audit = api.send("admin", "GET", "/audit", params={"action_id": str(action_id), "attempt_id": str(attempt_id)})
     assert sum(event["audit_id"] == str(review_id) for event in audit.json()["items"]) == 1
     assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+
+
+@pytest.fixture
+def historical_adjudication_world(evidence_review_world):
+    from app.response.adjudication import HistoricalAdjudicationService, HistoricalEvidence, VerifierIdentity
+    from app.response.execution_persistence import OutcomeCode
+
+    api, w, _, _ = evidence_review_world
+    attempt_id, action_id = w.identity.attempt_id, w.action.action_id
+    principal = authenticated_principal(w.admin.user_id, "administrator", session_id=api.session_ids["admin"])
+    with w.connect() as conn:
+        conn.execute("""
+            UPDATE public.response_execution_attempts
+            SET created_at=now()-interval '2 hours', updated_at=now()-interval '119 minutes',
+                dispatched_at=now()-interval '2 hours', authorization_expires_at=now()-interval '119.5 minutes',
+                lease_started_at=now()-interval '2 hours', lease_expires_at=now()-interval '119 minutes',
+                authorization_digest=repeat('a',64), outcome_code='lease_expired'
+            WHERE attempt_id=%s
+        """, (attempt_id,))
+
+    signer = VerifierIdentity(uuid4(), 1, 2)
+    digest, key = "b" * 64, uuid4()
+
+    def proof(binding):
+        with w.connect() as conn:
+            now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        return HistoricalEvidence(
+            binding, signer, (OutcomeCode.POSTCONDITION_VERIFIED,),
+            binding.attempt.dispatched_at + timedelta(seconds=1),
+            binding.attempt.dispatched_at + timedelta(seconds=15), now,
+        )
+
+    def record(*, verifier=proof, request=key, evidence_digest=digest, operator=principal):
+        service = HistoricalAdjudicationService(connect=w.connect, verifier=verifier, verifier_identity=signer)
+        return service.record_adjudication(
+            action_id, attempt_id, operator, request_id=request, evidence_digest=evidence_digest,
+        )
+
+    def snapshot():
+        with w.connect() as conn:
+            return (
+                conn.execute("""
+                    SELECT to_jsonb(a) FROM public.response_actions a WHERE action_id=%s
+                """, (action_id,)).fetchone(),
+                conn.execute("""
+                    SELECT to_jsonb(t) FROM public.response_execution_attempts t WHERE attempt_id=%s
+                """, (attempt_id,)).fetchone(),
+            )
+
+    return api, w, record, proof, snapshot
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_postgres_historical_adjudication_preserves_expired_lease_and_original_rows(historical_adjudication_world, acknowledged):
+    api, w, record, _, snapshot = historical_adjudication_world
+    if acknowledged:
+        with w.connect() as conn:
+            conn.execute("""
+                UPDATE public.response_execution_attempts SET acknowledged_at=dispatched_at+interval '1 second'
+                WHERE attempt_id=%s
+            """, (w.identity.attempt_id,))
+    before = snapshot()
+    result = record()
+    assert result["conclusion"] == "postcondition_verified"
+    assert result["observed_to"] < result["verified_at"] <= result["decided_at"]
+    assert record() == result and snapshot() == before
+    audit = api.send("admin", "GET", "/audit", params={
+        "action_id": str(w.action.action_id), "attempt_id": str(w.identity.attempt_id),
+    })
+    event, = [row for row in audit.json()["items"] if row["audit_id"] == str(result["adjudication_id"])]
+    assert event["event_type"] == "historical_adjudication_recorded"
+    assert event["from_state"] == event["to_state"] == "UNKNOWN"
+    assert str(result["source_id"]) not in audit.text and result["evidence_digest"] not in audit.text
+    assert w.client.post(_AGENT_POLL, json={}, headers=w.headers).status_code == 204
+
+
+@pytest.mark.parametrize("change", ["revoked_request", "demoted", "revoked_during_verify", "operator_review_changed"])
+def test_postgres_historical_adjudication_rechecks_administrator_session_and_evidence(
+    historical_adjudication_world, change,
+):
+    from app.api.routes.response import Operator, _invoke
+    from app.response.domain import EvidenceDisposition
+
+    api, w, record, proof, snapshot = historical_adjudication_world
+    before = snapshot()
+
+    def verify(binding):
+        result = proof(binding)
+        if change == "operator_review_changed":
+            api.service.record_evidence_review(
+                w.action.action_id, w.identity.attempt_id, w.admin, request_id=uuid4(),
+                disposition=EvidenceDisposition.CONFLICTING, evidence_reference=uuid4(),
+            )
+        elif change in {"demoted", "revoked_during_verify"}:
+            with w.connect() as conn:
+                if change == "demoted":
+                    conn.execute("UPDATE public.users SET role='analyst' WHERE user_id=%s", (w.admin.user_id,))
+                else:
+                    conn.execute("UPDATE public.auth_sessions SET revoked_at=now() WHERE session_id=%s",
+                                 (api.session_ids["admin"],))
+        return result
+
+    @api.app.post("/api/v1/response/historical-adjudication-fixture")
+    def test_only_adjudication(operator: Operator):
+        return _invoke(record, verifier=verify, operator=operator)
+
+    path = "/historical-adjudication-fixture"
+    assert api.send("analyst", "POST", path).status_code == 403
+    if change == "revoked_request":
+        with w.connect() as conn:
+            conn.execute("UPDATE public.auth_sessions SET revoked_at=now() WHERE session_id=%s",
+                         (api.session_ids["admin"],))
+    expected = {"revoked_request": 401, "demoted": 403, "revoked_during_verify": 403, "operator_review_changed": 409}
+    assert api.send("admin", "POST", path).status_code == expected[change]
+    with w.connect() as conn:
+        assert conn.execute("SELECT 1 FROM public.response_historical_adjudications WHERE attempt_id=%s",
+                            (w.identity.attempt_id,)).fetchone() is None
+    assert "historical_adjudication_recorded" not in action_events(w.connect, w.action.action_id)[1]
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("same_submission", [False, True])
+def test_postgres_historical_adjudication_concurrent_idempotency(historical_adjudication_world, same_submission):
+    _, w, record, proof, snapshot = historical_adjudication_world
+    before = snapshot()
+    barrier = Barrier(2)
+    key = uuid4()
+
+    def verified(binding):
+        barrier.wait(timeout=10)
+        return proof(binding)
+
+    first, second = race(
+        lambda: record(verifier=verified, request=key),
+        lambda: record(verifier=verified, request=key, evidence_digest="b" * 64 if same_submission else "c" * 64),
+    )
+    if same_submission:
+        assert isinstance(first, dict) and first == second
+    else:
+        assert sum(isinstance(value, IdempotencyConflict) for value in (first, second)) == 1
+        assert sum(isinstance(value, dict) for value in (first, second)) == 1
+    assert action_events(w.connect, w.action.action_id)[1].count("historical_adjudication_recorded") == 1
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("failure", [
+    "write", "audit_id", "action", "attempt", "event", "reviewer", "timestamp", "authorization_digest",
+    "before_dispatch", "past_lease",
+])
+def test_postgres_historical_adjudication_and_audit_rollback_on_integrity_failure(
+    historical_adjudication_world, monkeypatch, world, failure,
+):
+    from app.response.adjudication_persistence import AdjudicationRepository
+
+    _, w, record, _, snapshot = historical_adjudication_world
+    _, _, _, analyst, _ = world
+    before = snapshot()
+    if failure == "write":
+        with w.connect() as conn:
+            conn.execute("""
+                ALTER TABLE public.response_audit_logs ADD CONSTRAINT synthetic_historical_audit_failure
+                CHECK (event_type <> 'historical_adjudication_recorded') NOT VALID
+            """)
+    foreign = None
+    if failure == "action":
+        foreign = w.response.create_manual(replace(w.request, idempotency_key="wrong-adjudication-audit"), w.admin)
+    original_audit = AdjudicationRepository.append_audit
+    original_insert = AdjudicationRepository.insert_adjudication
+
+    def mismatched_audit(self, action, actor, actor_id, event, previous, now, **options):
+        if failure == "audit_id":
+            options["audit_id"] = uuid4()
+        if failure == "action":
+            action = foreign
+        if failure == "attempt":
+            options["attempt_id"] = uuid4()
+        if failure == "event":
+            event = "execution_review_recorded"
+        if failure == "reviewer":
+            actor_id = analyst.user_id
+        if failure == "timestamp":
+            now += timedelta(seconds=1)
+        return original_audit(self, action, actor, actor_id, event, previous, now, **options)
+
+    def mismatched_record(self, decision):
+        if failure == "authorization_digest":
+            decision = decision | {"authorization_digest": "c" * 64}
+        elif failure == "before_dispatch":
+            decision = decision | {"observed_from": decision["observed_from"] - timedelta(seconds=2)}
+        elif failure == "past_lease":
+            decision = decision | {"observed_to": decision["observed_to"] + timedelta(seconds=60)}
+        return original_insert(self, decision)
+
+    try:
+        with monkeypatch.context() as patch, pytest.raises(ResponseStorageError) as error:
+            patch.setattr(AdjudicationRepository, "append_audit", mismatched_audit)
+            patch.setattr(AdjudicationRepository, "insert_adjudication", mismatched_record)
+            record()
+        expected = {
+            "write": "synthetic_historical_audit_failure",
+            "audit_id": "fk_response_historical_adjudication_audit",
+            "authorization_digest": "fk_response_historical_adjudication_attempt_snapshot",
+            "before_dispatch": "response_historical_adjudication_observation_window",
+            "past_lease": "response_historical_adjudication_observation_window",
+        }.get(failure, "response_historical_adjudication_audit_binding")
+        assert error.value.__context__.diag.constraint_name == expected
+        with w.connect() as conn:
+            assert conn.execute("SELECT 1 FROM public.response_historical_adjudications WHERE attempt_id=%s",
+                                (w.identity.attempt_id,)).fetchone() is None
+        assert not {"historical_adjudication_recorded", "execution_review_recorded"}.intersection(
+            action_events(w.connect, w.action.action_id)[1],
+        )
+        if foreign is not None:
+            assert "historical_adjudication_recorded" not in action_events(w.connect, foreign.action_id)[1]
+        assert snapshot() == before
+    finally:
+        if failure == "write":
+            with w.connect() as conn:
+                conn.execute("ALTER TABLE public.response_audit_logs DROP CONSTRAINT synthetic_historical_audit_failure")
+    assert record()["conclusion"] == "postcondition_verified"
+
+
+@pytest.mark.parametrize("change", ["digest", "dispatch", "lease"])
+def test_postgres_historical_adjudication_pins_original_attempt_snapshot(historical_adjudication_world, change):
+    _, w, record, _, snapshot = historical_adjudication_world
+    attempt_id = w.identity.attempt_id
+    before = snapshot()
+    decision = record()
+    original = before[1][0]
+    assert decision["authorization_digest"] == original["authorization_digest"]
+    assert decision["attempt_dispatched_at"] == datetime.fromisoformat(original["dispatched_at"])
+    assert decision["attempt_lease_expires_at"] == datetime.fromisoformat(original["lease_expires_at"])
+    changes = {
+        "digest": "authorization_digest=repeat('d',64)",
+        "dispatch": "dispatched_at=dispatched_at+interval '5 seconds'",
+        "lease": "lease_expires_at=dispatched_at+interval '10 seconds', "
+                 "authorization_expires_at=dispatched_at+interval '9 seconds'",
+    }
+    preceding_audit = uuid4()
+    with pytest.raises(psycopg.errors.ForeignKeyViolation) as failure, w.connect() as conn:
+        conn.execute("""
+            INSERT INTO public.response_audit_logs (audit_id, action_id, actor_type, event_type, reason_code)
+            VALUES (%s,%s,'service','synthetic_snapshot_probe','synthetic_snapshot_probe')
+        """, (preceding_audit, w.action.action_id))
+        conn.execute(
+            f"UPDATE public.response_execution_attempts SET {changes[change]} WHERE attempt_id=%s", (attempt_id,),
+        )
+    assert failure.value.diag.constraint_name == "fk_response_historical_adjudication_attempt_snapshot"
+    assert record() == decision and snapshot() == before
+    with w.connect() as conn:
+        assert conn.execute("SELECT 1 FROM public.response_audit_logs WHERE audit_id=%s",
+                            (preceding_audit,)).fetchone() is None
+
+
+@pytest.mark.parametrize("first", ["decision", "attempt"])
+def test_postgres_historical_adjudication_snapshot_integrity_survives_concurrent_writes(
+    historical_adjudication_world, first,
+):
+    _, w, record, _, _ = historical_adjudication_world
+    attempt_id, action_id, reviewer = w.identity.attempt_id, w.action.action_id, w.admin.user_id
+    decision_id, request_id, source_id = uuid4(), uuid4(), uuid4()
+
+    def insert_decision(conn):
+        decided = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        observed = conn.execute("""
+            SELECT dispatched_at FROM public.response_execution_attempts WHERE attempt_id=%s
+        """, (attempt_id,)).fetchone()[0]
+        conn.execute("""
+            INSERT INTO public.response_historical_adjudications
+                (adjudication_id, action_id, attempt_id, device_id, reviewer_user_id, request_id, conclusion,
+                 authorization_digest, evidence_digest, source_id, verifier_version, policy_version,
+                 observed_from, observed_to, verified_at, decided_at, evidence_review_count)
+            VALUES (%s,%s,%s,%s,%s,%s,'postcondition_verified',repeat('a',64),repeat('b',64),%s,1,2,%s,%s,%s,%s,0)
+        """, (decision_id, action_id, attempt_id, w.device, reviewer, request_id, source_id,
+              observed + timedelta(seconds=1), observed + timedelta(seconds=15), decided, decided))
+        conn.execute("""
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, actor_user_id, event_type, from_state, to_state, reason_code,
+                 metadata, created_at)
+            VALUES (%s,%s,'administrator',%s,'historical_adjudication_recorded','UNKNOWN','UNKNOWN',
+                    'historical_adjudication_recorded',jsonb_build_object('attempt_id',%s::text),%s)
+        """, (decision_id, action_id, reviewer, str(attempt_id), decided))
+
+    def change_attempt(conn):
+        conn.execute("""
+            UPDATE public.response_execution_attempts SET authorization_digest=repeat('d',64) WHERE attempt_id=%s
+        """, (attempt_id,))
+
+    winner, contender = (insert_decision, change_attempt) if first == "decision" else (change_attempt, insert_decision)
+    starting = Queue()
+
+    def competing_write():
+        with w.connect() as conn:
+            starting.put(conn.info.backend_pid)
+            contender(conn)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with w.connect() as conn:
+            winner(conn)
+            future = executor.submit(competing_write)
+            competing_pid = starting.get(timeout=5)
+            until = monotonic() + 3
+            while conn.info.backend_pid not in conn.execute("SELECT pg_blocking_pids(%s)", (competing_pid,)).fetchone()[0]:
+                if monotonic() >= until:
+                    pytest.fail("the competing write did not wait on the snapshot key")
+                sleep(0.02)
+        with pytest.raises(psycopg.errors.ForeignKeyViolation) as failure:
+            future.result(timeout=10)
+    assert failure.value.diag.constraint_name == "fk_response_historical_adjudication_attempt_snapshot"
+
+    with w.connect() as conn:
+        adjudications = conn.execute("""
+            SELECT authorization_digest FROM public.response_historical_adjudications WHERE attempt_id=%s
+        """, (attempt_id,)).fetchall()
+        current_digest = conn.execute("""
+            SELECT authorization_digest FROM public.response_execution_attempts WHERE attempt_id=%s
+        """, (attempt_id,)).fetchone()[0]
+    events = action_events(w.connect, action_id)[1]
+    if first == "decision":
+        assert adjudications == [("a" * 64,)] and current_digest == "a" * 64
+        assert record(request=request_id)["adjudication_id"] == decision_id
+        assert events.count("historical_adjudication_recorded") == 1
+    else:
+        assert adjudications == [] and current_digest == "d" * 64
+        assert "historical_adjudication_recorded" not in events
+
+
+def test_postgres_historical_adjudication_does_not_pin_unrelated_attempts(historical_adjudication_world):
+    _, w, record, _, snapshot = historical_adjudication_world
+    before = snapshot()
+    decision = record()
+    foreign = w.response.create_manual(replace(w.request, idempotency_key="unrelated-attempt-snapshot"), w.admin)
+    other_attempt = uuid4()
+    with w.connect() as conn:
+        conn.execute("""
+            INSERT INTO public.response_execution_attempts
+                (attempt_id, action_id, device_id, credential_id, owner_id, state, created_at, updated_at,
+                 lease_started_at, lease_expires_at, dispatched_at, authorization_expires_at,
+                 authorization_digest, outcome_code)
+            SELECT %s,%s,device_id,credential_id,%s,state,created_at,updated_at,lease_started_at,lease_expires_at,
+                   dispatched_at,authorization_expires_at,authorization_digest,outcome_code
+            FROM public.response_execution_attempts WHERE attempt_id=%s
+        """, (other_attempt, foreign.action_id, uuid4(), w.identity.attempt_id))
+        assert conn.execute("""
+            UPDATE public.response_execution_attempts
+            SET authorization_digest=repeat('e',64), dispatched_at=dispatched_at+interval '5 seconds',
+                lease_expires_at=lease_expires_at+interval '5 seconds'
+            WHERE attempt_id=%s RETURNING authorization_digest
+        """, (other_attempt,)).fetchone() == ("e" * 64,)
+    assert snapshot() == before and record() == decision
+
+
+def test_postgres_historical_adjudication_and_linked_audit_are_append_only(historical_adjudication_world):
+    _, w, record, _, snapshot = historical_adjudication_world
+    before = snapshot()
+    decision = record()
+    identifier = decision["adjudication_id"]
+    for statement in (
+        "UPDATE public.response_historical_adjudications SET conclusion='execution_failed' WHERE adjudication_id=%s",
+        "DELETE FROM public.response_historical_adjudications WHERE adjudication_id=%s",
+        "TRUNCATE public.response_historical_adjudications",
+        "UPDATE public.response_audit_logs SET event_type='execution_outcome' WHERE audit_id=%s",
+        "UPDATE public.response_audit_logs SET metadata='{}' WHERE audit_id=%s",
+        "DELETE FROM public.response_audit_logs WHERE audit_id=%s",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation, match="append-only"), w.connect() as conn:
+            conn.execute(statement, (identifier,) if "%s" in statement else ())
+    assert record() == decision and snapshot() == before
 
 
 def test_postgres_concurrent_execution_reservation_has_one_owner(execution_world):

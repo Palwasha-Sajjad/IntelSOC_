@@ -17,6 +17,7 @@ class OperatorPrincipal:
     """Identity issued by the server-side session boundary."""
 
     user_id: UUID
+    session_id: UUID | None = field(default=None, init=False)
     _provenance: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def is_authenticated(self) -> bool:
@@ -39,6 +40,9 @@ def require_response_operator(request: Request, response: Response) -> OperatorP
     user = require_analyst(get_authenticated_user(request, response))
     try:
         principal = OperatorPrincipal(normalize_device_id(user.get("user_id")))
+        session_id = user.get("session_id")
+        if session_id is not None:
+            object.__setattr__(principal, "session_id", normalize_device_id(session_id))
     except ValueError:
         raise HTTPException(status_code=401, detail="Invalid response session identity") from None
     object.__setattr__(principal, "_provenance", _SESSION_PROVENANCE)

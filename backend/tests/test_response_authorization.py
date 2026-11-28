@@ -11,14 +11,14 @@ from app.response.authorization import OperatorPrincipal, require_response_opera
 from app.services.auth_session_service import InvalidSession
 
 
-def authenticated_principal(user_id, role="analyst"):
+def authenticated_principal(user_id, role="analyst", *, session_id=None):
     """Issue a principal through the real dependency with a synthetic session lookup."""
     request = Request({
         "type": "http", "method": "GET",
         "headers": [(b"cookie", f"{SESSION_COOKIE}=synthetic".encode())],
     })
     with patch.object(rbac, "validate_session", return_value={
-        "user_id": user_id, "role": role, "status": "active",
+        "user_id": user_id, "role": role, "status": "active", "session_id": session_id,
     }) as validate:
         principal = require_response_operator(request, Response())
         validate.assert_called_once_with("synthetic")
