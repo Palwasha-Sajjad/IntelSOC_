@@ -27,6 +27,8 @@ Both reads require an active administrator. The responses omit credentials, owne
 
 For the same private GET route, clients may opt in with `include_adjudication=true`. Each attempt then has a `historical_adjudication` object, or `null` if no decision exists. The default and `false` retain the existing response shape. The object provides the stored conclusion, decision and reviewer IDs, opaque source ID, verifier and policy versions, and observation, verification and decision timestamps. Its `source` is `independently_verified`. The original attempt state and uncertainty reason remain separate. Evidence and authorization digests, request IDs, and raw evidence are excluded. The opt-in read rechecks the administrator's active session in the read transaction.
 
+Inside a historical adjudication, `verified_dispute` contains the independently verified contradictory conclusion, dispute and reviewer IDs, opaque source ID, verifier and policy versions, and observation, verification and decision timestamps. `null` means no verified dispute is stored. The original conclusion remains visible, and the execution state and operator-reported reviews remain separate. The dispute projection omits digests, request IDs and raw evidence.
+
 ## Administrative evidence reviews
 
 Submit `disposition` (`recorded`, `insufficient`, or `conflicting`) and `evidence_reference` (an opaque UUIDv4 from the operator's evidence records). Submission stores the reference as provided by the operator. The server neither dereferences it nor verifies evidence. The contract accepts no raw evidence, notes, targets, credentials, or external addresses.

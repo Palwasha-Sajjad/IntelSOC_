@@ -9,7 +9,9 @@ from uuid import uuid4
 
 import pytest
 
-from app.response.adjudication import HistoricalAdjudicationService, HistoricalEvidence, VerifierIdentity
+from app.response.adjudication import (
+    HistoricalAdjudicationService, HistoricalDisputeBinding, HistoricalEvidence, VerifierIdentity,
+)
 from app.response.authorization import OperatorPrincipal
 from app.response.domain import Actor, ExecutionState
 from app.response.execution_persistence import AttemptIdentity, AttemptState, ExecutionAttempt, OutcomeCode
@@ -186,3 +188,123 @@ def test_identical_adjudication_replays_without_verifier_or_duplicate_audit(hist
     w.verifier.assert_called_once()
     w.repo.insert_adjudication.assert_called_once()
     w.repo.append_audit.assert_called_once()
+
+
+@pytest.fixture
+def disputed(historical):
+    w = historical
+    original = w.record()
+    w.repo.adjudication.return_value = original
+    w.repo.dispute.return_value = None
+    w.repo.insert_dispute.side_effect = lambda row: row
+    w.repo.append_audit.reset_mock()
+    w.verifier.reset_mock()
+    key, digest = uuid4(), "c" * 64
+
+    def proof(binding):
+        return replace(w.proof(binding), conclusions=(OutcomeCode.EXECUTION_FAILED,))
+
+    w.verifier.side_effect = proof
+
+    def record(*, operator=w.principal, request=key, evidence_digest=digest, identifier=original["adjudication_id"]):
+        return w.service.record_dispute(
+            w.identity.action_id, w.identity.attempt_id, identifier, operator,
+            request_id=request, evidence_digest=evidence_digest,
+        )
+
+    return SimpleNamespace(w=w, original=original, key=key, digest=digest, proof=proof, record=record)
+
+
+def test_verified_dispute_binds_original_and_replays_without_changing_execution(disputed):
+    d = disputed
+    result = d.record()
+    binding = d.w.verifier.call_args.args[0]
+    assert type(binding) is HistoricalDisputeBinding
+    assert (binding.adjudication_id, binding.original_conclusion, binding.original_evidence_digest) == (
+        d.original["adjudication_id"], OutcomeCode.POSTCONDITION_VERIFIED, d.original["evidence_digest"],
+    )
+    assert result["adjudication_id"] == d.original["adjudication_id"]
+    assert result["conclusion"] == "execution_failed" and result["evidence_digest"] == d.digest
+    assert result["source_id"] == d.w.verifier_identity.source_id
+    d.w.repo.dispute.return_value = result
+    assert d.record() is result
+    with pytest.raises(IdempotencyConflict):
+        d.record(evidence_digest="d" * 64)
+    with pytest.raises(ResponseConflict, match="verified dispute already recorded"):
+        d.record(request=uuid4())
+    d.w.verifier.assert_called_once()
+    d.w.repo.insert_dispute.assert_called_once()
+    event = d.w.repo.append_audit.call_args
+    assert event.args[1:5] == (
+        Actor.ADMINISTRATOR, d.w.reviewer, "historical_adjudication_disputed", ExecutionState.UNKNOWN,
+    )
+    assert event.kwargs == {"attempt_id": d.w.identity.attempt_id, "audit_id": result["dispute_id"]}
+    d.w.repo.update_state.assert_not_called()
+    d.w.repo.save_attempt.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [
+    "absent", "operator_assertion", "endpoint_report", "same_conclusion", "stale", "wrong_adjudication",
+    "wrong_attempt", "wrong_digest", "wrong_source",
+])
+def test_dispute_rejects_unverified_and_mismatched_proof(disputed, invalid):
+    d = disputed
+
+    def verify(binding):
+        evidence = d.proof(binding)
+        if invalid == "absent":
+            return None
+        if invalid == "operator_assertion":
+            return {"disposition": "conflicting", "source": "operator_reported"}
+        if invalid == "endpoint_report":
+            return OutcomeCode.EXECUTION_FAILED
+        changes = {
+            "same_conclusion": {"conclusions": (OutcomeCode.POSTCONDITION_VERIFIED,)},
+            "stale": {"verified_at": NOW - timedelta(seconds=60)},
+            "wrong_adjudication": {"binding": replace(binding, adjudication_id=uuid4())},
+            "wrong_attempt": {"binding": replace(binding, attempt=replace(
+                binding.attempt, identity=replace(binding.attempt.identity, attempt_id=uuid4()),
+            ))},
+            "wrong_digest": {"binding": replace(binding, evidence_digest="d" * 64)},
+            "wrong_source": {"verifier": replace(evidence.verifier, source_id=uuid4())},
+        }
+        return replace(evidence, **changes[invalid])
+
+    d.w.verifier.side_effect = verify
+    with pytest.raises(ResponseForbidden):
+        d.record()
+    d.w.repo.insert_dispute.assert_not_called()
+    d.w.repo.append_audit.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["revoke", "demote", "new_review"])
+def test_dispute_revalidates_after_independent_verification(disputed, change):
+    d = disputed
+
+    def verify(binding):
+        evidence = d.proof(binding)
+        if change == "revoke":
+            d.w.repo.active_operator_session.return_value = False
+        elif change == "demote":
+            d.w.repo.operator.return_value = ("analyst", "active")
+        else:
+            d.w.repo.evidence_review_count.return_value += 1
+        return evidence
+
+    d.w.verifier.side_effect = verify
+    with pytest.raises(ResponseConflict if change == "new_review" else ResponseForbidden):
+        d.record()
+    d.w.repo.insert_dispute.assert_not_called()
+    d.w.repo.append_audit.assert_not_called()
+
+
+def test_dispute_rejects_untrusted_operator_wrong_parent_and_original_evidence(disputed):
+    d = disputed
+    with pytest.raises(ResponseForbidden):
+        d.record(operator=OperatorPrincipal(d.w.reviewer))
+    with pytest.raises(ResponseConflict):
+        d.record(identifier=uuid4())
+    with pytest.raises(ResponseConflict, match="distinct evidence"):
+        d.record(evidence_digest=d.original["evidence_digest"])
+    d.w.verifier.assert_not_called()
+    d.w.repo.insert_dispute.assert_not_called()

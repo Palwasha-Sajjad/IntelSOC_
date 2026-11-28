@@ -120,8 +120,7 @@ class ActionView(BaseModel):
         return cls(**fields, parameters=parameters.model_dump())
 
 
-class HistoricalAdjudicationView(BaseModel):
-    adjudication_id: UUID
+class HistoricalOutcomeView(BaseModel):
     reviewer_user_id: UUID
     conclusion: Literal["postcondition_verified", "already_satisfied", "execution_failed"]
     source: Literal["independently_verified"]
@@ -132,6 +131,15 @@ class HistoricalAdjudicationView(BaseModel):
     observed_to: datetime
     verified_at: datetime
     decided_at: datetime
+
+
+class VerifiedDisputeView(HistoricalOutcomeView):
+    dispute_id: UUID
+
+
+class HistoricalAdjudicationView(HistoricalOutcomeView):
+    adjudication_id: UUID
+    verified_dispute: VerifiedDisputeView | None
 
 
 class AttemptView(BaseModel):

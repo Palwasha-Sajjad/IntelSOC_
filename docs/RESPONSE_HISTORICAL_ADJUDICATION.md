@@ -8,4 +8,12 @@ Observation times describe historical evidence between dispatch and the recorded
 
 Before committing, the service rechecks the session, administrator role, action, attempt, evidence-review count and decision freshness. It persists the decision and matching audit event in one transaction. The decision UUID is also the audit UUID. PostgreSQL enforces matching action, attempt, device, reviewer, event type, timestamp and UNKNOWN audit states, and protects the adjudication and its audit event against mutation or deletion. Migration 021 leaves migrations 019 and 020 intact.
 
-Decisions contain provenance and digests. Raw evidence, credentials, command output and caller-supplied conclusions are excluded. Opaque digest inputs, operator review records and agent reports do not grant trust. Execution state, authorization, lease, acknowledgement, endpoint journal and unresolved-work barriers are unaffected. Durable dispute and supersession workflows remain separate design work.
+Decisions contain provenance and digests. Raw evidence, credentials, command output and caller-supplied conclusions are excluded. Opaque digest inputs, operator review records and agent reports do not grant trust. Execution state, authorization, lease, acknowledgement, endpoint journal and unresolved-work barriers are unaffected. Resolution and supersession remain separate design work.
+
+## Verified disputes
+
+Migration 022 stores one append-only verified contradiction per adjudication. The internal service requires an active administrator session before and after verification, a distinct evidence digest, and a fresh verifier result that binds the original decision and exact attempt to a different conclusion. The verifier runs outside database locks. Independent evidence can dispute the original conclusion while that conclusion remains part of the record.
+
+The service commits the dispute and its `historical_adjudication_disputed` audit event together. The dispute references the immutable adjudication and inherits its pinned historical window. PostgreSQL validates the exact audit attribution, preserves the original binding, and blocks mutation or deletion of disputes and linked audit events. Identical authorized requests return the stored dispute. Competing requests preserve it.
+
+The opt-in attempt-history read exposes `verified_dispute` alongside the original conclusion. `null` means no verified dispute is stored. Execution state and operator-reported reviews remain separate. The service has no submission route or configured production verifier.

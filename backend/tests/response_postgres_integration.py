@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-021
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-022
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. The caller verifies Docker isolation and removes the instance.
 """
@@ -811,6 +811,39 @@ def test_upgrade_preserves_migration_015_history_and_constraints(verified_connec
             conn.execute(reviews_query).fetchall(),
         ) == before_021
         assert conn.execute("SELECT count(*) FROM public.response_historical_adjudications").fetchone() == (0,)
+        adjudication_id = uuid4()
+        dispatched, digest = conn.execute("""
+            SELECT dispatched_at, authorization_digest FROM public.response_execution_attempts WHERE attempt_id=%s
+        """, (attempt_id,)).fetchone()
+        decided = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        conn.execute("SET CONSTRAINTS ALL DEFERRED")
+        conn.execute("""
+            INSERT INTO public.response_historical_adjudications (
+                adjudication_id, action_id, attempt_id, device_id, reviewer_user_id, request_id, conclusion,
+                authorization_digest, evidence_digest, source_id, verifier_version, policy_version,
+                observed_from, observed_to, verified_at, decided_at, evidence_review_count
+            ) VALUES (%s,%s,%s,%s,%s,%s,'postcondition_verified',%s,repeat('b',64),%s,1,1,%s,%s,%s,%s,1)
+        """, (adjudication_id, action_id, attempt_id, device, admin, uuid4(), digest, uuid4(),
+              dispatched, dispatched, decided, decided))
+        conn.execute("""
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, actor_user_id, event_type, from_state, to_state, reason_code,
+                 metadata, created_at)
+            VALUES (%s,%s,'administrator',%s,'historical_adjudication_recorded','UNKNOWN','UNKNOWN',
+                    'historical_adjudication_recorded',jsonb_build_object('attempt_id',%s::text),%s)
+        """, (adjudication_id, action_id, admin, str(attempt_id), decided))
+        conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        decisions_query = "SELECT to_jsonb(a) FROM public.response_historical_adjudications a ORDER BY adjudication_id"
+        before_022 = (
+            history(conn), conn.execute(attempts_query).fetchall(), conn.execute(reviews_query).fetchall(),
+            conn.execute(decisions_query).fetchall(),
+        )
+        conn.execute((folder / "022_create_response_historical_adjudication_disputes.sql").read_text(encoding="utf-8"))
+        assert (
+            history(conn), conn.execute(attempts_query).fetchall(), conn.execute(reviews_query).fetchall(),
+            conn.execute(decisions_query).fetchall(),
+        ) == before_022
+        assert conn.execute("SELECT count(*) FROM public.response_historical_adjudication_disputes").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "missing", "wrong-device", "no-event", "wrong-alert"])
@@ -2052,6 +2085,280 @@ def historical_adjudication_world(evidence_review_world):
     return api, w, record, proof, snapshot
 
 
+@pytest.fixture
+def adjudication_dispute_world(historical_adjudication_world):
+    from types import SimpleNamespace
+
+    from app.response.adjudication import HistoricalAdjudicationService, VerifierIdentity
+    from app.response.execution_persistence import OutcomeCode
+
+    api, w, record_original, original_proof, snapshot = historical_adjudication_world
+    original = record_original()
+    action_id, attempt_id = w.identity.action_id, w.identity.attempt_id
+    principal = authenticated_principal(w.admin.user_id, "administrator", session_id=api.session_ids["admin"])
+    signer = VerifierIdentity(uuid4(), 3, 4)
+    key = uuid4()
+
+    def proof(binding):
+        return replace(original_proof(binding), verifier=signer, conclusions=(OutcomeCode.EXECUTION_FAILED,))
+
+    def record(*, verifier=proof, request=key, evidence_digest="c" * 64, operator=principal):
+        service = HistoricalAdjudicationService(connect=w.connect, verifier=verifier, verifier_identity=signer)
+        return service.record_dispute(
+            action_id, attempt_id, original["adjudication_id"], operator,
+            request_id=request, evidence_digest=evidence_digest,
+        )
+
+    def stored():
+        with w.connect() as conn:
+            return conn.execute("""
+                SELECT to_jsonb(d) FROM public.response_historical_adjudication_disputes d WHERE adjudication_id=%s
+            """, (original["adjudication_id"],)).fetchall()
+
+    return SimpleNamespace(**locals())
+
+
+def test_postgres_verified_dispute_visibility_preserves_original_and_barrier(adjudication_dispute_world):
+    from app.response.domain import EvidenceDisposition
+
+    d = adjudication_dispute_world
+    path = f"/actions/{d.action_id}/attempts"
+    query = {"include_adjudication": "true"}
+    legacy = d.api.send("admin", "GET", path).json()
+    d.api.service.record_evidence_review(
+        d.action_id, d.attempt_id, d.api.admin, request_id=uuid4(),
+        disposition=EvidenceDisposition.CONFLICTING, evidence_reference=uuid4(),
+    )
+    uncontested, = d.api.send("admin", "GET", path, params=query).json()
+    assert uncontested["historical_adjudication"]["verified_dispute"] is None
+    before = d.snapshot()
+    dispute = d.record()
+    audit_before = action_events(d.w.connect, d.action_id)
+    reported, = d.api.send("admin", "GET", path, params=query).json()
+    published = reported["historical_adjudication"].pop("verified_dispute")
+    assert published == {
+        "dispute_id": str(dispute["dispute_id"]), "reviewer_user_id": str(d.w.admin.user_id),
+        "conclusion": "execution_failed", "source": "independently_verified", "source_id": str(d.signer.source_id),
+        "verifier_version": 3, "policy_version": 4,
+        **{key: published[key] for key in ("observed_from", "observed_to", "verified_at", "decided_at")},
+    }
+    for field in ("observed_from", "observed_to", "verified_at", "decided_at"):
+        assert datetime.fromisoformat(published[field]) == dispute[field]
+    assert reported == uncontested | {
+        "historical_adjudication": {k: v for k, v in uncontested["historical_adjudication"].items()
+                                   if k != "verified_dispute"},
+    }
+    assert reported["state"] == "UNKNOWN" and reported["uncertainty_reason"] == "lease_expired"
+    assert reported["historical_adjudication"]["conclusion"] == "postcondition_verified"
+    assert d.api.send("admin", "GET", path).json() == legacy
+    assert d.api.send("admin", "GET", path, params={"include_adjudication": "false"}).json() == legacy
+    operator_review, = d.api.send("admin", "GET", path + f"/{d.attempt_id}/reviews").json()
+    assert operator_review["source"] == "operator_reported" and operator_review["disposition"] == "conflicting"
+    audit = d.api.send("admin", "GET", "/audit", params={
+        "action_id": str(d.action_id), "attempt_id": str(d.attempt_id),
+    })
+    event, = [row for row in audit.json()["items"] if row["audit_id"] == str(dispute["dispute_id"])]
+    assert event["event_type"] == "historical_adjudication_disputed"
+    assert event["from_state"] == event["to_state"] == "UNKNOWN"
+    assert d.record() == dispute and d.record_original() == d.original
+    assert d.snapshot() == before and action_events(d.w.connect, d.action_id) == audit_before
+    assert d.w.client.post(_AGENT_POLL, json={}, headers=d.w.headers).status_code == 204
+
+
+@pytest.mark.parametrize("change", ["revoke", "demote"])
+def test_postgres_verified_dispute_rechecks_session_and_role(adjudication_dispute_world, change):
+    d = adjudication_dispute_world
+    before = d.snapshot()
+
+    def verify(binding):
+        evidence = d.proof(binding)
+        with d.w.connect() as conn:
+            if change == "revoke":
+                conn.execute("UPDATE public.auth_sessions SET revoked_at=now() WHERE session_id=%s",
+                             (d.api.session_ids["admin"],))
+            else:
+                conn.execute("UPDATE public.users SET role='analyst' WHERE user_id=%s", (d.w.admin.user_id,))
+        return evidence
+
+    with pytest.raises(ResponseForbidden):
+        d.record(verifier=verify)
+    assert d.stored() == [] and d.snapshot() == before
+    assert "historical_adjudication_disputed" not in action_events(d.w.connect, d.action_id)[1]
+
+
+@pytest.mark.parametrize("identical", [False, True])
+def test_postgres_verified_dispute_concurrent_submissions(adjudication_dispute_world, identical):
+    d = adjudication_dispute_world
+    before = d.snapshot()
+    barrier = Barrier(2)
+
+    def verify(binding):
+        barrier.wait(timeout=10)
+        return d.proof(binding)
+
+    first, second = race(
+        lambda: d.record(verifier=verify),
+        lambda: d.record(verifier=verify, evidence_digest="c" * 64 if identical else "d" * 64),
+    )
+    if identical:
+        assert isinstance(first, dict) and first == second
+    else:
+        assert sum(isinstance(value, IdempotencyConflict) for value in (first, second)) == 1
+        assert sum(isinstance(value, dict) for value in (first, second)) == 1
+    assert len(d.stored()) == 1 and d.snapshot() == before
+    assert d.record_original() == d.original
+    assert action_events(d.w.connect, d.action_id)[1].count("historical_adjudication_disputed") == 1
+
+
+@pytest.mark.parametrize("failure", ["parent", "conclusion", "evidence", "window", "audit_id", "audit_attempt", "audit_write"])
+def test_postgres_verified_dispute_rolls_back_on_database_binding_failure(adjudication_dispute_world, monkeypatch, failure):
+    from app.response.adjudication_persistence import AdjudicationRepository
+
+    d = adjudication_dispute_world
+    before = d.snapshot()
+    audit_before = action_events(d.w.connect, d.action_id)
+    if failure == "audit_write":
+        with d.w.connect() as conn:
+            conn.execute("""
+                ALTER TABLE public.response_audit_logs ADD CONSTRAINT synthetic_dispute_audit_failure
+                CHECK (event_type <> 'historical_adjudication_disputed') NOT VALID
+            """)
+    insert = AdjudicationRepository.insert_dispute
+    append = AdjudicationRepository.append_audit
+
+    def wrong_dispute(self, row):
+        alterations = {
+            "parent": {"adjudication_id": uuid4()},
+            "conclusion": {"conclusion": d.original["conclusion"]},
+            "evidence": {"evidence_digest": d.original["evidence_digest"]},
+            "window": {"observed_to": d.original["attempt_lease_expires_at"]},
+        }
+        return insert(self, row | alterations.get(failure, {}))
+
+    def wrong_audit(self, action, actor, actor_id, event, previous, now, **options):
+        if failure == "audit_id":
+            options["audit_id"] = uuid4()
+        elif failure == "audit_attempt":
+            options["attempt_id"] = uuid4()
+        return append(self, action, actor, actor_id, event, previous, now, **options)
+
+    try:
+        with monkeypatch.context() as patch, pytest.raises(ResponseStorageError) as error:
+            patch.setattr(AdjudicationRepository, "insert_dispute", wrong_dispute)
+            patch.setattr(AdjudicationRepository, "append_audit", wrong_audit)
+            d.record()
+        cause = error.value.__context__
+        if failure == "parent":
+            assert isinstance(cause, psycopg.errors.ForeignKeyViolation)
+        else:
+            constraint = {
+                "audit_id": "fk_response_adjudication_dispute_audit",
+                "audit_attempt": "response_adjudication_dispute_audit_binding",
+                "audit_write": "synthetic_dispute_audit_failure",
+            }.get(failure, "response_adjudication_dispute_original_binding")
+            assert cause.diag.constraint_name == constraint
+        assert d.stored() == [] and d.snapshot() == before
+        assert action_events(d.w.connect, d.action_id) == audit_before
+    finally:
+        if failure == "audit_write":
+            with d.w.connect() as conn:
+                conn.execute("ALTER TABLE public.response_audit_logs DROP CONSTRAINT synthetic_dispute_audit_failure")
+    assert d.record()["adjudication_id"] == d.original["adjudication_id"]
+
+
+@pytest.mark.parametrize("winner", [0, 1])
+def test_postgres_verified_dispute_database_serializes_competing_writes(adjudication_dispute_world, winner):
+    d = adjudication_dispute_world
+    before = d.snapshot()
+    contenders = [(uuid4(), uuid4(), outcome, digest * 64)
+                  for outcome, digest in (("execution_failed", "c"), ("already_satisfied", "d"))]
+
+    def insert(conn, data):
+        dispute_id, request_id, conclusion, digest = data
+        decided = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        conn.execute("""
+            INSERT INTO public.response_audit_logs
+                (audit_id, action_id, actor_type, actor_user_id, event_type, from_state, to_state, reason_code,
+                 metadata, created_at)
+            VALUES (%s,%s,'administrator',%s,'historical_adjudication_disputed','UNKNOWN','UNKNOWN',
+                    'historical_adjudication_disputed',jsonb_build_object('attempt_id',%s::text),%s)
+        """, (dispute_id, d.action_id, d.w.admin.user_id, str(d.attempt_id), decided))
+        conn.execute("""
+            INSERT INTO public.response_historical_adjudication_disputes
+                (dispute_id, adjudication_id, reviewer_user_id, request_id, conclusion, evidence_digest,
+                 source_id, verifier_version, policy_version, observed_from, observed_to, verified_at, decided_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,3,4,%s,%s,%s,%s)
+        """, (dispute_id, d.original["adjudication_id"], d.w.admin.user_id, request_id, conclusion, digest,
+              d.signer.source_id, d.original["observed_from"], d.original["observed_to"], decided, decided))
+
+    starting = Queue()
+
+    def compete():
+        with d.w.connect() as conn:
+            starting.put(conn.info.backend_pid)
+            insert(conn, contenders[1 - winner])
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with d.w.connect() as conn:
+            insert(conn, contenders[winner])
+            future = executor.submit(compete)
+            pid = starting.get(timeout=5)
+            until = monotonic() + 3
+            while conn.info.backend_pid not in conn.execute("SELECT pg_blocking_pids(%s)", (pid,)).fetchone()[0]:
+                if monotonic() >= until:
+                    pytest.fail("competing dispute did not wait on the unique adjudication key")
+                sleep(0.02)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            future.result(timeout=10)
+    dispute_id, request_id, _, digest = contenders[winner]
+    assert d.record(request=request_id, evidence_digest=digest)["dispute_id"] == dispute_id
+    assert d.snapshot() == before and d.record_original() == d.original
+    with d.w.connect() as conn:
+        assert conn.execute("""
+            SELECT audit_id FROM public.response_audit_logs
+            WHERE action_id=%s AND event_type='historical_adjudication_disputed'
+        """, (d.action_id,)).fetchall() == [(dispute_id,)]
+
+
+def test_postgres_verified_dispute_and_audit_resist_mutation_replacement_and_truncation(adjudication_dispute_world):
+    d = adjudication_dispute_world
+    dispute = d.record()
+    dispute_id = dispute["dispute_id"]
+    before = d.snapshot()
+    events = action_events(d.w.connect, d.action_id)
+    for statement in (
+        "UPDATE public.response_historical_adjudication_disputes SET evidence_digest=repeat('d',64) WHERE dispute_id=%s",
+        "DELETE FROM public.response_historical_adjudication_disputes WHERE dispute_id=%s",
+        "TRUNCATE public.response_historical_adjudication_disputes",
+        "UPDATE public.response_audit_logs SET metadata='{}' WHERE audit_id=%s",
+        "UPDATE public.response_audit_logs SET audit_id=gen_random_uuid() WHERE audit_id=%s",
+        "TRUNCATE public.response_audit_logs CASCADE",
+        """WITH removed AS (
+            DELETE FROM public.response_audit_logs WHERE audit_id=%s
+            RETURNING audit_id, action_id, actor_type, actor_user_id
+        )
+        INSERT INTO public.response_audit_logs (audit_id, action_id, actor_type, actor_user_id, event_type, reason_code)
+        SELECT audit_id, action_id, actor_type, actor_user_id, 'created', 'created' FROM removed""",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation, match="append-only"), d.w.connect() as conn:
+            conn.execute(statement, (dispute_id,) if "%s" in statement else ())
+    with pytest.raises(psycopg.errors.CheckViolation, match="append-only"), d.w.connect() as conn:
+        conn.execute("""
+            UPDATE public.response_historical_adjudications SET conclusion='execution_failed' WHERE adjudication_id=%s
+        """, (d.original["adjudication_id"],))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), d.w.connect() as conn:
+        conn.execute("""
+            UPDATE public.response_execution_attempts SET authorization_digest=repeat('e',64) WHERE attempt_id=%s
+        """, (d.attempt_id,))
+    with d.w.connect() as conn:
+        assert conn.execute("""
+            UPDATE public.response_audit_logs SET metadata=jsonb_build_object('synthetic_probe','retained')
+            WHERE action_id=%s AND event_type='created' RETURNING metadata->>'synthetic_probe'
+        """, (d.action_id,)).fetchone() == ("retained",)
+    assert d.record() == dispute and d.record_original() == d.original
+    assert d.snapshot() == before and action_events(d.w.connect, d.action_id) == events
+
+
 def test_postgres_admin_adjudication_visibility_is_opt_in_and_read_only(historical_adjudication_world):
     from app.response.domain import EvidenceDisposition
 
@@ -2080,9 +2387,10 @@ def test_postgres_admin_adjudication_visibility_is_opt_in_and_read_only(historic
     historical = item.pop("historical_adjudication")
     assert item == legacy[0] and item["state"] == "UNKNOWN" and item["uncertainty_reason"] == "lease_expired"
     assert historical["source"] == "independently_verified" and historical["conclusion"] == decision["conclusion"]
+    assert historical["verified_dispute"] is None
     assert set(historical) == {
         "adjudication_id", "reviewer_user_id", "conclusion", "source", "source_id",
-        "verifier_version", "policy_version", "observed_from", "observed_to", "verified_at", "decided_at",
+        "verifier_version", "policy_version", "observed_from", "observed_to", "verified_at", "decided_at", "verified_dispute",
     }
     for key in ("adjudication_id", "reviewer_user_id", "source_id"):
         assert historical[key] == str(decision[key])
@@ -2425,10 +2733,13 @@ def test_postgres_historical_adjudication_and_linked_audit_are_append_only(histo
     before = snapshot()
     decision = record()
     identifier = decision["adjudication_id"]
+    with pytest.raises(psycopg.errors.FeatureNotSupported, match="referenced in a foreign key constraint"):
+        with w.connect() as conn:
+            conn.execute("TRUNCATE public.response_historical_adjudications")
     for statement in (
         "UPDATE public.response_historical_adjudications SET conclusion='execution_failed' WHERE adjudication_id=%s",
         "DELETE FROM public.response_historical_adjudications WHERE adjudication_id=%s",
-        "TRUNCATE public.response_historical_adjudications",
+        "TRUNCATE public.response_historical_adjudications CASCADE",
         "UPDATE public.response_audit_logs SET event_type='execution_outcome' WHERE audit_id=%s",
         "UPDATE public.response_audit_logs SET metadata='{}' WHERE audit_id=%s",
         "DELETE FROM public.response_audit_logs WHERE audit_id=%s",

@@ -162,13 +162,23 @@ class ResponseRepository:
                 'source_id', decision.source_id, 'verifier_version', decision.verifier_version,
                 'policy_version', decision.policy_version, 'observed_from', decision.observed_from,
                 'observed_to', decision.observed_to, 'verified_at', decision.verified_at,
-                'decided_at', decision.decided_at
+                'decided_at', decision.decided_at,
+                'verified_dispute', CASE WHEN dispute.dispute_id IS NOT NULL THEN jsonb_build_object(
+                    'dispute_id', dispute.dispute_id, 'reviewer_user_id', dispute.reviewer_user_id,
+                    'conclusion', dispute.conclusion, 'source', 'independently_verified',
+                    'source_id', dispute.source_id, 'verifier_version', dispute.verifier_version,
+                    'policy_version', dispute.policy_version, 'observed_from', dispute.observed_from,
+                    'observed_to', dispute.observed_to, 'verified_at', dispute.verified_at,
+                    'decided_at', dispute.decided_at
+                ) END
             ) END AS historical_adjudication
         """ if include_adjudication else ""
         join = """
             LEFT JOIN public.response_historical_adjudications AS decision
             ON (decision.action_id, decision.attempt_id, decision.device_id) =
                (attempt.action_id, attempt.attempt_id, attempt.device_id)
+            LEFT JOIN public.response_historical_adjudication_disputes AS dispute
+            ON dispute.adjudication_id = decision.adjudication_id
         """ if include_adjudication else ""
         return self.cursor.execute(
             f"""

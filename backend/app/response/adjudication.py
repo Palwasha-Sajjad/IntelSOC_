@@ -34,6 +34,13 @@ class HistoricalBinding:
 
 
 @dataclass(frozen=True)
+class HistoricalDisputeBinding(HistoricalBinding):
+    adjudication_id: UUID
+    original_conclusion: OutcomeCode
+    original_evidence_digest: str
+
+
+@dataclass(frozen=True)
 class VerifierIdentity:
     source_id: UUID
     verifier_version: int
@@ -99,17 +106,16 @@ class HistoricalAdjudicationService(ResponseService):
         return action, HistoricalBinding(attempt, evidence_digest, repo.evidence_review_count(attempt_id))
 
     @staticmethod
-    def _previous(repo, attempt_id, reviewer, request_id, evidence_digest):
-        record = repo.adjudication(attempt_id)
+    def _matching_replay(record, reviewer, request_id, evidence_digest, conflict_message):
         if record is not None:
             if (record["reviewer_user_id"], record["request_id"]) != (reviewer, request_id):
-                raise ResponseConflict("historical adjudication already recorded")
+                raise ResponseConflict(conflict_message)
             if record["evidence_digest"] != evidence_digest:
                 raise IdempotencyConflict("the idempotency key already identifies different evidence")
         return record
 
     def _validate_evidence(self, evidence, binding, started_at, now) -> OutcomeCode:
-        if (type(evidence) is not HistoricalEvidence or type(evidence.binding) is not HistoricalBinding
+        if (type(evidence) is not HistoricalEvidence or type(evidence.binding) is not type(binding)
                 or evidence.binding != binding or type(evidence.verifier) is not VerifierIdentity
                 or evidence.verifier != self._verifier_identity or type(evidence.conclusions) is not tuple
                 or len(evidence.conclusions) != 1 or type(evidence.conclusions[0]) is not OutcomeCode
@@ -125,30 +131,43 @@ class HistoricalAdjudicationService(ResponseService):
             raise ResponseForbidden("independent historical evidence has invalid timing")
         return evidence.conclusions[0]
 
-    def record_adjudication(
-        self, action_id: UUID, attempt_id: UUID, principal: OperatorPrincipal, *, request_id: UUID, evidence_digest: str,
-    ) -> dict[str, Any]:
-        if (any(type(value) is not UUID or not value.int for value in (action_id, attempt_id, request_id))
-                or request_id.version != 4 or type(evidence_digest) is not str or not _DIGEST.fullmatch(evidence_digest)):
-            raise ValueError("invalid historical adjudication request")
-        with self._transaction() as (_, repo):
-            reviewer = self._authorize(repo, principal)
-            _, binding = self._snapshot(repo, action_id, attempt_id, evidence_digest)
-            existing = self._previous(repo, attempt_id, reviewer, request_id, evidence_digest)
-            if existing is not None:
-                return existing
-            started_at = repo.now()
+    def _verify(self, binding: HistoricalBinding) -> HistoricalEvidence | None:
         if self._verifier is None:
             raise ResponseForbidden("independent historical verification is unavailable")
         try:
-            evidence = self._verifier(binding)
+            return self._verifier(binding)
         except Exception:
             raise ResponseForbidden("independent historical verification is unavailable") from None
+
+    @staticmethod
+    def _validate_request(request_id: UUID, evidence_digest: str, *identifiers: UUID) -> None:
+        if (any(type(value) is not UUID or not value.int for value in (*identifiers, request_id))
+                or request_id.version != 4 or type(evidence_digest) is not str or not _DIGEST.fullmatch(evidence_digest)):
+            raise ValueError("invalid historical adjudication request")
+
+    def record_adjudication(
+        self, action_id: UUID, attempt_id: UUID, principal: OperatorPrincipal, *, request_id: UUID, evidence_digest: str,
+    ) -> dict[str, Any]:
+        self._validate_request(request_id, evidence_digest, action_id, attempt_id)
+        with self._transaction() as (_, repo):
+            reviewer = self._authorize(repo, principal)
+            _, binding = self._snapshot(repo, action_id, attempt_id, evidence_digest)
+            existing = self._matching_replay(
+                repo.adjudication(attempt_id), reviewer, request_id, evidence_digest,
+                "historical adjudication already recorded",
+            )
+            if existing is not None:
+                return existing
+            started_at = repo.now()
+        evidence = self._verify(binding)
 
         with self._transaction() as (_, repo):
             reviewer = self._authorize(repo, principal)
             action, current = self._snapshot(repo, action_id, attempt_id, evidence_digest)
-            existing = self._previous(repo, attempt_id, reviewer, request_id, evidence_digest)
+            existing = self._matching_replay(
+                repo.adjudication(attempt_id), reviewer, request_id, evidence_digest,
+                "historical adjudication already recorded",
+            )
             if existing is not None:
                 return existing
             if current != binding:
@@ -168,5 +187,63 @@ class HistoricalAdjudicationService(ResponseService):
             repo.append_audit(
                 action, Actor.ADMINISTRATOR, reviewer, "historical_adjudication_recorded", ExecutionState.UNKNOWN, now,
                 attempt_id=attempt_id, audit_id=adjudication_id,
+            )
+            return record
+
+    def _dispute_snapshot(self, repo, action_id, attempt_id, adjudication_id, evidence_digest):
+        action, snapshot = self._snapshot(repo, action_id, attempt_id, evidence_digest)
+        original = repo.adjudication(attempt_id)
+        if original is None or (original["adjudication_id"], original["action_id"], original["device_id"]) != (
+            adjudication_id, action_id, snapshot.attempt.identity.device_id,
+        ):
+            raise ResponseConflict("historical adjudication does not match the requested attempt")
+        if original["evidence_digest"] == evidence_digest:
+            raise ResponseConflict("a verified dispute requires distinct evidence")
+        return action, HistoricalDisputeBinding(
+            snapshot.attempt, evidence_digest, snapshot.evidence_review_count, adjudication_id,
+            OutcomeCode(original["conclusion"]), original["evidence_digest"],
+        )
+
+    def record_dispute(
+        self, action_id: UUID, attempt_id: UUID, adjudication_id: UUID, principal: OperatorPrincipal, *,
+        request_id: UUID, evidence_digest: str,
+    ) -> dict[str, Any]:
+        self._validate_request(request_id, evidence_digest, action_id, attempt_id, adjudication_id)
+        with self._transaction() as (_, repo):
+            reviewer = self._authorize(repo, principal)
+            _, binding = self._dispute_snapshot(repo, action_id, attempt_id, adjudication_id, evidence_digest)
+            existing = self._matching_replay(
+                repo.dispute(adjudication_id), reviewer, request_id, evidence_digest, "verified dispute already recorded",
+            )
+            if existing is not None:
+                return existing
+            started_at = repo.now()
+        evidence = self._verify(binding)
+
+        with self._transaction() as (_, repo):
+            reviewer = self._authorize(repo, principal)
+            action, current = self._dispute_snapshot(repo, action_id, attempt_id, adjudication_id, evidence_digest)
+            existing = self._matching_replay(
+                repo.dispute(adjudication_id), reviewer, request_id, evidence_digest, "verified dispute already recorded",
+            )
+            if existing is not None:
+                return existing
+            if current != binding:
+                raise ResponseConflict("historical attempt or evidence reviews changed during verification")
+            now = repo.now()
+            conclusion = self._validate_evidence(evidence, current, started_at, now)
+            if conclusion is current.original_conclusion:
+                raise ResponseForbidden("independent historical evidence does not contradict the adjudication")
+            dispute_id = uuid4()
+            record = repo.insert_dispute({
+                "dispute_id": dispute_id, "adjudication_id": adjudication_id, "reviewer_user_id": reviewer,
+                "request_id": request_id, "conclusion": conclusion.value, "evidence_digest": evidence_digest,
+                "source_id": evidence.verifier.source_id, "verifier_version": evidence.verifier.verifier_version,
+                "policy_version": evidence.verifier.policy_version, "observed_from": evidence.observed_from,
+                "observed_to": evidence.observed_to, "verified_at": evidence.verified_at, "decided_at": now,
+            })
+            repo.append_audit(
+                action, Actor.ADMINISTRATOR, reviewer, "historical_adjudication_disputed", ExecutionState.UNKNOWN, now,
+                attempt_id=attempt_id, audit_id=dispute_id,
             )
             return record
