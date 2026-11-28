@@ -2120,6 +2120,11 @@ def adjudication_dispute_world(historical_adjudication_world):
 
 def test_postgres_verified_dispute_visibility_preserves_original_and_barrier(adjudication_dispute_world):
     from app.response.domain import EvidenceDisposition
+    from app.response.execution_persistence import ExecutionAttempt, OutcomeCode
+    from app.response.reconciliation import (
+        AttemptReference, Availability, EndpointSnapshot, Finding, JournalIdentity, JournalProvenance,
+        ServerSnapshot, VerifiedConclusion, compare_history,
+    )
 
     d = adjudication_dispute_world
     path = f"/actions/{d.action_id}/attempts"
@@ -2160,6 +2165,37 @@ def test_postgres_verified_dispute_visibility_preserves_original_and_barrier(adj
     event, = [row for row in audit.json()["items"] if row["audit_id"] == str(dispute["dispute_id"])]
     assert event["event_type"] == "historical_adjudication_disputed"
     assert event["from_state"] == event["to_state"] == "UNKNOWN"
+
+    with d.w.connect() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute("SET TRANSACTION READ ONLY")
+        row = cursor.execute("""
+            SELECT *, clock_timestamp() AS captured_at FROM public.response_execution_attempts
+            WHERE action_id=%s AND attempt_id=%s
+        """, (d.action_id, d.attempt_id)).fetchone()
+    target = AttemptReference(d.action_id, d.attempt_id, d.w.device)
+    original = VerifiedConclusion(
+        AttemptReference(d.original["action_id"], d.original["attempt_id"], d.original["device_id"]),
+        d.original["adjudication_id"], OutcomeCode(d.original["conclusion"]),
+        d.original["verified_at"], d.original["source_id"],
+    )
+    opposing = VerifiedConclusion(
+        original.target, dispute["dispute_id"], OutcomeCode(dispute["conclusion"]),
+        dispute["verified_at"], dispute["source_id"], dispute["adjudication_id"],
+    )
+    captured_at = row["captured_at"]
+    server = ServerSnapshot(
+        target, captured_at, Availability.PRESENT, ExecutionAttempt.from_row(row), original, opposing,
+    )
+    instance = JournalIdentity(target.device_id, "https://fixture.invalid", uuid4())
+    endpoint = EndpointSnapshot(target, captured_at, Availability.MISSING, instance, JournalProvenance.CONTROLLED_CAPTURE)
+    comparison = compare_history(
+        server, endpoint, expected_journal=instance, reference_time=captured_at, max_age=timedelta(minutes=1),
+    )
+    assert comparison.findings == (Finding.MISSING_RECORD,)
+    assert comparison.adjudication == original and comparison.dispute == opposing
+    assert comparison.adjudication.outcome is OutcomeCode.POSTCONDITION_VERIFIED
+    assert comparison.dispute.outcome is OutcomeCode.EXECUTION_FAILED
+
     assert d.record() == dispute and d.record_original() == d.original
     assert d.snapshot() == before and action_events(d.w.connect, d.action_id) == audit_before
     assert d.w.client.post(_AGENT_POLL, json={}, headers=d.w.headers).status_code == 204
@@ -3989,9 +4025,17 @@ def test_postgres_endpoint_journal_preserves_uncertain_communication(
 
     from app.endpoint_agent.client import AgentClient
     from app.endpoint_agent.config import AgentConfig, AgentCredential
-    from app.endpoint_agent.journal import ExecutionJournal, JournalConflict, JournalState, LocalObservation
+    import sqlite3
+    from contextlib import closing
+
+    from app.endpoint_agent.journal import ExecutionJournal, JournalConflict, JournalState, LocalObservation, _read_entry
     from app.endpoint_agent.transport import AgentReply
     from app.response.action_protocol import _encode_base64url
+    from app.response.execution_persistence import ExecutionAttempt
+    from app.response.reconciliation import (
+        AttemptReference, Availability, EndpointSnapshot, Finding, JournalIdentity, JournalObservation,
+        JournalProvenance, ServerSnapshot, compare_history,
+    )
 
     from test_endpoint_journal import Credentials
 
@@ -4026,7 +4070,55 @@ def test_postgres_endpoint_journal_preserves_uncertain_communication(
         w.action.action_id, w.device, credential.identifier,
     )
     action_id, attempt_id = proof.action_id, proof.attempt_id
+    target = AttemptReference(action_id, attempt_id, w.device)
+    expected_journal = JournalIdentity(w.device, config.server_url, journal.instance_id)
+
+    def capture_endpoint():
+        # Disposable fixture only. Never open the operational journal or recover rows.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN")
+            device, origin, instance = connection.execute(
+                "SELECT device, origin, instance FROM journal_identity WHERE singleton=1",
+            ).fetchone()
+            row = connection.execute(
+                "SELECT * FROM receipts WHERE action_id=? AND attempt_id=?", (str(action_id), str(attempt_id)),
+            ).fetchone()
+        identity = JournalIdentity(UUID(device), origin, UUID(instance))
+        return EndpointSnapshot(
+            target, datetime.now(timezone.utc), Availability.PRESENT if row else Availability.MISSING,
+            identity, JournalProvenance.CONTROLLED_CAPTURE,
+            JournalObservation.from_entry(_read_entry(row)) if row else None,
+        )
+
+    def capture_server():
+        with w.connect() as connection, connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            attempt_row = cursor.execute("""
+                SELECT * FROM public.response_execution_attempts WHERE action_id=%s AND attempt_id=%s
+            """, (action_id, attempt_id)).fetchone()
+            action_row = cursor.execute("""
+                SELECT * FROM public.response_actions WHERE action_id=%s
+            """, (action_id,)).fetchone()
+            audit_rows = cursor.execute("""
+                SELECT * FROM public.response_audit_logs WHERE action_id=%s ORDER BY created_at, audit_id
+            """, (action_id,)).fetchall()
+            captured_at = cursor.execute("SELECT clock_timestamp() AS captured").fetchone()["captured"]
+        return (
+            ServerSnapshot(target, captured_at, Availability.PRESENT, ExecutionAttempt.from_row(attempt_row)),
+            (attempt_row, action_row, audit_rows),
+        )
+
+    def compare(endpoint, server, *, previous=None):
+        return compare_history(
+            server, endpoint, expected_journal=expected_journal, reference_time=max(server.captured_at, endpoint.captured_at),
+            max_age=timedelta(minutes=2), previous_endpoint=previous,
+        )
+
+    issued, _ = capture_server()
+    assert compare(capture_endpoint(), issued).findings == (Finding.MISSING_RECORD,)
     assert journal.receive(delivery.wire)
+    initial_receipt = capture_endpoint()
+    assert compare(initial_receipt, issued).findings == (Finding.COMPATIBLE,)
     assert not journal.receive(delivery.wire)
     digest = sha256(delivery.wire).hexdigest()
     assert journal.get(action_id).digest == digest
@@ -4061,6 +4153,22 @@ def test_postgres_endpoint_journal_preserves_uncertain_communication(
             backend_state, outcome_count = ExecutionState.UNKNOWN, 1
             # Simulate a lost reply by never marking the journal record reported.
         # A lost acknowledgement likewise never reaches the journal.
+
+    server, server_rows = capture_server()
+    journal_bytes = path.read_bytes()
+    endpoint = capture_endpoint()
+    comparison = compare(endpoint, server, previous=initial_receipt)
+    assert comparison.findings == (Finding.COMPATIBLE_UNCERTAIN,)
+    assert comparison == compare(endpoint, server, previous=initial_receipt)
+    assert comparison.adjudication is None and comparison.dispute is None
+
+    # A preserved older observation has the same instance and envelope digest.
+    # A later capture time alone cannot make the shorter history current.
+    older_history = replace(initial_receipt, captured_at=endpoint.captured_at)
+    assert Finding.RESTORATION_CONCERN in compare(older_history, server, previous=endpoint).findings
+    assert capture_server()[1] == server_rows
+    assert capture_endpoint().observation == endpoint.observation
+    assert path.read_bytes() == journal_bytes
 
     reopened = ExecutionJournal.reopen(path, config, credentials, expected_instance_id=journal.instance_id)
     if interruption == "lost_result":
