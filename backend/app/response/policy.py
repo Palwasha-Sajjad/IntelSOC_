@@ -8,14 +8,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.response.agent_secrets import contains_agent_secret
+from app.response.agent_wire import contains_agent_secret
 from app.response.domain import (
-    ActionSpec, ActionType, AuthorizationMode, ExecutionState, Profile,
+    PRIMARY_ACTIONS as PRIMARY_ACTIONS, ActionSpec, ActionType, AuthorizationMode, ExecutionState, Profile,
     ProtectedTargets, ROLLBACK_TYPES, canonical_account, canonical_domain,
     executable_identity, validate_action,
 )
 
-PRIMARY_ACTIONS = frozenset(ActionType) - frozenset(ROLLBACK_TYPES.values())
 DELEGATABLE_ACTIONS = {ActionType.BLOCK_IP.value, ActionType.SCAN_ENDPOINT.value}
 Criticality = Literal["low", "medium", "high"]
 Duration = Annotated[int, Field(ge=1, le=2**31 - 1)]

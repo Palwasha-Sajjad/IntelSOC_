@@ -14,7 +14,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from app.response.agent_secrets import contains_agent_secret
+from app.response.agent_wire import contains_agent_secret
 
 
 class ActionType(StrEnum):
@@ -257,6 +257,7 @@ ROLLBACK_TYPES = {
     ActionType.ISOLATE_HOST: ActionType.UNISOLATE_HOST,
     ActionType.SINKHOLE_DOMAIN: ActionType.UNSINKHOLE_DOMAIN,
 }
+PRIMARY_ACTIONS = frozenset(ActionType) - frozenset(ROLLBACK_TYPES.values())
 PARAMETER_MODELS = {
     ActionType.BLOCK_IP: IPParameters,
     ActionType.UNBLOCK_IP: IPParameters,

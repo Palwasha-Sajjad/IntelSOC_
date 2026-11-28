@@ -1,6 +1,6 @@
 """Response Agent enrollment, communication and administrator routes."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -13,14 +13,18 @@ from app.api.response_schemas import Page, ResponseRequest
 from app.api.routes.response import (
     MutationOperator, NO_STORE, Operator, ResponseRoute, _error, _invoke,
 )
-from app.response.agent_secrets import ENROLLMENT_PREFIX, SECRET_LENGTH, credential_identifier
+from app.response.agent_wire import (
+    ENROLLMENT_PREFIX, POLL_CURSOR_HEADER as _CURSOR_HEADER, POLL_CURSOR_LENGTH, SECRET_LENGTH,
+    agent_uuid as _agent_uuid, credential_identifier, format_poll_cursor as _format_cursor,
+    parse_poll_cursor as _parse_cursor,
+)
 from app.response.agent_service import AgentAuthenticationFailed, AgentPrincipal, ResponseAgentService
 from app.response.agent_state import (
     HEARTBEAT_BODY_LIMIT, HEARTBEAT_INTERVAL, Availability, Capability, HeartbeatReport, Platform,
 )
 from app.response.domain import normalize_device_id
 from app.response.execution import ResponseExecutionService
-from app.response.execution_persistence import AttemptState, OutcomeCode, PollCursor
+from app.response.execution_persistence import AttemptState, OutcomeCode
 from app.response.service import ResponseConflict, ResponseForbidden
 from app.services.auth_rate_limit_service import (
     RateLimitUnavailable, ResponseMutationRateLimitExceeded, enforce_response_agent_enrollment_identifier_limit,
@@ -242,45 +246,11 @@ router.include_router(heartbeat_router)
 
 
 COMMUNICATION_BODY_LIMIT = 2048
-_CURSOR_HEADER = "X-IntelSOC-Poll-Cursor"
-
-
-def _agent_uuid(value) -> UUID:
-    if type(value) is not str or len(value) != 36:
-        raise ValueError("invalid response identifier")
-    identifier = UUID(value)
-    if not identifier.int or str(identifier) != value:
-        raise ValueError("invalid response identifier")
-    return identifier
-
-
 AgentIdentifier = Annotated[UUID, BeforeValidator(_agent_uuid)]
 
 
-def _cursor_timestamp(timestamp: str) -> datetime:
-    instant = datetime.fromisoformat(timestamp)
-    if instant.utcoffset() != timedelta(0) or instant.isoformat(timespec="microseconds") != timestamp:
-        raise ValueError("invalid poll cursor")
-    return instant
-
-
-def _parse_cursor(cursor: str) -> PollCursor:
-    raw_cutoff, raw_created_at, action_id = cursor.split("|")
-    cutoff = _cursor_timestamp(raw_cutoff)
-    created_at = _cursor_timestamp(raw_created_at)
-    if created_at >= cutoff:
-        raise ValueError("invalid poll cursor")
-    return PollCursor(cutoff, created_at, _agent_uuid(action_id))
-
-
-def _format_cursor(cursor: PollCursor) -> str:
-    cutoff = cursor.cutoff.astimezone(timezone.utc).isoformat(timespec="microseconds")
-    created = cursor.created_at.astimezone(timezone.utc).isoformat(timespec="microseconds")
-    return f"{cutoff}|{created}|{cursor.action_id}"
-
-
 class PollRequest(ResponseRequest):
-    cursor: Annotated[str, StringConstraints(strict=True, min_length=102, max_length=102)] | None = None
+    cursor: Annotated[str, StringConstraints(strict=True, min_length=POLL_CURSOR_LENGTH, max_length=POLL_CURSOR_LENGTH)] | None = None
 
     @field_validator("cursor")
     @classmethod

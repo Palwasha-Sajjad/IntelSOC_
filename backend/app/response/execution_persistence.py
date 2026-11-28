@@ -6,6 +6,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from app.response.agent_persistence import AgentRepository
+from app.response.agent_wire import PollCursor as PollCursor
 
 
 class AttemptState(StrEnum):
@@ -66,13 +67,6 @@ class ExecutionAttempt:
         if fields["outcome_code"] is not None:
             fields["outcome_code"] = OutcomeCode(fields["outcome_code"])
         return cls(identity, **fields)
-
-
-@dataclass(frozen=True)
-class PollCursor:
-    cutoff: datetime
-    created_at: datetime
-    action_id: UUID
 
 
 class ExecutionRepository(AgentRepository):
