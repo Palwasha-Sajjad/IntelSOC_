@@ -25,6 +25,7 @@ from app.response.agent_state import (
 from app.response.domain import normalize_device_id
 from app.response.execution import ResponseExecutionService
 from app.response.execution_persistence import AttemptState, OutcomeCode
+from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
 from app.response.service import ResponseConflict, ResponseForbidden
 from app.services.auth_rate_limit_service import (
     RateLimitUnavailable, ResponseMutationRateLimitExceeded, enforce_response_agent_enrollment_identifier_limit,
@@ -269,6 +270,8 @@ class OutcomeRequest(AcknowledgeRequest):
         OutcomeCode.POSTCONDITION_VERIFIED, OutcomeCode.ALREADY_SATISFIED,
         OutcomeCode.EXECUTION_FAILED, OutcomeCode.INCONCLUSIVE,
     ]
+    observer_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_LIVE_RECEIPT,
+                                                       pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
 
 
 class AttemptAccepted(BaseModel):
@@ -378,7 +381,15 @@ def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: R
                    agent: CommunicationAgent, service: ExecutionService):
     response.headers.update(NO_STORE)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
-    attempt = _invoke(service.report_outcome, identity, agent, body.outcome)
+    if body.observer_receipt is None:
+        attempt = _invoke(service.report_outcome, identity, agent, body.outcome)
+    else:
+        from app.response.lab_scan_evidence import LabScanExecutionService
+
+        if type(service) is not LabScanExecutionService:
+            raise _error(403, "response_forbidden", "Independent pilot evidence is unavailable")
+        attempt = _invoke(service.report_observed_outcome, identity, agent, body.outcome,
+                          body.observer_receipt.encode("ascii"))
     return OutcomeAccepted(
         attempt_id=attempt.identity.attempt_id, state=attempt.state,
         outcome_verified=attempt.state in {AttemptState.SUCCEEDED, AttemptState.NO_OP, AttemptState.FAILED},

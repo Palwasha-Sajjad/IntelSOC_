@@ -8,13 +8,17 @@ from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
 
 from app.api.routes import response_agents as routes
 from app.main import app
 from app.response import agent_service, dispatch
+from app.response.action_protocol import TrustedActionKeys, _canonical_json, _encode_base64url
 from app.response.domain import ProtectedTargets
 from app.response.execution_persistence import AttemptState, PollCursor
+from app.response.lab_scan_evidence import LabScanExecutionService, _observation
+from app.response.lab_scan_receipt import LIVE_RECEIPT_DOMAIN, PILOT_FIXTURE_DIGEST
 from app.response.service import ResponseForbidden, ResponseStorageError
 from app.response.signed_actions import verify_action_envelope
 from app.services import auth_rate_limit_service as quotas
@@ -100,6 +104,61 @@ def test_poll_returns_exact_wire_and_round_trips_acknowledgement_and_reports(com
     assert credential.call_args_list[0].args == ("poll", r.identity.credential_id)
 
 
+def test_observer_receipt_forbidden_without_explicit_lab_verifier(communication):
+    r, client, headers, _, _ = communication
+    offered = client.post(POLL, json={}, headers=headers)
+    proof = verify_action_envelope(offered.content, trusted_keys=r.trusted_keys, expected_device_id=r.identity.device_id,
+                                   expected_credential_id=r.identity.credential_id, now=NOW,
+                                   protected_targets=ProtectedTargets())
+    attempt = {"attempt_id": str(proof.attempt_id)}
+    assert client.post(action_path(proof.action_id, "ack"), json=attempt, headers=headers).status_code == 200
+    response = client.post(action_path(proof.action_id, "result"), headers=headers,
+                           json=attempt | {"outcome": "postcondition_verified", "observer_receipt": "untrusted"})
+    assert response.status_code == 403
+    assert "untrusted" not in response.text
+    assert r.state.attempts[proof.attempt_id].state is AttemptState.EXECUTING
+
+
+def test_only_matching_observer_receipt_finalizes_authenticated_live_attempt(communication, monkeypatch):
+    r, client, headers, _, _ = communication
+    offered = client.post(POLL, json={}, headers=headers)
+    proof = verify_action_envelope(offered.content, trusted_keys=r.trusted_keys, expected_device_id=r.identity.device_id,
+                                   expected_credential_id=r.identity.credential_id, now=NOW,
+                                   protected_targets=ProtectedTargets())
+    ids = {"attempt_id": str(proof.attempt_id)}
+    assert client.post(action_path(proof.action_id, "ack"), json=ids, headers=headers).status_code == 200
+    attempt = r.state.attempts[proof.attempt_id]
+    key = Ed25519PrivateKey.generate()
+    raw = key.public_key().public_bytes_raw()
+    key_id = sha256(raw).hexdigest()
+    service = LabScanExecutionService.live_pilot(TrustedActionKeys({key_id: _encode_base64url(raw)}), key_id,
+                                                proof.action_id, attempt.identity.device_id,
+                                                attempt.identity.credential_id)
+    monkeypatch.setattr(service, "_transaction", r.service._transaction)
+    current = NOW + timedelta(seconds=4)
+    monkeypatch.setattr(service._outcome_verifier, "_clock", lambda: current)
+    r.repo.now.return_value = current
+    outcome = routes.OutcomeCode.POSTCONDITION_VERIFIED
+    binding = service._outcome_binding(attempt, outcome)
+    observation = _observation(binding, PILOT_FIXTURE_DIGEST, NOW + timedelta(seconds=1), NOW + timedelta(seconds=3))
+    del observation["owner_id"], observation["acknowledged_at"]
+    signed = _encode_base64url(key.sign(LIVE_RECEIPT_DOMAIN + _canonical_json(observation)))
+    receipt = _canonical_json({"observation": observation, "signature": signed}).decode("ascii")
+    monkeypatch.setitem(app.dependency_overrides, routes.get_execution_service, lambda: service)
+    path = action_path(proof.action_id, "result")
+    body = ids | {"outcome": outcome.value}
+    response = client.post(path, headers=headers, json=body | {"observer_receipt": receipt.replace("one_clean_file", "bad")})
+    assert response.json() == ids | {"state": "EXECUTING", "outcome_verified": False}
+    response = client.post(path, headers=headers, json=body)
+    assert response.json() == ids | {"state": "EXECUTING", "outcome_verified": False}
+    for _ in range(2):
+        response = client.post(path, headers=headers, json=body | {"observer_receipt": receipt})
+        assert response.json() == ids | {"state": "SUCCEEDED", "outcome_verified": True}
+    forged = client.post(path, headers=headers, json=body | {"observer_receipt": receipt.replace("one_clean_file", "bad")})
+    assert forged.status_code == 403
+    assert [call.args[3] for call in r.repo.append_audit.call_args_list].count("execution_outcome") == 1
+
+
 @pytest.mark.parametrize("op", ["poll", "ack", "result"])
 @pytest.mark.parametrize("credential_kind", ["absent", "other_scheme", "duplicated", "invalid_token"])
 def test_communication_rejects_non_agent_authentication(communication, op, credential_kind):
@@ -122,6 +181,7 @@ def test_communication_rejects_non_agent_authentication(communication, op, crede
 
 @pytest.mark.parametrize(("op", "body"), [
     ("poll", {"device_id": "synthetic"}),
+    ("poll", {"cursor": ""}),
     ("poll", {"cursor": "synthetic"}),
     ("poll", {"cursor": 1}),
     ("ack", {"attempt_id": 1}),

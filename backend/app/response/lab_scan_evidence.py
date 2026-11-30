@@ -1,0 +1,253 @@
+"""Verify a detached completion receipt from the isolated scan pilot's trusted observer."""
+
+from collections.abc import Callable
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import re
+from uuid import UUID
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from .action_protocol import (
+    TrustedActionKeys, _canonical_json, _decode_base64url, _encode_base64url, _parse_time, _unique_object,
+    _utc, _wire_time, verify_action_envelope,
+)
+from .action_signing_keys import ActionSigningKey
+from .domain import ActionType, AuthorizationMode, ProtectedTargets, ScanParameters
+from .execution import OutcomeBinding, ResponseExecutionService
+from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
+from .lab_scan_receipt import (
+    LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT, PILOT_FIXTURE as PILOT_FIXTURE, PILOT_FIXTURE_DIGEST,
+    observed_clean_file as _observed_clean_file,
+)
+from .service import ResponseForbidden
+
+
+RECEIPT_DOMAIN = b"IntelSOC:lab-clamav-observation:v1\x00"
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_MAX_RECEIPT_BYTES = 4096
+_MAX_RECEIPT_AGE = timedelta(seconds=30)
+_PILOT_SIGNING_PIN = "b8fb8bc76ce852f5a083f56e2e613fb39812a51c916765e7d6aa60391f564ee3"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _observation(binding: OutcomeBinding, fixture_digest: str, started: datetime, completed: datetime) -> dict:
+    identity = binding.identity
+    return {
+        "action_id": str(identity.action_id), "attempt_id": str(identity.attempt_id),
+        "device_id": str(identity.device_id), "credential_id": str(identity.credential_id),
+        "owner_id": str(identity.owner_id), "authorization_digest": binding.authorization_digest,
+        "dispatched_at": _wire_time(binding.dispatched_at),
+        "authorization_expires_at": _wire_time(binding.authorization_expires_at),
+        "acknowledged_at": _wire_time(binding.acknowledged_at),
+        "started_at": _wire_time(started), "completed_at": _wire_time(completed),
+        "profile": "pilot-file", "scanner": "clamav", "fixture_sha256": fixture_digest,
+        "finding": "one_clean_file", "outcome": OutcomeCode.POSTCONDITION_VERIFIED.value,
+    }
+
+
+def _inside_authorization(binding: OutcomeBinding, started: datetime, completed: datetime) -> bool:
+    return (_utc(binding.dispatched_at) <= _utc(binding.acknowledged_at) <= _utc(started)
+            < _utc(completed) < _utc(binding.authorization_expires_at))
+
+
+def issue_observed_clamav_receipt(
+    binding: OutcomeBinding, wire: bytes, *, action_trust: TrustedActionKeys, observer_key: Ed25519PrivateKey,
+    protected_targets: ProtectedTargets, expected_fixture_digest: str, fixture_digest_before: str,
+    fixture_digest_after: str,
+    started: datetime, completed: datetime, stdout: bytes, stderr: bytes, returncode: int,
+) -> bytes:
+    """Sign only direct capture from the operator-controlled observer process.
+
+    The supervisor must supply its own timestamps, digests and scanner capture.
+    Agent-submitted output must never be passed to this function.
+    """
+    try:
+        if (type(binding) is not OutcomeBinding or binding.outcome is not OutcomeCode.POSTCONDITION_VERIFIED
+                or type(action_trust) is not TrustedActionKeys or not isinstance(observer_key, Ed25519PrivateKey)
+                or type(protected_targets) is not ProtectedTargets):
+            raise ValueError
+        identity = binding.identity
+        observer_fingerprint = sha256(observer_key.public_key().public_bytes_raw()).hexdigest()
+        if (type(identity) is not AttemptIdentity or action_trust.get(observer_fingerprint) is not None
+                or type(expected_fixture_digest) is not str or not _DIGEST.fullmatch(expected_fixture_digest)
+                or fixture_digest_before != expected_fixture_digest or fixture_digest_after != expected_fixture_digest
+                or not _inside_authorization(binding, started, completed)):
+            raise ValueError
+        command = verify_action_envelope(
+            wire, trusted_keys=action_trust, expected_device_id=identity.device_id,
+            expected_credential_id=identity.credential_id, now=started, protected_targets=protected_targets,
+        )
+        if ((command.action_id, command.attempt_id) != (identity.action_id, identity.attempt_id)
+                or (command.issued_at, command.expires_at) != (binding.dispatched_at, binding.authorization_expires_at)
+                or sha256(wire).hexdigest() != binding.authorization_digest
+                or command.action.action_type is not ActionType.SCAN_ENDPOINT
+                or command.action.mode is not AuthorizationMode.MANUAL
+                or command.action.parameters != ScanParameters(profile="pilot-file")
+                or not _observed_clean_file(stdout, stderr, returncode)):
+            raise ValueError
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        raise ValueError("independent pilot scan completion was not established") from None
+    observation = _observation(binding, expected_fixture_digest, started, completed)
+    signature = observer_key.sign(RECEIPT_DOMAIN + _canonical_json(observation))
+    return _canonical_json({"observation": observation, "signature": _encode_base64url(signature)})
+
+
+class LabClamAVVerifier:
+    """Use a pinned observer key. Agent acknowledgements and scanner exit claims confer no trust."""
+
+    def __init__(self, trust: TrustedActionKeys, key_id: str, action_id: UUID, device_id: UUID, credential_id: UUID,
+                 fixture_digest: str, read_receipt: Callable[[UUID], bytes | None], *, clock=_now, live=False):
+        self._key = trust.get(key_id) if type(trust) is TrustedActionKeys and type(key_id) is str else None
+        if (self._key is None or any(type(item) is not UUID or not item.int for item in (action_id, device_id, credential_id))
+                or type(fixture_digest) is not str or not _DIGEST.fullmatch(fixture_digest)
+                or not callable(read_receipt) or not callable(clock)
+                or type(live) is not bool or (live and fixture_digest != PILOT_FIXTURE_DIGEST)):
+            raise ValueError("invalid lab ClamAV verifier configuration")
+        self._action = action_id
+        self._device = device_id
+        self._credential = credential_id
+        self._fixture = fixture_digest
+        self._read = read_receipt
+        self._clock = clock
+        self._live = live
+
+    def __call__(self, binding: OutcomeBinding) -> OutcomeCode | None:
+        if type(binding) is not OutcomeBinding or binding.outcome is not OutcomeCode.POSTCONDITION_VERIFIED:
+            return None
+        identity = binding.identity
+        if (type(identity) is not AttemptIdentity or type(binding.authorization_digest) is not str
+                or not _DIGEST.fullmatch(binding.authorization_digest)
+                or (identity.action_id, identity.device_id, identity.credential_id)
+                != (self._action, self._device, self._credential)):
+            return None
+        try:
+            wire = self._read(identity.attempt_id)
+            limit = MAX_LIVE_RECEIPT if self._live else _MAX_RECEIPT_BYTES
+            if type(wire) is not bytes or not 0 < len(wire) <= limit:
+                return None
+            receipt = json.loads(wire, object_pairs_hook=_unique_object)
+            if type(receipt) is not dict or receipt.keys() != {"observation", "signature"}:
+                return None
+            observation = receipt["observation"]
+            if type(observation) is not dict or _canonical_json(receipt) != wire:
+                return None
+            domain = LIVE_RECEIPT_DOMAIN if self._live else RECEIPT_DOMAIN
+            self._key.verify(_decode_base64url(receipt["signature"], 64), domain + _canonical_json(observation))
+            started = _parse_time(observation["started_at"])
+            completed = _parse_time(observation["completed_at"])
+            now = _utc(self._clock())
+            if (not _inside_authorization(binding, started, completed)
+                    or not timedelta(0) <= now - completed <= _MAX_RECEIPT_AGE):
+                return None
+            expected = _observation(binding, self._fixture, started, completed)
+            if self._live:
+                # The observer only knows the signed command. The service independently
+                # checks the authoritative owner and requires start after acknowledgement.
+                del expected["owner_id"], expected["acknowledged_at"]
+            return binding.outcome if observation == expected else None
+        except (InvalidSignature, KeyError, OSError, OverflowError, RecursionError, TypeError, ValueError):
+            return None
+
+
+class LabScanExecutionService(ResponseExecutionService):
+    """Lab composition for the existing result route, with no default verifier."""
+
+    def __init__(self, verifier: LabClamAVVerifier, **kwargs):
+        if type(verifier) is not LabClamAVVerifier:
+            raise ValueError("a pinned lab ClamAV verifier is required")
+        super().__init__(outcome_verifier=verifier, **kwargs)
+
+    @classmethod
+    def live_pilot(cls, trust, key_id, action_id, device_id, credential_id, **kwargs):
+        receipt = ContextVar("pilot_scan_receipt", default=None)
+        verifier = LabClamAVVerifier(trust, key_id, action_id, device_id, credential_id,
+                                    PILOT_FIXTURE_DIGEST, lambda _: receipt.get(), live=True)
+        service = cls(verifier, **kwargs)
+        service._live_receipt = receipt
+        return service
+
+    def report_observed_outcome(self, identity, principal, outcome, wire: bytes):
+        receipt = getattr(self, "_live_receipt", None)
+        if (receipt is None or outcome is not OutcomeCode.POSTCONDITION_VERIFIED
+                or type(wire) is not bytes or not 0 < len(wire) <= MAX_LIVE_RECEIPT):
+            raise ResponseForbidden("independent pilot evidence is unavailable")
+        token = receipt.set(wire)
+        try:
+            attempt = super().report_outcome(identity, principal, outcome)
+            if attempt.state is AttemptState.SUCCEEDED:
+                binding = self._outcome_binding(attempt, outcome)
+                if self._outcome_verifier(binding) is not outcome:
+                    raise ResponseForbidden("independent pilot evidence does not match the completed attempt")
+                return attempt
+            return self._verify_if_executing(identity, principal, outcome, attempt)
+        finally:
+            receipt.reset(token)
+
+    def report_outcome(self, identity, principal, outcome):
+        attempt = super().report_outcome(identity, principal, outcome)
+        return self._verify_if_executing(identity, principal, outcome, attempt)
+
+    def _verify_if_executing(self, identity, principal, outcome, attempt):
+        if outcome is not OutcomeCode.POSTCONDITION_VERIFIED or attempt.state is not AttemptState.EXECUTING:
+            return attempt
+        try:
+            verification = self.verify_reported_outcome(identity, principal, outcome)
+        except ResponseForbidden:
+            return attempt
+        return self.finalize_outcome(identity, principal, outcome, verification=verification)
+
+
+def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_key, action_id, device_id, credential_id,
+                              release_wire=None, release_trust=None):
+    """Explicit opt-in for the isolated lab application instance only."""
+    from app.api.routes.response_agents import get_execution_service, get_poll_service
+
+    from .dispatch import ResponseDispatchService
+    from .scan_recovery import admitted_predecessor
+
+    if type(signing_key) is not ActionSigningKey or signing_key.key_id != _PILOT_SIGNING_PIN:
+        raise ValueError("the pilot dispatch key must match the deployed trust pin")
+    if observer_key_id == signing_key.key_id:
+        raise ValueError("the observer and dispatch signer must use distinct keys")
+    if release_wire is not None and (
+        type(release_wire) is not bytes or type(release_trust) is not TrustedActionKeys
+        or release_trust.get(signing_key.key_id) is None or release_trust.get(observer_key_id) is not None
+    ):
+        raise ValueError("the successor grant requires separate dispatch signing trust")
+
+    class SingleScanDispatch(ResponseDispatchService):
+        def _poll_device_busy(self, repo, identity, now):
+            if release_wire is None:
+                return super()._poll_device_busy(repo, identity, now)
+            prior = admitted_predecessor(repo, release_wire, release_trust, device_id=identity.device_id,
+                                         credential_id=identity.credential_id, successor_id=action_id, now=now,
+                                         key_id=signing_key.key_id)
+            return prior is None or repo.device_has_unresolved_except(identity.device_id, prior)
+
+        def _issue_on_poll(self, principal, candidate_id):
+            if candidate_id != action_id or (principal.device_id, principal.credential_id) != (device_id, credential_id):
+                raise ResponseForbidden("action is outside the approved scan pilot")
+            return super()._issue_on_poll(principal, candidate_id)
+
+        def _issue_locked(self, repo, action, attempt, now):
+            if (action.action_id != action_id or action.device_id != device_id
+                    or attempt.identity.credential_id != credential_id
+                    or action.action_type is not ActionType.SCAN_ENDPOINT
+                    or action.authorization_mode is not AuthorizationMode.MANUAL
+                    or action.parameters != {"profile": "pilot-file"}):
+                raise ResponseForbidden("action is outside the approved scan pilot")
+            approval = self._require_execution_approval(repo, action)
+            if approval["actor_type"] != "administrator":
+                raise ResponseForbidden("the scan pilot requires recorded administrator approval")
+            return super()._issue_locked(repo, action, attempt, now)
+
+    service = LabScanExecutionService.live_pilot(observer_trust, observer_key_id, action_id, device_id, credential_id)
+    app.dependency_overrides[get_execution_service] = lambda: service
+    app.dependency_overrides[get_poll_service] = lambda: SingleScanDispatch(signing_key=signing_key)

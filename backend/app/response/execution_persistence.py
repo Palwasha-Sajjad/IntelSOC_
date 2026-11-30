@@ -115,6 +115,16 @@ class ExecutionRepository(AgentRepository):
             ) AS busy
         """, (device_id,))["busy"]
 
+    def device_has_unresolved_except(self, device_id: UUID, reviewed_attempt: UUID) -> bool:
+        """For a successor that has already passed admission for one expired UNKNOWN row."""
+        return self._one("""
+            SELECT EXISTS (
+                SELECT 1 FROM public.response_execution_attempts
+                WHERE device_id=%s AND state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
+                  AND NOT (attempt_id=%s AND state='UNKNOWN' AND outcome_code='lease_expired')
+            ) AS busy
+        """, (device_id, reviewed_attempt))["busy"]
+
     def agent_attempt_identity(
         self, action_id: UUID, attempt_id: UUID, device_id: UUID, credential_id: UUID,
     ) -> AttemptIdentity | None:

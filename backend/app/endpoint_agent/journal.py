@@ -17,7 +17,8 @@ from app.response.action_protocol import (
     _canonical_json, _decode_base64url, _is_digest, _parse_time, _parse_uuid, _parse_wire,
     _unique_object, _validate_authorization, _validate_header, _wire_time, _wire_uuid, verify_action_envelope,
 )
-from app.response.domain import ActionSpec, ProtectedTargets
+from app.response.domain import ActionSpec, ActionType, AuthorizationMode, ProtectedTargets
+from app.response.scan_recovery_protocol import verify_scan_release
 
 from .config import (
     AgentConfig, AgentCredential, AgentError, SecureCredentialStore, _ca_path_info, _local_ca_path,
@@ -228,7 +229,7 @@ def _read_entry(row) -> JournalEntry:
 class ExecutionJournal:
     """Explicitly initialize or reopen a pinned journal using a current credential store."""
 
-    def __init__(self, path, config, credentials, instance_id, clock):
+    def __init__(self, path, config, credentials, instance_id, clock, *, scan_release=None):
         if type(config) is not AgentConfig or not callable(clock) or not callable(getattr(credentials, "load", None)):
             raise JournalError("invalid execution journal configuration")
         try:
@@ -239,6 +240,9 @@ class ExecutionJournal:
         self._config = config
         self._credentials: SecureCredentialStore = credentials
         self._clock = clock
+        if scan_release is not None and (type(scan_release) is not bytes or not 0 < len(scan_release) <= 2048):
+            raise JournalError("invalid signed scan release")
+        self._scan_release = scan_release
         self._file_identity: tuple[int, int] | None = None
 
     @property
@@ -275,8 +279,8 @@ class ExecutionJournal:
 
     @classmethod
     def reopen(cls, path, config: AgentConfig, credentials: SecureCredentialStore, *, expected_instance_id: UUID,
-               clock=_now):
-        journal = cls(path, config, credentials, expected_instance_id, clock)
+               clock=_now, scan_release: bytes | None = None):
+        journal = cls(path, config, credentials, expected_instance_id, clock, scan_release=scan_release)
         try:
             journal._file_identity = _check_file(journal._path)
         except (OSError, ValueError, OverflowError):
@@ -465,6 +469,33 @@ class ExecutionJournal:
                 or trusted.get(authorization.key_id) is None):
             raise JournalConflict("execution journal authorization is no longer eligible")
 
+    def _released_predecessor(self, db, successor: VerifiedActionAuthorization, at: datetime) -> UUID | None:
+        if self._scan_release is None:
+            return None
+        try:
+            grant = verify_scan_release(self._scan_release, self._config.trusted_keys, now=at, key_id=successor.key_id)
+        except ValueError:
+            raise JournalConflict("signed scan release is not valid for this successor") from None
+        row = db.execute("SELECT * FROM receipts WHERE action_id=?", (str(grant.action_id),)).fetchone()
+        if row is None:
+            raise JournalConflict("signed scan release requires its original journal record")
+        older = self._entry(row)
+        previous = older.authorization
+        if not (
+            older.state in {_STATE.EXECUTING, _STATE.RECOVERY_REQUIRED} and at >= previous.expires_at
+            and (grant.action_id, grant.attempt_id, grant.authorization_digest)
+            == (previous.action_id, previous.attempt_id, older.digest)
+            and (grant.successor_id, grant.journal_id, grant.device_id, grant.credential_id)
+            == (successor.action_id, self.instance_id, self._config.device_id, successor.credential_id)
+            and previous.credential_id == grant.credential_id
+            and all(item.action.action_type is ActionType.SCAN_ENDPOINT
+                    and item.action.mode is AuthorizationMode.MANUAL
+                    and item.action.parameters.model_dump() == {"profile": "pilot-file"}
+                    for item in (previous, successor))
+        ):
+            raise JournalConflict("signed scan release does not match its original journal record")
+        return grant.action_id
+
     def _advance(self, db, entry, state, at, code=None):
         for event in entry.history:
             if event.state is state:
@@ -479,9 +510,12 @@ class ExecutionJournal:
             if at >= authorization.expires_at:
                 raise JournalConflict("execution journal authorization is no longer eligible")
             if state in {_STATE.ACK_PENDING, _STATE.EXECUTING}:
+                released = self._released_predecessor(db, authorization, at)
                 others = db.execute("SELECT * FROM receipts WHERE action_id != ?", (str(authorization.action_id),))
-                if any(self._entry(row).state in _UNRESOLVED for row in others):
-                    raise JournalConflict("another execution journal action is unresolved")
+                for row in others:
+                    older = self._entry(row)
+                    if older.state in _UNRESOLVED and older.authorization.action_id != released:
+                        raise JournalConflict("another execution journal action is unresolved")
             _, at = self._verify_claim(entry, at)
 
         history = [[event.state, _wire_time(event.at), event.code] for event in entry.history]

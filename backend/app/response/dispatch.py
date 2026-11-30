@@ -39,6 +39,9 @@ class ResponseDispatchService(ResponseExecutionService):
         if type(self._signing_key) is not ActionSigningKey:
             raise SigningKeyError("Ed25519 signing key is required")
 
+    def _poll_device_busy(self, repo, identity, now):
+        return repo.device_has_unresolved_attempt(identity.device_id)
+
     def dispatch(self, identity: AttemptIdentity) -> bytes:
         """Return the exact v1 wire bytes only after their issuance commits."""
         _require_identity(identity)
@@ -65,7 +68,7 @@ class ResponseDispatchService(ResponseExecutionService):
             if after is not None and not after.created_at < after.cutoff <= now:
                 raise InvalidPollCursor("invalid poll cursor")
             cutoff = now if after is None else after.cutoff
-            if repo.device_has_unresolved_attempt(principal.device_id):
+            if self._poll_device_busy(repo, principal, now):
                 return None, None
             candidates = repo.queued_candidates(principal.device_id, cutoff, after, POLL_CANDIDATE_LIMIT)
         for row in candidates:
@@ -92,7 +95,7 @@ class ResponseDispatchService(ResponseExecutionService):
             # Device lock follows the action lock, as in the existing lifecycle.
             # Another poll can only check unresolved attempts once this one commits.
             now = self._eligibility(repo, action, identity, policy, exclusive_device=True)
-            if repo.device_has_unresolved_attempt(identity.device_id):
+            if self._poll_device_busy(repo, identity, now):
                 raise DeviceResponseBusy("device already has an unresolved execution attempt")
             attempt = self._reserve_attempt(repo, action, identity, now, POLL_LEASE)
             wire, checked, expiry = self._issue_locked(repo, action, attempt, now)

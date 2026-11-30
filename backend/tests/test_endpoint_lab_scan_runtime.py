@@ -1,10 +1,10 @@
 """Isolated signed lifecycle tests for the one-shot lab scan runtime."""
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -12,7 +12,7 @@ import pytest
 from app.endpoint_agent import client, lab_scan_runtime as lab, native_scan
 from app.endpoint_agent.config import AgentConfig, ConfigurationError
 from app.endpoint_agent.journal import JournalState, LocalObservation
-from app.endpoint_agent.transport import AgentReply, HttpsTransport, NetworkError, POLL, ProtocolError
+from app.endpoint_agent.transport import AgentReply, HEARTBEAT, HttpsTransport, NetworkError, POLL, ProtocolError
 from app.response.domain import ScanParameters
 from test_endpoint_agent import credential, profile, reply, run, setup, signing
 from test_endpoint_journal import Fixture
@@ -31,6 +31,7 @@ def scan(tmp_path, profile, signing, credential, monkeypatch):
 
     monkeypatch.setattr(client, "datetime", Clock)
     monkeypatch.setattr(native_scan, "_now", saved.clock)
+    monkeypatch.setattr(lab, "_now", saved.clock)
     monkeypatch.setattr(HttpsTransport, "__init__", lambda self, config:
                         object.__setattr__(self, "profile", config.connection_profile))
     native = Mock(return_value=SimpleNamespace(returncode=0))
@@ -108,6 +109,105 @@ def test_other_profile_is_rejected_without_claim_or_acknowledgement(scan):
     assert run(scan.runtime.run_once(scan.credential)) is lab.ScanStep.UNSUPPORTED
     assert scan.saved.journal.get(scan.saved.ids[0]) is None and len(scan.posts) == 1
     scan.native.assert_not_called()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_observed_scan_claims_once_before_calling_observer_and_reports_once(scan, monkeypatch, accepted):
+    action, attempt = scan.saved.ids
+    wire = offer(scan)
+    monkeypatch.setattr(lab, "PILOT_DEVICE", scan.saved.config.device_id)
+    monkeypatch.setattr(lab, "PILOT_CREDENTIAL", scan.credential.identifier)
+    ready = Mock()
+    monkeypatch.setattr(lab, "require_observer_ready", ready)
+    heartbeat = Mock()
+    heartbeat.heartbeat = AsyncMock(return_value=scan.saved.clock())
+    monkeypatch.setattr(lab, "AgentClient", Mock(return_value=heartbeat))
+    advertise = AsyncMock()
+    monkeypatch.setattr(lab.LabScanRuntime, "_advertise", advertise)
+    runtime = lab.LabScanRuntime(scan.saved.config, scan.saved.journal, scan.adapter,
+                                 observer_uid=1001, approved_action=action)
+
+    def observe(action_id, offered, *, observer_uid):
+        assert scan.saved.reopen().get(action).state is JournalState.EXECUTING
+        assert (action_id, offered, observer_uid) == (action, wire.body, 1001)
+        return b'{"synthetic_receipt":true}'
+
+    call_observer = Mock(side_effect=observe)
+    monkeypatch.setattr(lab, "request_receipt", call_observer)
+    scan.responses.extend([wire, reply(200, {"attempt_id": str(attempt), "state": "EXECUTING"}),
+                           reply(200, {"attempt_id": str(attempt), "state": "SUCCEEDED" if accepted else "EXECUTING",
+                                       "outcome_verified": accepted}), wire])
+    expected = lab.ScanStep.VERIFIED_REPORTED if accepted else lab.ScanStep.RECONCILIATION_REQUIRED
+    assert run(runtime.run_once(scan.credential)) is expected
+    assert run(runtime.run_once(scan.credential)) is lab.ScanStep.DUPLICATE
+    assert scan.saved.reopen().get(action).state is (JournalState.REPORTED if accepted else JournalState.OUTCOME_RECORDED)
+    assert scan.posts[2] == (f"{lab._ACTION_ROOT}{action}/result", {
+        "attempt_id": str(attempt), "outcome": "postcondition_verified", "observer_receipt": '{"synthetic_receipt":true}',
+    })
+    call_observer.assert_called_once()
+    assert ready.call_count == advertise.await_count == 2
+    assert heartbeat.heartbeat.await_count == 4
+    scan.native.assert_not_called()
+
+
+@pytest.mark.parametrize("poll_reply,cleanup_failed", [(422, False), (404, True)])
+def test_probe_logs_safe_stages_and_never_requests_authorization(scan, monkeypatch, caplog, poll_reply, cleanup_failed):
+    action, _ = scan.saved.ids
+    monkeypatch.setattr(lab, "PILOT_DEVICE", scan.saved.config.device_id)
+    monkeypatch.setattr(lab, "PILOT_CREDENTIAL", scan.credential.identifier)
+    ready = Mock(side_effect=lambda *_: scan.posts.append(("observer", {})))
+    monkeypatch.setattr(lab, "require_observer_ready", ready)
+    monkeypatch.setattr(HttpsTransport, "_send", lab.LabScanTransport._send)
+    runtime = lab.LabScanRuntime(scan.saved.config, scan.saved.journal, scan.adapter,
+                                 observer_uid=1001, approved_action=action)
+    heartbeat = reply(200, {"last_heartbeat_at": scan.saved.clock().isoformat(), "heartbeat_interval_seconds": 30})
+    scan.responses.extend([
+        heartbeat, heartbeat,
+        reply(poll_reply, {"detail": {"code": "invalid_request", "message": "Invalid response request"}}),
+        NetworkError("synthetic-sensitive-text") if cleanup_failed else heartbeat,
+    ])
+    result = run(runtime.run_once(scan.credential, probe=True))
+    expected = lab.ScanStep.RECONCILIATION_REQUIRED if cleanup_failed else lab.ScanStep.DELIVERY_PROBE_PASSED
+    assert result is expected
+    assert [path for path, _ in scan.posts] == ["observer", HEARTBEAT, HEARTBEAT, POLL, HEARTBEAT]
+    assert scan.posts[1][1]["reported_capabilities"] == scan.posts[4][1]["reported_capabilities"] == []
+    assert scan.posts[2][1]["reported_capabilities"] == ["scan_endpoint"]
+    assert scan.posts[3] == (POLL, {"cursor": ""})
+    assert scan.saved.journal.get(action) is None
+    assert "synthetic-sensitive-text" not in caplog.text and scan.credential.value not in caplog.text
+    if cleanup_failed:
+        assert "stage=poll_route_probe reason=protocol_rejected http_status=404" in caplog.text
+        assert "stage=capability_cleanup reason=https_failed http_status=None" in caplog.text
+    else:
+        assert "stage=poll_route_probe status=ok http_status=422" in caplog.text
+    scan.native.assert_not_called()
+
+
+def test_heartbeat_clock_discrepancy_stops_before_advertising_or_polling(scan, monkeypatch, caplog):
+    action, _ = scan.saved.ids
+    monkeypatch.setattr(lab, "PILOT_DEVICE", scan.saved.config.device_id)
+    monkeypatch.setattr(lab, "PILOT_CREDENTIAL", scan.credential.identifier)
+    monkeypatch.setattr(lab, "require_observer_ready", Mock())
+    monkeypatch.setattr(HttpsTransport, "_send", lab.LabScanTransport._send)
+    runtime = lab.LabScanRuntime(scan.saved.config, scan.saved.journal, scan.adapter,
+                                 observer_uid=1001, approved_action=action)
+    ahead = scan.saved.clock() + timedelta(seconds=3.937095)
+    scan.responses.append(reply(200, {"last_heartbeat_at": ahead.isoformat(), "heartbeat_interval_seconds": 30}))
+    assert run(runtime.run_once(scan.credential)) is lab.ScanStep.RECONCILIATION_REQUIRED
+    assert [path for path, _ in scan.posts] == [HEARTBEAT]
+    assert scan.posts[0][1]["reported_capabilities"] == []
+    assert scan.saved.journal.get(action) is None
+    assert "stage=clock_alignment reason=clock_not_aligned" in caplog.text
+    scan.native.assert_not_called()
+
+
+def test_clock_delays_cross_both_bounds_without_changing_wall_time(scan):
+    before = scan.saved.clock()
+    after = before + timedelta(milliseconds=400)
+    server = before + timedelta(milliseconds=250)
+    assert lab._clock_delays(before, server, after, 0.4) == pytest.approx((0.30, 0.20))
+    with pytest.raises(lab.PilotClockError):
+        lab._clock_delays(before, server, after, 0.02)
 
 
 def test_transport_rejects_non_lab_origin_and_noncanonical_routes(scan):
