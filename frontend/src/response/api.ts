@@ -1,5 +1,8 @@
 import {api, ApiError} from '../api/client';
-import type {ActionType, Attempt, CreateAction, Criticality, Decision, Device, ResponseAction, State} from './model';
+import type {
+  ActionType, Attempt, CreateAction, Criticality, Decision, Device, ResponseAction, State,
+  attemptStates, historicalConclusions, uncertaintyReasons,
+} from './model';
 
 export type EndpointTargets = {networks: string[]; domains: string[]};
 export type PolicySettings = {
@@ -41,12 +44,46 @@ export type AuditEvent = {
   previous_revision: number | null;
   created_at: string;
 };
+export type HistoricalOutcome = {
+  reviewer_user_id: string;
+  conclusion: keyof typeof historicalConclusions;
+  source: 'independently_verified';
+  source_id: string;
+  verifier_version: number;
+  policy_version: number;
+  observed_from: string;
+  observed_to: string;
+  verified_at: string;
+  decided_at: string;
+};
+export type ExecutionAttempt = {
+  attempt_id: string;
+  state: keyof typeof attemptStates;
+  uncertainty_reason: keyof typeof uncertaintyReasons | null;
+  created_at: string;
+  lease_expires_at: string;
+  dispatched_at: string | null;
+  authorization_expires_at: string | null;
+  acknowledged_at: string | null;
+  completed_at: string | null;
+  historical_adjudication: (HistoricalOutcome & {adjudication_id: string;
+    verified_dispute: (HistoricalOutcome & {dispute_id: string}) | null}) | null;
+};
+export type EvidenceReview = {
+  review_id: string;
+  reviewer_user_id: string;
+  reviewed_at: string;
+  disposition: 'recorded' | 'insufficient' | 'conflicting';
+  evidence_reference: string;
+  source: 'operator_reported';
+};
 type Page = {limit: number; offset: number};
 export type ActionFilters = {state?: State; device_id?: string; action_type?: ActionType};
 type AuditPage = {scope: AuditScope; items: AuditEvent[]};
 
 const base = '/response';
 const actionPath = (id: string) => base + '/actions/' + encodeURIComponent(id);
+const attemptsPath = (id: string) => actionPath(id) + '/attempts';
 
 function queryString(values: Record<string, string | number | undefined>) {
   return '?' + new URLSearchParams(Object.entries(values)
@@ -58,6 +95,10 @@ export const responseApi = {
   actions: (params: Page & ActionFilters, signal?: AbortSignal) =>
     api<ResponseAction[]>(base + '/actions' + queryString(params), {signal}),
   action: (id: string, signal?: AbortSignal) => api<ResponseAction>(actionPath(id), {signal}),
+  attempts: (id: string, page: Page, signal?: AbortSignal) => api<ExecutionAttempt[]>(
+    attemptsPath(id) + queryString({...page, include_adjudication: 'true'}), {signal}),
+  evidenceReviews: (id: string, attemptId: string, page: Page, signal?: AbortSignal) => api<EvidenceReview[]>(
+    attemptsPath(id) + '/' + encodeURIComponent(attemptId) + '/reviews' + queryString(page), {signal}),
   create: ({key, serialized}: Attempt) => api<ResponseAction>(base + '/actions', {
     method: 'POST', headers: {'Idempotency-Key': key}, body: serialized,
   }),
@@ -66,7 +107,7 @@ export const responseApi = {
   policy: (signal?: AbortSignal) => api<Policy>(base + '/policies', {signal}),
   replacePolicy: (expected_revision: number, reason: string, settings: PolicySettings) =>
     api<Policy>(base + '/policies', {method: 'PATCH', body: JSON.stringify({expected_revision, reason, settings})}),
-  audit: (params: Page & {scope: AuditScope; action_id?: string}, signal?: AbortSignal) =>
+  audit: (params: Page & {scope: AuditScope; action_id?: string; attempt_id?: string}, signal?: AbortSignal) =>
     api<AuditPage>(base + '/audit' + queryString(params), {signal}),
   devices: (params: Page & {status?: string}, signal?: AbortSignal) =>
     api<Device[]>('/devices' + queryString(params), {signal}),

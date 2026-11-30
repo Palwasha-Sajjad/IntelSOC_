@@ -18,6 +18,18 @@ export type ActionType = keyof typeof actionNames;
 export type State = keyof typeof states;
 export type Criticality = 'low' | 'medium' | 'high';
 export type Decision = 'approve' | 'reject' | 'cancel';
+export const attemptStates = {
+  RESERVED: 'Reserved', ABANDONED: 'Abandoned before dispatch', DISPATCHED: 'Dispatched',
+  EXECUTING: 'Executing', SUCCEEDED: 'Verified success', FAILED: 'Verified failure',
+  NO_OP: 'Verified no action needed', UNKNOWN: 'Outcome unknown',
+} as const;
+export const historicalConclusions = {
+  postcondition_verified: 'Postcondition verified', already_satisfied: 'Already satisfied',
+  execution_failed: 'Execution failed',
+} as const;
+export const uncertaintyReasons = {
+  inconclusive: 'Evidence was inconclusive', lease_expired: 'Execution lease expired without a verified outcome',
+} as const;
 export interface ResponseAction {
   action_id: string;
   device_id: string;

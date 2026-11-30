@@ -17,6 +17,7 @@ import type {ResponseSession} from './session';
 import {Feedback, Modal, Pager, Refresh} from './ResponseUI';
 import {ResponseRequest} from './ResponseRequest';
 import {ResponsePolicy} from './ResponsePolicy';
+import {ExecutionHistory} from './ExecutionHistory';
 import './response.css';
 
 const decisionNames = {approve: 'Approve', reject: 'Reject', cancel: 'Cancel request'};
@@ -97,8 +98,9 @@ function ActionDetail({user, session, id, close}: {user: User; session: Response
           incident_id: action.incident_id,
           parameters: action.parameters,
         }}/>
-        {action.execution_state === 'APPROVED' && <p className="muted">Authorization is recorded. Endpoint execution is unavailable.</p>}
+        {action.execution_state === 'APPROVED' && <p className="muted">Authorization recorded. Waiting for queueing.</p>}
         {advisory && <p className="muted">Delegated review is subject to server verification of policy, endpoint criticality and evidence.</p>}
+        {user.role === 'administrator' && <ExecutionHistory session={session} actionId={id}/>}
       </>}
     </Feedback>
     {notice && <p className="notice" role="status">{notice}</p>}
@@ -226,7 +228,7 @@ export function ResponseCenter({user, session}: {user: User; session: ResponseSe
 
   return <div className="response-center">
     <div className="page-heading">
-      <div><h1>Response Center</h1><p className="muted">Review and authorize response requests. Endpoint execution is unavailable.</p></div>
+      <div><h1>Response Center</h1><p className="muted">Request, authorize and track endpoint response actions.</p></div>
       <button className="primary" onClick={() => setRequestOpen(true)}><Plus size={16}/>
         {submission?.phase === 'pending' || (submission?.phase === 'failed' && submission.uncertain)
           ? 'Resume request' : 'New request'}
