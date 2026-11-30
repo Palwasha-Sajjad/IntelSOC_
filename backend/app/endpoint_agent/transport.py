@@ -73,7 +73,12 @@ class HttpsTransport:
             raise PollingDisabled("production response polling is disabled")
         if path not in {ENROLL, HEARTBEAT}:
             raise ProtocolError("unsupported response agent operation")
-        if type(body) is not bytes or not 0 < len(body) <= MAX_REQUEST_BYTES or response_limit != MAX_METADATA_BYTES:
+        if response_limit != MAX_METADATA_BYTES:
+            raise ProtocolError("invalid response agent request limits")
+        return await self._send(path, body, bearer=bearer, response_limit=response_limit)
+
+    async def _send(self, path: str, body: bytes, *, bearer: str | None, response_limit: int) -> AgentReply:
+        if type(body) is not bytes or not 0 < len(body) <= MAX_REQUEST_BYTES:
             raise ProtocolError("invalid response agent request limits")
         if (path == ENROLL) != (bearer is None):
             raise ProtocolError("invalid response agent authentication")
