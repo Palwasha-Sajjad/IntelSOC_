@@ -283,13 +283,13 @@ class ExecutionJournal:
 
     @classmethod
     def reopen(cls, path, config: AgentConfig, credentials: SecureCredentialStore, *, expected_instance_id: UUID,
-               clock=_now, scan_release: bytes | None = None, timing=None):
+               clock=_now, scan_release: bytes | None = None, timing=None, inspect_only=False):
         journal = cls(path, config, credentials, expected_instance_id, clock, scan_release=scan_release, timing=timing)
         try:
             journal._file_identity = _check_file(journal._path)
         except (OSError, ValueError, OverflowError):
             raise JournalError("execution journal missing or unsafe") from None
-        with journal._transaction() as db:
+        with journal._transaction(read_only=inspect_only) as db:
             if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 raise JournalError("execution journal integrity check failed")
             for row in db.execute("SELECT * FROM receipts"):
@@ -297,21 +297,25 @@ class ExecutionJournal:
         return journal
 
     @contextmanager
-    def _transaction(self, *, initializing=False):
+    def _transaction(self, *, initializing=False, read_only=False):
         try:
             _journal_path(self._path)
-            _sidecars(self._path, initializing=False)
+            _sidecars(self._path, initializing=read_only)
             if _check_file(self._path) != self._file_identity:
                 raise JournalError("execution journal file changed")
-            db = sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=_BUSY_MS / 1000,
+            mode = "ro" if read_only else "rw"
+            db = sqlite3.connect(self._path.as_uri() + f"?mode={mode}", uri=True, timeout=_BUSY_MS / 1000,
                                  isolation_level=None)
             try:
                 db.execute("PRAGMA trusted_schema = OFF")
-                db.execute("PRAGMA synchronous = FULL")
                 db.execute("PRAGMA temp_store = MEMORY")
+                if read_only:
+                    db.execute("PRAGMA query_only = ON")
+                else:
+                    db.execute("PRAGMA synchronous = FULL")
                 if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                     raise JournalError("unsupported execution journal mode")
-                db.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
                 if _check_file(self._path) != self._file_identity:
                     raise JournalError("execution journal file changed")
                 if not initializing:
@@ -414,6 +418,13 @@ class ExecutionJournal:
     def mark_reported(self, action_id: UUID, attempt_id: UUID) -> bool:
         """Persist a future observation-delivery marker. Unverified effects remain unresolved."""
         return self._change(action_id, attempt_id, _STATE.REPORTED) is not None
+
+    def has_unresolved_work(self) -> bool:
+        """Report the local barrier without transitioning any attempt."""
+        placeholders = ",".join("?" for _ in _UNRESOLVED)
+        with self._transaction(read_only=True) as db:
+            return db.execute(f"SELECT 1 FROM receipts WHERE state IN ({placeholders}) LIMIT 1",
+                              _UNRESOLVED).fetchone() is not None
 
     def _change(self, action_id, attempt_id, state, code=None, *, expected_digest=None) -> JournalEntry | None:
         with self._transaction() as db:

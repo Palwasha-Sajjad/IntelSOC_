@@ -109,7 +109,34 @@ credential.
   provisions a journal directory, apply the same `0700`/`0600` rules to it and
   its files, independently of the heartbeat unit.
 
+## Managed server reconciliation pilot
+
+`intelsoc-response-worker.service` supervises the existing backend worker
+under a dedicated `intelsoc-response-worker` identity. It queues authorized
+records and reconciles expired leases through the existing service. The unit
+does not open an endpoint listener or load a signing key. It restarts after
+unexpected failures and leaves configuration failures stopped for operator
+review. Its restart behavior does not reissue an expired authorization.
+
+Stage the backend application and `launch-worker.py` in the same protected
+release directory, with the backend's existing dependency environment.
+Provision the explicit database connection settings required by the [worker
+configuration](../../docs/RESPONSE_WORKER.md) in the administrator-owned
+environment file. Use a separate disposable database for initial service
+acceptance and verify start, stop, restart and expired-lease behavior before
+using a managed worker on a live response database.
+
 ## Production clock-health requirements
+
+The isolated launchers also accept `--execution-preflight`. Run it as the
+existing service identity with `INTELSOC_RESPONSE_JOURNAL_PATH` and
+`INTELSOC_RESPONSE_JOURNAL_INSTANCE` set to the protected, previously
+provisioned journal and its UUID. It inspects the journal without opening it
+for writes or attempting SQLite recovery, and checks for unresolved work
+before sending an authenticated timing heartbeat with empty capabilities.
+It prints a fixed status, timing health and, when available, the uncertainty
+in milliseconds. Exit code 0 means these checks passed. Observer availability,
+native privileges and managed execution readiness require separate checks.
 
 Automatic clock-health monitoring and policy-compliant synchronization are
 required before enabling response execution in production. Windows Time on

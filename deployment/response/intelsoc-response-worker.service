@@ -1,0 +1,28 @@
+[Unit]
+Description=IntelSOC response queue and lease reconciler
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60s
+StartLimitBurst=4
+
+[Service]
+Type=exec
+User=intelsoc-response-worker
+Group=intelsoc-response-worker
+WorkingDirectory=/opt/intelsoc-response-worker
+EnvironmentFile=/etc/intelsoc-response/worker.conf
+ExecStart=/opt/intelsoc-response-worker/venv/bin/python -I -B /opt/intelsoc-response-worker/launch-worker.py
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5s
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Start explicitly against a verified isolated database. No install target.

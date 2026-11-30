@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+from dataclasses import asdict
 from getpass import GetPassWarning, getpass
+import json
 import logging
 import os
 import signal
@@ -10,7 +12,7 @@ import sys
 import warnings
 
 from .client import AgentClient, EnrollmentUncertain
-from .config import AgentConfig, AgentError, ConfigurationError, _local_ca_path
+from .config import AgentConfig, AgentError, ConfigurationError, _local_ca_path, detect_platform
 from .runtime import AgentRuntime
 from .storage import open_credential_store
 from .transport import HttpsTransport
@@ -79,6 +81,7 @@ def main(args=None) -> int:
     modes.add_argument("--heartbeat", action="store_true", help="send provisioned heartbeats")
     modes.add_argument("--enroll", action="store_true", help="perform one enrollment using hidden input")
     modes.add_argument("--windows-service", action="store_true", help="run heartbeat under Windows Service Control Manager")
+    modes.add_argument("--execution-preflight", action="store_true", help="check enrolled identity, journal and authenticated timing")
     selected = parser.parse_args(args)
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -90,9 +93,28 @@ def main(args=None) -> int:
             return run_windows_service(_windows_heartbeat_runtime)
         config = _configuration(os.environ)
         client = AgentClient(config, HttpsTransport(config))
-        if not (selected.heartbeat or selected.enroll):
+        if not (selected.heartbeat or selected.enroll or selected.execution_preflight):
             log.info("Response agent configuration valid. Polling and native execution disabled.")
             return 0
+        if selected.execution_preflight:
+            from app.response.action_protocol import _parse_uuid
+            from .preflight import PreflightStatus, execution_preflight
+
+            if detect_platform() == "windows":
+                from .windows_service import _validate_identity
+
+                _validate_identity()
+            elif os.geteuid() == 0:
+                raise ConfigurationError("execution preflight requires an unprivileged service identity")
+            try:
+                path = os.environ["INTELSOC_RESPONSE_JOURNAL_PATH"]
+                instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
+            except (KeyError, ValueError):
+                raise ConfigurationError("invalid execution preflight journal configuration") from None
+            store, credential = _load_credential(config)
+            result = asyncio.run(execution_preflight(client, store, credential, path, instance))
+            print(json.dumps(asdict(result)))
+            return 0 if result.status is PreflightStatus.CHECKS_PASSED else 2
         store, credential = _load_credential(config)
         if selected.heartbeat:
             asyncio.run(_run(_heartbeat_runtime(client, credential)))
