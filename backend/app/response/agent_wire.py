@@ -2,12 +2,33 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 import re
 from uuid import UUID
 
 
 POLL_CURSOR_LENGTH = 102
 POLL_CURSOR_HEADER = "X-IntelSOC-Poll-Cursor"
+TIMING_NONCE_HEADER = "X-IntelSOC-Timing-Nonce-V1"
+TIMING_TIME_HEADER = "X-IntelSOC-Timing-Server-Time-V1"
+TIMING_HEALTH_HEADER = "X-IntelSOC-Timing-Health-V1"
+_TIMING_NONCE = re.compile(r"[0-9a-f]{32}")
+
+
+class TimingHealth(StrEnum):
+    NOT_SAMPLED = "not_sampled"
+    READY = "ready"
+    UNAVAILABLE = "unavailable"
+    INVALID_RESPONSE = "invalid_response"
+    LATENCY = "excessive_latency"
+    STALE = "stale"
+    SUSPEND = "suspend"
+    CLOCK_STEP = "clock_discontinuity"
+    SERVER_CLOCK_STEP = "server_clock_discontinuity"
+
+
+def valid_timing_nonce(value: object) -> bool:
+    return type(value) is str and _TIMING_NONCE.fullmatch(value) is not None
 
 
 CREDENTIAL_PREFIX = "isra1"

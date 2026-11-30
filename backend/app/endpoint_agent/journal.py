@@ -24,6 +24,7 @@ from .config import (
     AgentConfig, AgentCredential, AgentError, SecureCredentialStore, _ca_path_info, _local_ca_path,
     _windows_drive_type, detect_platform, validate_action_platform,
 )
+from .timing import TimeBounds
 
 
 _BUSY_MS = 250
@@ -229,7 +230,7 @@ def _read_entry(row) -> JournalEntry:
 class ExecutionJournal:
     """Explicitly initialize or reopen a pinned journal using a current credential store."""
 
-    def __init__(self, path, config, credentials, instance_id, clock, *, scan_release=None):
+    def __init__(self, path, config, credentials, instance_id, clock, *, scan_release=None, timing=None):
         if type(config) is not AgentConfig or not callable(clock) or not callable(getattr(credentials, "load", None)):
             raise JournalError("invalid execution journal configuration")
         try:
@@ -240,6 +241,9 @@ class ExecutionJournal:
         self._config = config
         self._credentials: SecureCredentialStore = credentials
         self._clock = clock
+        if timing is not None and (not callable(timing) or scan_release is not None):
+            raise JournalError("invalid authenticated journal timing configuration")
+        self._timing = timing
         if scan_release is not None and (type(scan_release) is not bytes or not 0 < len(scan_release) <= 2048):
             raise JournalError("invalid signed scan release")
         self._scan_release = scan_release
@@ -279,8 +283,8 @@ class ExecutionJournal:
 
     @classmethod
     def reopen(cls, path, config: AgentConfig, credentials: SecureCredentialStore, *, expected_instance_id: UUID,
-               clock=_now, scan_release: bytes | None = None):
-        journal = cls(path, config, credentials, expected_instance_id, clock, scan_release=scan_release)
+               clock=_now, scan_release: bytes | None = None, timing=None):
+        journal = cls(path, config, credentials, expected_instance_id, clock, scan_release=scan_release, timing=timing)
         try:
             journal._file_identity = _check_file(journal._path)
         except (OSError, ValueError, OverflowError):
@@ -357,6 +361,7 @@ class ExecutionJournal:
                 validate_action_platform(verified.action, detect_platform())
             except (ActionAuthorizationError, ValueError):
                 raise JournalAuthorizationError("invalid execution journal authorization") from None
+            self._require_authenticated_window(verified)
             at = self._checked_now()
             if not checked_at <= at < verified.expires_at:
                 raise JournalAuthorizationError("execution journal authorization expired or clock moved")
@@ -442,9 +447,24 @@ class ExecutionJournal:
 
     def _checked_now(self):
         try:
+            if self._timing is not None:
+                return self._authenticated_bounds().latest
             return _parse_time(_wire_time(self._clock()))
         except (ValueError, TypeError, OverflowError, AttributeError):
             raise JournalError("invalid execution journal clock") from None
+
+    def _authenticated_bounds(self) -> TimeBounds:
+        bounds = self._timing()
+        if (type(bounds) is not TimeBounds or bounds.earliest.utcoffset() is None
+                or bounds.latest.utcoffset() is None or bounds.earliest > bounds.latest):
+            raise JournalAuthorizationError("authenticated execution timing is unavailable")
+        return bounds
+
+    def _require_authenticated_window(self, authorization) -> None:
+        if self._timing is not None and not self._authenticated_bounds().fits_window(
+            authorization.issued_at, authorization.expires_at,
+        ):
+            raise JournalAuthorizationError("authenticated execution window is unproven")
 
     def _verify_claim(self, entry: JournalEntry, previous: datetime) -> tuple[VerifiedActionAuthorization, datetime]:
         credential = self._current_credential()
@@ -459,9 +479,11 @@ class ExecutionJournal:
             raise JournalConflict("execution journal authorization is no longer eligible") from None
         if checked < previous or verified != entry.authorization:
             raise JournalConflict("execution journal authorization is no longer eligible")
+        self._require_authenticated_window(verified)
         return verified, checked
 
     def _check_claim_boundary(self, authorization: VerifiedActionAuthorization, previous: datetime) -> None:
+        self._require_authenticated_window(authorization)
         credential = self._current_credential()
         trusted = self._config.trusted_keys
         if (not previous <= self._checked_now() < authorization.expires_at

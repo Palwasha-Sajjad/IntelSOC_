@@ -181,6 +181,11 @@ class ResponseAgentService:
             return principal
 
     def heartbeat(self, principal: AgentPrincipal, report: HeartbeatReport) -> datetime:
+        recorded, _ = self.heartbeat_with_time(principal, report)
+        return recorded
+
+    def heartbeat_with_time(self, principal: AgentPrincipal, report: HeartbeatReport) -> tuple[datetime, datetime]:
+        """Return the persisted heartbeat and the fresh database sample for this request."""
         if type(principal) is not AgentPrincipal or not principal.is_authenticated():
             raise AgentAuthenticationFailed
         with self._transaction() as (_, repo):
@@ -193,7 +198,8 @@ class ResponseAgentService:
                 raise AgentAuthenticationFailed
             if report.platform != device.platform:
                 raise ValueError("reported platform does not match registered device")
-            return repo.record_heartbeat(principal.device_id, principal.credential_id, report, repo.now())
+            sampled = repo.now()
+            return repo.record_heartbeat(principal.device_id, principal.credential_id, report, sampled), sampled
 
     def history(self, device: UUID, principal: OperatorPrincipal, *, limit: int, offset: int):
         _page(limit, offset)

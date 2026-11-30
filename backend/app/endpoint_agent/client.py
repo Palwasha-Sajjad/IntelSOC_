@@ -11,7 +11,10 @@ from app.response.action_protocol import (
     _canonical_json, _reject_number, _unique_object, verify_action_envelope,
 )
 from app.response.agent_state import HEARTBEAT_INTERVAL, HeartbeatReport
-from app.response.agent_wire import ENROLLMENT_PREFIX, POLL_CURSOR_HEADER, agent_uuid, parse_poll_cursor
+from app.response.agent_wire import (
+    ENROLLMENT_PREFIX, POLL_CURSOR_HEADER, TIMING_NONCE_HEADER, TIMING_TIME_HEADER, TimingHealth, agent_uuid,
+    parse_poll_cursor,
+)
 from .config import (
     AgentConfig, AgentCredential, AgentError, ConfigurationError, SecureCredentialStore,
     detect_platform, secret_identifier, validate_action_platform,
@@ -20,6 +23,7 @@ from .transport import (
     ENROLL, HEARTBEAT, MAX_METADATA_BYTES, MAX_REQUEST_BYTES, POLL, AgentReply, AgentTransport,
     HttpsTransport, ProtocolError,
 )
+from .timing import TimingChallenge, TimingTracker
 
 
 class CredentialRejected(AgentError):
@@ -128,7 +132,8 @@ class AgentClient:
                 or isinstance(transport, HttpsTransport) and transport.profile != self._profile):
             raise ConfigurationError("response agent connection profile mismatch")
 
-    async def _post(self, path, body, *, credential=None, response_limit=MAX_METADATA_BYTES):
+    async def _post(self, path, body, *, credential=None, response_limit=MAX_METADATA_BYTES,
+                    timing: TimingChallenge | None = None):
         transport = self._transport
         self._require_binding(transport)
         if credential is not None and type(credential) is not AgentCredential:
@@ -136,9 +141,17 @@ class AgentClient:
         request = _canonical_json(body)
         if len(request) > MAX_REQUEST_BYTES:
             raise ProtocolError("response agent request is too large")
-        response = await transport.post(
-            path, request, bearer=None if credential is None else credential.value, response_limit=response_limit,
-        )
+        if timing is None:
+            response = await transport.post(
+                path, request, bearer=None if credential is None else credential.value, response_limit=response_limit,
+            )
+        else:
+            if path != HEARTBEAT or credential is None or response_limit != MAX_METADATA_BYTES:
+                raise ProtocolError("invalid response timing operation")
+            timed_post = getattr(transport, "timed_heartbeat", None)
+            if not callable(timed_post):
+                raise ConfigurationError("response agent timing transport unavailable")
+            response = await timed_post(request, bearer=credential.value, nonce=timing.nonce, health=timing.health)
         if type(response) is not AgentReply or type(response.status) is not int or not 100 <= response.status <= 599:
             raise ProtocolError("invalid response agent response")
         if response.status in (401, 403):
@@ -184,25 +197,37 @@ class AgentClient:
         except Exception:
             raise EnrollmentUncertain("enrollment did not complete locally; administrator reconciliation is required") from None
 
-    async def heartbeat(self, credential: AgentCredential) -> datetime:
+    async def heartbeat(self, credential: AgentCredential, *, timing: TimingTracker | None = None) -> datetime:
         if type(credential) is not AgentCredential:
             raise ConfigurationError("validated response agent credential is required")
         report = HeartbeatReport(
             agent_version=self.config.agent_version, protocol_version=self.config.protocol_version,
             platform=self._platform, reported_capabilities=(),
         )
-        response = await self._post(HEARTBEAT, report.model_dump(mode="json"), credential=credential)
-        if response.status != 200:
-            raise ProtocolError("unexpected heartbeat response")
-        data = _json_response(response)
+        challenge = timing.begin(credential.identifier) if timing is not None else None
         try:
-            if (data.keys() != {"last_heartbeat_at", "heartbeat_interval_seconds"}
-                    or type(data["heartbeat_interval_seconds"]) is not int
-                    or data["heartbeat_interval_seconds"] != HEARTBEAT_INTERVAL):
-                raise ValueError
-            return _timestamp(data["last_heartbeat_at"])
-        except (ValueError, OverflowError):
-            raise ProtocolError("invalid heartbeat response") from None
+            response = await self._post(HEARTBEAT, report.model_dump(mode="json"), credential=credential, timing=challenge)
+            if response.status != 200:
+                raise ProtocolError("unexpected heartbeat response")
+            data = _json_response(response)
+            try:
+                if (data.keys() != {"last_heartbeat_at", "heartbeat_interval_seconds"}
+                        or type(data["heartbeat_interval_seconds"]) is not int
+                        or data["heartbeat_interval_seconds"] != HEARTBEAT_INTERVAL):
+                    raise ValueError
+                accepted = _timestamp(data["last_heartbeat_at"])
+            except (ValueError, OverflowError):
+                raise ProtocolError("invalid heartbeat response") from None
+        except BaseException:
+            if challenge is not None:
+                timing.fail(challenge)
+            raise
+        if challenge is not None:
+            try:
+                timing.receive(challenge, response.header(TIMING_NONCE_HEADER), response.header(TIMING_TIME_HEADER))
+            except ProtocolError:
+                timing.fail(challenge, TimingHealth.INVALID_RESPONSE)
+        return accepted
 
     async def poll(self, credential: AgentCredential, *, now: datetime | None = None) -> VerifiedActionAuthorization | None:
         """Return the verified action for existing synthetic poll callers."""

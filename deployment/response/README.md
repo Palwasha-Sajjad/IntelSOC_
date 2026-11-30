@@ -109,6 +109,79 @@ credential.
   provisions a journal directory, apply the same `0700`/`0600` rules to it and
   its files, independently of the heartbeat unit.
 
+## Production clock-health requirements
+
+Automatic clock-health monitoring and policy-compliant synchronization are
+required before enabling response execution in production. Windows Time on
+Windows and the managed time service on Linux must use organization-approved
+time sources. The backend and its database hosts are subject to the same time
+policy. Time synchronization is managed by the deployment or operating system
+and requires no clock-setting privilege for the response agent.
+
+Monitor synchronization status, source, age of the last successful sync,
+clock steps, and authenticated endpoint-to-backend timing bounds. Alert when
+timing is stale or outside the execution gate. Keep ordinary heartbeats
+available for diagnosis while blocking native capability advertisement and new
+dispatch on timing uncertainty. Preserve existing attempts and journal records
+for reconciliation. Recovery requires fresh authenticated measurements that
+pass the existing gate. Never extend signed command validity or leases to
+compensate for clock health.
+
+Production acceptance requires inducing a clock offset, a clock step, loss of
+the approved time source, and high transport latency on disposable hosts.
+Verify that each unsafe condition blocks execution, generates an actionable
+health signal, and recovers after stable synchronization.
+
+### Authenticated timing rollout
+
+Set `INTELSOC_RESPONSE_TIMING_HEALTH=1` on a test cohort to enable advisory
+timing on ordinary heartbeats. Updated gateways must preserve the optional V1
+timing nonce, server-time and health headers on the existing heartbeat route.
+Requests retain their existing authentication and rate limits. Older gateways
+or backends that omit the timing reply leave the agent's timing unavailable but
+still allow its ordinary heartbeat. No API operation or stored enrollment data
+changes.
+
+The endpoint logs the timing state and uncertainty width. The authenticated
+server heartbeat log associates the endpoint's previous timing state with its
+device ID. Treat it as endpoint-reported health and mark reports missing or
+stale when they stop arriving. The nonce is excluded from both logs. A timing
+anchor stays in memory for at most 90 seconds. Replies taking more than two
+seconds are rejected and clock discontinuities invalidate an anchor. Windows
+uses biased and unbiased interrupt-time counters, and Linux uses boot and
+active monotonic counters. Clock comparisons detect suspend and clock steps
+above the sampling thresholds. Every process restart starts without an anchor.
+
+### Coordinated Windows Defender timing pilot
+
+The legacy clock gate and Linux receipts retain their existing behavior. For
+one scoped Windows lab action, the backend can opt into
+`authenticated_defender_timing=True` and both installed pilot roles must use
+`--authenticated-timing`. The new mode requires an authenticated timing
+heartbeat before polling and binds the same timing tracker to the durable
+journal. The entire time interval must fit the original signed window at
+receipt and at the claim checks, including after the claim commits.
+
+The observer issues a one-use nonce over the SID-restricted pipe. The server
+signs an acknowledgement for that nonce with the same trusted key as the
+action, using a separate signature domain. The proof binds the action, attempt,
+device, credential, envelope digest and original expiry. The observer measures
+its own exchange, checks the proof before claiming, and bounds the scan by the
+existing acknowledgement and authorization window. The versioned receipt
+preserves Defender event correlation and the fixture hash. The backend checks
+the observer signature and acknowledgement, then uses database time for the
+evidence check and caps finalization at the original expiry, even if a lease
+lasts longer. The new verifier requires the entire observed interval to be
+within the existing freshness budget. An uncertain or late scan remains for
+reconciliation.
+
+Use `timing-check` under the existing Windows agent account before creating a
+fresh approval request. This sends an ordinary authenticated heartbeat with
+timing headers and never polls or scans. Keep the timed backend and both
+endpoint roles paired when enabling execution. Before broad rollout, verify
+physical suspend, time-source failure, database failover and late or conflicting
+native evidence on the supported platforms.
+
 ## Disposable-host acceptance checklist
 
 1. Validate the bundle and pinned TLS/signing configuration before enrollment.

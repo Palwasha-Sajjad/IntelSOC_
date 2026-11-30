@@ -11,6 +11,7 @@ from app.api.routes import response_agents
 from app.api.routes.auth import SESSION_COOKIE
 from app.response.agent_service import AgentAuthenticationFailed, AgentPrincipal
 from app.response.agent_state import HeartbeatReport, availability
+from app.response.agent_wire import TIMING_HEALTH_HEADER, TIMING_NONCE_HEADER, TIMING_TIME_HEADER
 from app.response.persistence import RegisteredDevice
 from app.services import auth_rate_limit_service as quotas
 
@@ -69,6 +70,48 @@ def test_first_and_repeated_heartbeat_use_database_time_and_current_principal(ap
         assert report.reported_capabilities == capabilities
         assert agent.credential not in repr(invocation)
     agent.repo.agent_audit.assert_not_called()
+
+
+def test_authenticated_timing_echoes_nonce_and_separate_database_sample(api, agent, heartbeat_setup, caplog):
+    nonce = "4" * 32
+    agent.repo.record_heartbeat.return_value = NOW - timedelta(seconds=1)
+    with caplog.at_level("INFO", logger=response_agents.__name__):
+        result = api.post(HEARTBEAT, headers={**headers(agent), TIMING_NONCE_HEADER: nonce,
+                                             TIMING_HEALTH_HEADER: "stale"}, json=BODY)
+    assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+    assert result.headers[TIMING_NONCE_HEADER] == nonce
+    assert result.headers[TIMING_TIME_HEADER] == NOW.isoformat(timespec="microseconds")
+    assert result.json() == {"heartbeat_interval_seconds": 30,
+                             "last_heartbeat_at": (NOW - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")}
+    agent.repo.now.assert_called_once()
+    assert f"device_id={agent.device} endpoint_status=stale" in caplog.text
+    assert nonce not in caplog.text and agent.credential not in caplog.text
+
+
+def test_unavailable_timing_preserves_heartbeat_and_never_echoes_old_database_time(api, agent, heartbeat_setup):
+    agent.repo.record_heartbeat.return_value = NOW + timedelta(seconds=1)
+    response = api.post(HEARTBEAT, headers={**headers(agent), TIMING_NONCE_HEADER: "2" * 32}, json=BODY)
+    assert response.status_code == 200
+    assert TIMING_NONCE_HEADER not in response.headers and TIMING_TIME_HEADER not in response.headers
+
+
+@pytest.mark.parametrize("extra", [
+    [(TIMING_NONCE_HEADER, "a" * 31)],
+    [(TIMING_NONCE_HEADER, "a" * 32), (TIMING_NONCE_HEADER, "a" * 32)],
+    [(TIMING_HEALTH_HEADER, "ready")],
+    [(TIMING_NONCE_HEADER, "c" * 32), (TIMING_HEALTH_HEADER, "arbitrary data")],
+])
+def test_invalid_optional_timing_headers_cannot_write_heartbeat(api, agent, heartbeat_setup, extra):
+    response = api.post(HEARTBEAT, headers=list(headers(agent).items()) + extra, json=BODY)
+    assert response.status_code == 422
+    assert TIMING_TIME_HEADER not in response.headers and TIMING_NONCE_HEADER not in response.headers
+    agent.repo.record_heartbeat.assert_not_called()
+
+
+def test_timing_does_not_bypass_heartbeat_authentication(api, agent, heartbeat_setup):
+    response = api.post(HEARTBEAT, headers={TIMING_NONCE_HEADER: "a" * 32}, json=BODY)
+    assert response.status_code == 401 and TIMING_TIME_HEADER not in response.headers
+    agent.repo.record_heartbeat.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["missing", "invalid", "revoked", "superseded", "inactive", "telemetry", "operator", "duplicate"])

@@ -1,23 +1,28 @@
 """Explicit one-shot scan runtime for the isolated heartbeat lab."""
 
 from asyncio import Lock, sleep
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from hashlib import sha256
 import logging
+import json
 from time import monotonic
 from uuid import UUID
 
-from app.response.action_protocol import MAX_ENVELOPE_BYTES, ActionAuthorizationError
+from app.response.action_protocol import MAX_ENVELOPE_BYTES, ActionAuthorizationError, _parse_time
 from app.response.agent_wire import agent_uuid
 from app.response.agent_state import HeartbeatReport
+from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
+from app.response.defender_timing import TIMED_ACK_HEADER, parse_signed_acknowledgement
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
 
 from .client import AgentClient, CredentialRejected, RateLimited, ReconciliationRequired, RetryLater, _json_response, _timestamp
 from .config import AgentConfig, AgentCredential, AgentError, ConfigurationError
 from .journal import ExecutionJournal, JournalError, JournalState, LocalObservation
+from .lab_defender_pipe import DefenderObserverPipe, DefenderPipeError
 from .lab_scan_observer import ObserverReadinessError, PILOT_CREDENTIAL, PILOT_DEVICE, request_receipt, require_observer_ready
-from .native_scan import NativeScanAdapter, ScanUnavailable, _is_pilot_scan, run_journal_scan
+from .native_scan import DefenderScan, NativeScanAdapter, ScanUnavailable, _is_pilot_scan, run_journal_scan
+from .timing import TimingTracker
 from .transport import AGENT_ROOT, HEARTBEAT, MAX_METADATA_BYTES, POLL, AgentReply, HttpsTransport, NetworkError, ProtocolError
 
 
@@ -69,7 +74,7 @@ def _clock_delays(before: datetime, server: datetime, after: datetime, elapsed: 
 
 
 def _failure_code(error: Exception) -> str:
-    if isinstance(error, ObserverReadinessError):
+    if isinstance(error, (ObserverReadinessError, DefenderPipeError)):
         return error.code
     for cls, code in (
         (PilotClockError, "clock_not_aligned"),
@@ -138,10 +143,15 @@ class LabScanClient(AgentClient):
         }:
             raise ProtocolError("pilot poll route probe did not return its expected validation rejection")
 
-    async def acknowledge_scan(self, action: UUID, attempt: UUID, credential: AgentCredential) -> None:
-        reply = await self._post(f"{_ACTION_ROOT}{action}/ack", {"attempt_id": str(attempt)}, credential=credential)
+    async def acknowledge_scan(self, action: UUID, attempt: UUID, credential: AgentCredential, *, timing_nonce=None):
+        body = {"attempt_id": str(attempt)}
+        if timing_nonce is not None:
+            body["observer_timing_nonce"] = timing_nonce
+        reply = await self._post(f"{_ACTION_ROOT}{action}/ack", body, credential=credential)
         if reply.status != 200 or _json_response(reply) != {"attempt_id": str(attempt), "state": "EXECUTING"}:
             raise ProtocolError("lab scan acknowledgement does not match the attempt")
+        if timing_nonce is not None:
+            return reply.header(TIMED_ACK_HEADER)
 
     async def report_inconclusive(self, action: UUID, attempt: UUID, credential: AgentCredential) -> None:
         reply = await self._post(f"{_ACTION_ROOT}{action}/result",
@@ -168,18 +178,35 @@ class LabScanRuntime:
     """Process at most one manual scan delivery per explicit invocation."""
 
     def __init__(self, config: AgentConfig, journal: ExecutionJournal, adapter: NativeScanAdapter, *,
-                 observer_uid: int | None = None, approved_action: UUID | None = None):
-        if observer_uid is not None:
+                 observer_uid: int | None = None, approved_action: UUID | None = None,
+                 defender_observer: DefenderObserverPipe | None = None, defender_credential_id: UUID | None = None,
+                 timing: TimingTracker | None = None):
+        if timing is not None and (type(timing) is not TimingTracker or defender_observer is None
+                                   or type(journal) is not ExecutionJournal or journal._timing != timing.bounds):
+            raise ConfigurationError("authenticated timing requires the independent Windows observer")
+        if defender_observer is not None:
+            if (type(defender_observer) is not DefenderObserverPipe or observer_uid is not None
+                    or config.device_id != WINDOWS_PILOT_DEVICE or type(adapter) is not DefenderScan
+                    or defender_observer.action_id != approved_action
+                    or type(defender_credential_id) is not UUID or not defender_credential_id.int):
+                raise ConfigurationError("invalid Windows pilot observer configuration")
+        elif defender_credential_id is not None:
+            raise ConfigurationError("Windows pilot credential requires its independent observer")
+        elif observer_uid is not None:
             if (type(observer_uid) is not int or observer_uid <= 0 or type(approved_action) is not UUID
                     or not approved_action.int or config.device_id != PILOT_DEVICE):
                 raise ConfigurationError("invalid independent pilot configuration")
-        elif approved_action is not None:
+        elif approved_action is not None or config.device_id == WINDOWS_PILOT_DEVICE:
             raise ConfigurationError("approved pilot requires an independent observer")
         self._client = LabScanClient(config, self._observed_status)
         self._journal = journal
         self._adapter = adapter
         self._lock = Lock()
         self._observer_uid = observer_uid
+        self._defender_observer = defender_observer
+        self._timing = timing
+        self._pilot_credential = defender_credential_id if defender_observer is not None else PILOT_CREDENTIAL
+        self._pilot_platform = "windows" if defender_observer is not None else "linux"
         self._approved_action = approved_action
         self._stage = "idle"
         self._http_status = None
@@ -198,24 +225,28 @@ class LabScanRuntime:
         log.warning("pilot_scan stage=%s status=ok http_status=%s", self._stage, self._http_status)
 
     async def run_once(self, credential: AgentCredential, *, probe: bool = False) -> ScanStep:
-        if probe and self._observer_uid is None:
+        if probe and self._approved_action is None:
             raise ConfigurationError("delivery probe requires the independently observed pilot")
         if self._lock.locked():
             return ScanStep.BUSY
         async with self._lock:
             self._set_stage("scanner_preflight")
             try:
-                self._adapter.command()
+                if self._defender_observer is None:
+                    self._adapter.command()
             except ScanUnavailable as error:
                 self._failed(error)
                 return ScanStep.UNAVAILABLE
             try:
-                if self._observer_uid is None:
+                if self._approved_action is None:
                     return await self._run_once(credential)
-                if credential.identifier != PILOT_CREDENTIAL:
+                if credential.identifier != self._pilot_credential:
                     return ScanStep.UNAVAILABLE
                 self._set_stage("observer_readiness")
-                require_observer_ready(self._approved_action, self._observer_uid)
+                if self._defender_observer is None:
+                    require_observer_ready(self._approved_action, self._observer_uid)
+                else:
+                    self._defender_observer.ready(authenticated_timing=self._timing is not None)
                 if probe:
                     self._probe_ok()
                 self._set_stage("heartbeat_transport")
@@ -230,13 +261,21 @@ class LabScanRuntime:
         self._set_stage("heartbeat")
         before = _now()
         start = monotonic()
-        server_time = await heartbeat.heartbeat(credential)
+        if self._timing is None:
+            server_time = await heartbeat.heartbeat(credential)
+        else:
+            await heartbeat.heartbeat(credential, timing=self._timing)
         elapsed = monotonic() - start
         after = _now()
         if probe:
             self._probe_ok()
         self._set_stage("clock_alignment")
-        start_delay, report_delay = _clock_delays(before, server_time, after, elapsed)
+        if self._timing is None:
+            start_delay, report_delay = _clock_delays(before, server_time, after, elapsed)
+        else:
+            if self._timing.bounds() is None:
+                raise PilotClockError("authenticated server timing is unavailable")
+            start_delay = report_delay = 0
         if probe:
             self._probe_ok()
         result = ScanStep.RECONCILIATION_REQUIRED
@@ -266,11 +305,10 @@ class LabScanRuntime:
                     self._probe_ok()
         return result
 
-    @staticmethod
-    async def _advertise(heartbeat: AgentClient, credential: AgentCredential) -> None:
+    async def _advertise(self, heartbeat: AgentClient, credential: AgentCredential) -> None:
         config = heartbeat.config
         report = HeartbeatReport(agent_version=config.agent_version, protocol_version=config.protocol_version,
-                                 platform="linux", reported_capabilities=("scan_endpoint",))
+                                 platform=self._pilot_platform, reported_capabilities=("scan_endpoint",))
         reply = await heartbeat._post(HEARTBEAT, report.model_dump(mode="json"), credential=credential)
         if reply.status != 200:
             raise ProtocolError("scan capability was not accepted")
@@ -282,22 +320,43 @@ class LabScanRuntime:
         except (TypeError, ValueError, OverflowError):
             raise ProtocolError("invalid scan capability acknowledgement") from None
 
+    async def _wait_for_timed_window(self, earliest: datetime, expiry: datetime) -> None:
+        bounds = self._timing.bounds()
+        if bounds is None:
+            raise PilotClockError("authenticated execution timing is unavailable")
+        if bounds.earliest < earliest:
+            wait = earliest - bounds.earliest + timedelta(seconds=_CLOCK_MARGIN)
+            if bounds.latest + wait >= expiry:
+                raise PilotClockError("authenticated execution window is unproven")
+            await sleep(wait.total_seconds())
+            bounds = self._timing.bounds()
+        if bounds is None or not bounds.fits_window(earliest, expiry):
+            raise PilotClockError("authenticated execution window expired or is unproven")
+
     async def _run_once(self, credential: AgentCredential, *, start_delay: float = 0, report_delay: float = 0) -> ScanStep:
-        if self._observer_uid is not None and credential.identifier != PILOT_CREDENTIAL:
+        if self._approved_action is not None and credential.identifier != self._pilot_credential:
             return ScanStep.UNAVAILABLE
         self._set_stage("poll_delivery")
-        delivery = await self._client.poll_delivery(credential)
+        if self._timing is None:
+            delivery = await self._client.poll_delivery(credential)
+        else:
+            bounds = self._timing.bounds()
+            if bounds is None:
+                raise PilotClockError("authenticated execution timing is unavailable")
+            delivery = await self._client.poll_delivery(credential, now=bounds.latest)
         if delivery is None:
             return ScanStep.NO_DELIVERY
         authorization = delivery.authorization
         if not _is_pilot_scan(authorization.action):
             return ScanStep.UNSUPPORTED
-        if self._observer_uid is not None and authorization.action_id != self._approved_action:
+        if self._approved_action is not None and authorization.action_id != self._approved_action:
             return ScanStep.RECONCILIATION_REQUIRED
         journal = self._journal
         ids = authorization.action_id, authorization.attempt_id
         digest = sha256(delivery.wire).hexdigest()
         self._set_stage("journal_receive")
+        if self._timing is not None:
+            await self._wait_for_timed_window(authorization.issued_at, authorization.expires_at)
         if not journal.receive(delivery.wire):
             return ScanStep.DUPLICATE
         entry = journal.get(ids[0])
@@ -307,10 +366,21 @@ class LabScanRuntime:
         if not journal.begin_acknowledgement(*ids):
             return ScanStep.RECONCILIATION_REQUIRED
         self._set_stage("acknowledgement")
-        await self._client.acknowledge_scan(*ids, credential)
+        proof = None
+        if self._timing is None:
+            await self._client.acknowledge_scan(*ids, credential)
+        else:
+            nonce = self._defender_observer.timing_nonce()
+            proof = await self._client.acknowledge_scan(*ids, credential, timing_nonce=nonce)
+            try:
+                ack, _ = parse_signed_acknowledgement(proof, self._client.config.trusted_keys)
+                if ack.nonce != nonce or not ack.matches(authorization, delivery.wire):
+                    raise ValueError
+            except ValueError:
+                raise ProtocolError("invalid attempt-bound timing acknowledgement") from None
         if not journal.confirm_acknowledgement(*ids):
             return ScanStep.RECONCILIATION_REQUIRED
-        if self._observer_uid is not None:
+        if self._approved_action is not None:
             # Use real elapsed time to cross the proven acknowledgement bound.
             # The observer and verifier retain all original timestamp checks.
             await sleep(start_delay)
@@ -318,10 +388,22 @@ class LabScanRuntime:
             if journal.claim_instruction(*ids, expected_digest=digest) is None:
                 return ScanStep.RECONCILIATION_REQUIRED
             self._set_stage("observer_receipt")
-            receipt = request_receipt(ids[0], delivery.wire, observer_uid=self._observer_uid)
+            if self._defender_observer is None:
+                receipt = request_receipt(ids[0], delivery.wire, observer_uid=self._observer_uid)
+            elif proof is not None:
+                receipt = self._defender_observer.receipt(delivery.wire, timing_proof=proof)
+            else:
+                receipt = self._defender_observer.receipt(delivery.wire)
             if not journal.record_outcome(*ids, LocalObservation.EFFECT_UNVERIFIED):
                 return ScanStep.RECONCILIATION_REQUIRED
-            await sleep(report_delay)
+            if self._timing is not None:
+                try:
+                    latest_completion = _parse_time(json.loads(receipt)["observation"]["completed_at"])
+                except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+                    raise PilotClockError("independent timing receipt cannot be reported safely") from None
+                await self._wait_for_timed_window(max(authorization.issued_at, latest_completion), authorization.expires_at)
+            else:
+                await sleep(report_delay)
             self._set_stage("result_delivery")
             await self._client.report_observed(*ids, credential, receipt)
             if not journal.mark_reported(*ids):

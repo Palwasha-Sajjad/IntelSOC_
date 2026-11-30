@@ -16,9 +16,13 @@ from .action_protocol import (
     _utc, _wire_time, verify_action_envelope,
 )
 from .action_signing_keys import ActionSigningKey
+from .agent_wire import valid_timing_nonce
+from .defender_timing import DefenderAcknowledgement, signed_acknowledgement
 from .domain import ActionType, AuthorizationMode, ProtectedTargets, ScanParameters
 from .execution import OutcomeBinding, ResponseExecutionService
 from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
+from .lab_defender_evidence import LabDefenderVerifier
+from .lab_defender_receipt import WINDOWS_PILOT_DEVICE
 from .lab_scan_receipt import (
     LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT, PILOT_FIXTURE as PILOT_FIXTURE, PILOT_FIXTURE_DIGEST,
     observed_clean_file as _observed_clean_file,
@@ -159,19 +163,72 @@ class LabClamAVVerifier:
 class LabScanExecutionService(ResponseExecutionService):
     """Lab composition for the existing result route, with no default verifier."""
 
-    def __init__(self, verifier: LabClamAVVerifier, **kwargs):
-        if type(verifier) is not LabClamAVVerifier:
-            raise ValueError("a pinned lab ClamAV verifier is required")
+    requires_defender_timing = False
+
+    def __init__(self, verifier: LabClamAVVerifier | LabDefenderVerifier, **kwargs):
+        if type(verifier) not in (LabClamAVVerifier, LabDefenderVerifier):
+            raise ValueError("a pinned lab scan verifier is required")
         super().__init__(outcome_verifier=verifier, **kwargs)
 
     @classmethod
-    def live_pilot(cls, trust, key_id, action_id, device_id, credential_id, **kwargs):
+    def live_pilot(cls, trust, key_id, action_id, device_id, credential_id, *, defender_fixture_digest=None,
+                   defender_timing_signer=None, **kwargs):
         receipt = ContextVar("pilot_scan_receipt", default=None)
-        verifier = LabClamAVVerifier(trust, key_id, action_id, device_id, credential_id,
-                                    PILOT_FIXTURE_DIGEST, lambda _: receipt.get(), live=True)
+        read = lambda _: receipt.get()
+        if device_id == WINDOWS_PILOT_DEVICE:
+            verifier_kwargs = {}
+            if defender_timing_signer is not None:
+                if type(defender_timing_signer) is not ActionSigningKey or defender_timing_signer.key_id == key_id:
+                    raise ValueError("a distinct Defender timing signer is required")
+                signer_pin = defender_timing_signer.key_id
+                signer_public = _encode_base64url(defender_timing_signer._private_key.public_key().public_bytes_raw())
+                verifier_kwargs = {"timing_trust": TrustedActionKeys({signer_pin: signer_public}), "timing_key_id": signer_pin}
+            verifier = LabDefenderVerifier(trust, key_id, action_id, device_id, credential_id, defender_fixture_digest,
+                                           read, **verifier_kwargs)
+        else:
+            if defender_fixture_digest is not None or defender_timing_signer is not None:
+                raise ValueError("a Defender fixture is only valid for the Windows pilot device")
+            verifier = LabClamAVVerifier(trust, key_id, action_id, device_id, credential_id, PILOT_FIXTURE_DIGEST,
+                                        read, live=True)
         service = cls(verifier, **kwargs)
         service._live_receipt = receipt
+        if defender_timing_signer is not None:
+            service.requires_defender_timing = True
+            service._timing_signer = defender_timing_signer
+            service._timing_scope = (action_id, device_id, credential_id)
         return service
+
+    def acknowledge_with_timing(self, identity, principal, nonce):
+        if (not self.requires_defender_timing or not valid_timing_nonce(nonce)
+                or (identity.action_id, identity.device_id, identity.credential_id) != self._timing_scope):
+            raise ResponseForbidden("independent timing acknowledgement unavailable")
+        self.acknowledge(identity, principal)
+        with self._transaction() as (_, repo):
+            _, attempt = self._lock_attempt(repo, identity)
+            self._bound_device(repo, identity)
+            now = repo.now()
+            self._require_live(attempt, now)
+            if attempt.state is not AttemptState.EXECUTING:
+                raise ResponseForbidden("attempt cannot obtain a timing acknowledgement")
+            binding = self._outcome_binding(attempt, OutcomeCode.POSTCONDITION_VERIFIED)
+            ack = DefenderAcknowledgement(identity.action_id, identity.attempt_id, identity.device_id,
+                                          identity.credential_id, binding.authorization_digest, binding.dispatched_at,
+                                          binding.authorization_expires_at, binding.acknowledged_at, now, nonce,
+                                          self._timing_signer.key_id)
+            try:
+                proof = signed_acknowledgement(ack, self._timing_signer)
+            except ValueError:
+                raise ResponseForbidden("independent timing acknowledgement is stale") from None
+        return attempt, proof
+
+    def _verification_expiry(self, binding, lease_expires_at, now):
+        expires = super()._verification_expiry(binding, lease_expires_at, now)
+        return min(expires, binding.authorization_expires_at) if self.requires_defender_timing else expires
+
+    def _evaluate_outcome_verifier(self, verifier, binding, now):
+        if self.requires_defender_timing:
+            return verifier.verify_at(binding, now)
+        return super()._evaluate_outcome_verifier(verifier, binding, now)
 
     def report_observed_outcome(self, identity, principal, outcome, wire: bytes):
         receipt = getattr(self, "_live_receipt", None)
@@ -205,7 +262,8 @@ class LabScanExecutionService(ResponseExecutionService):
 
 
 def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_key, action_id, device_id, credential_id,
-                              release_wire=None, release_trust=None):
+                              release_wire=None, release_trust=None, defender_fixture_digest=None,
+                              authenticated_defender_timing=False):
     """Explicit opt-in for the isolated lab application instance only."""
     from app.api.routes.response_agents import get_execution_service, get_poll_service
 
@@ -214,8 +272,13 @@ def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_k
 
     if type(signing_key) is not ActionSigningKey or signing_key.key_id != _PILOT_SIGNING_PIN:
         raise ValueError("the pilot dispatch key must match the deployed trust pin")
+    if (type(authenticated_defender_timing) is not bool
+            or (authenticated_defender_timing and device_id != WINDOWS_PILOT_DEVICE)):
+        raise ValueError("authenticated Defender timing requires the isolated Windows pilot")
     if observer_key_id == signing_key.key_id:
         raise ValueError("the observer and dispatch signer must use distinct keys")
+    if device_id == WINDOWS_PILOT_DEVICE and (release_wire is not None or release_trust is not None):
+        raise ValueError("Linux scan recovery grants cannot be used for the Windows pilot")
     if release_wire is not None and (
         type(release_wire) is not bytes or type(release_trust) is not TrustedActionKeys
         or release_trust.get(signing_key.key_id) is None or release_trust.get(observer_key_id) is not None
@@ -248,6 +311,8 @@ def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_k
                 raise ResponseForbidden("the scan pilot requires recorded administrator approval")
             return super()._issue_locked(repo, action, attempt, now)
 
-    service = LabScanExecutionService.live_pilot(observer_trust, observer_key_id, action_id, device_id, credential_id)
+    service = LabScanExecutionService.live_pilot(observer_trust, observer_key_id, action_id, device_id, credential_id,
+                                               defender_fixture_digest=defender_fixture_digest,
+                                               defender_timing_signer=signing_key if authenticated_defender_timing else None)
     app.dependency_overrides[get_execution_service] = lambda: service
     app.dependency_overrides[get_poll_service] = lambda: SingleScanDispatch(signing_key=signing_key)

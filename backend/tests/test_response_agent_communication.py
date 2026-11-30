@@ -16,6 +16,7 @@ from app.main import app
 from app.response import agent_service, dispatch
 from app.response.action_protocol import TrustedActionKeys, _canonical_json, _encode_base64url
 from app.response.domain import ProtectedTargets
+from app.response.defender_timing import TIMED_ACK_HEADER
 from app.response.execution_persistence import AttemptState, PollCursor
 from app.response.lab_scan_evidence import LabScanExecutionService, _observation
 from app.response.lab_scan_receipt import LIVE_RECEIPT_DOMAIN, PILOT_FIXTURE_DIGEST
@@ -67,6 +68,31 @@ def communication(execution, agent, monkeypatch):
 
 def action_path(action_id, operation):
     return f"{BASE}/actions/{action_id}/{operation}"
+
+
+def test_timed_ack_requires_v2_nonce_and_returns_proof_without_changing_legacy_body(communication, monkeypatch):
+    r, client, headers, _, _ = communication
+    assert client.post(POLL, json={}, headers=headers).status_code == 200
+    attempt = next(iter(r.state.attempts.values()))
+    service = LabScanExecutionService.__new__(LabScanExecutionService)
+    service.requires_defender_timing = True
+    service.agent_attempt_identity = Mock(return_value=attempt.identity)
+    service.acknowledge = Mock()
+    service.acknowledge_with_timing = Mock(return_value=(type("Accepted", (), {
+        "identity": attempt.identity, "state": AttemptState.EXECUTING,
+    })(), "synthetic-signed-timing-proof"))
+    monkeypatch.setitem(app.dependency_overrides, routes.get_execution_service, lambda: service)
+    path = action_path(attempt.identity.action_id, "ack")
+    body = {"attempt_id": str(attempt.identity.attempt_id)}
+    assert client.post(path, json=body, headers=headers).status_code == 403
+    assert client.post(path, json={**body, "observer_timing_nonce": "incorrect"}, headers=headers).status_code == 422
+    service.acknowledge_with_timing.assert_not_called()
+    result = client.post(path, json={**body, "observer_timing_nonce": "0" * 32}, headers=headers)
+    assert result.status_code == 200
+    assert result.json() == {**body, "state": "EXECUTING"}
+    assert result.headers[TIMED_ACK_HEADER] == "synthetic-signed-timing-proof"
+    service.acknowledge_with_timing.assert_called_once()
+    service.acknowledge.assert_not_called()
 
 
 def test_poll_returns_exact_wire_and_round_trips_acknowledgement_and_reports(communication):

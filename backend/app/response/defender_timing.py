@@ -1,0 +1,100 @@
+"""Domain-separated proof of when the server acknowledged a Windows pilot attempt."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+import json
+from uuid import UUID
+
+from cryptography.exceptions import InvalidSignature
+
+from .action_protocol import (
+    TrustedActionKeys, _canonical_json, _decode_base64url, _encode_base64url, _is_digest, _parse_time, _parse_uuid,
+    _unique_object, _wire_time,
+)
+from .agent_wire import valid_timing_nonce
+
+
+TIMED_ACK_HEADER = "X-IntelSOC-Defender-Ack-V2"
+MAX_TIMED_ACK_BYTES = 1200
+_DOMAIN = b"IntelSOC:lab-defender-ack:v2\x00"
+
+
+@dataclass(frozen=True)
+class DefenderAcknowledgement:
+    action_id: UUID
+    attempt_id: UUID
+    device_id: UUID
+    credential_id: UUID
+    authorization_digest: str
+    issued_at: datetime
+    expires_at: datetime
+    acknowledged_at: datetime
+    sampled_at: datetime
+    nonce: str
+    key_id: str
+
+    def payload(self):
+        if (not _is_digest(self.authorization_digest) or not _is_digest(self.key_id)
+                or not valid_timing_nonce(self.nonce)
+                or not self.issued_at <= self.acknowledged_at <= self.sampled_at < self.expires_at):
+            raise ValueError("invalid Defender acknowledgement timing")
+        return {
+            "action_id": str(self.action_id), "attempt_id": str(self.attempt_id), "device_id": str(self.device_id),
+            "credential_id": str(self.credential_id), "authorization_digest": self.authorization_digest,
+            "issued_at": _wire_time(self.issued_at), "expires_at": _wire_time(self.expires_at),
+            "acknowledged_at": _wire_time(self.acknowledged_at), "sampled_at": _wire_time(self.sampled_at),
+            "nonce": self.nonce, "key_id": self.key_id,
+        }
+
+    def matches(self, authorization, wire: bytes) -> bool:
+        return ((self.action_id, self.attempt_id, self.device_id, self.credential_id, self.key_id,
+                 self.issued_at, self.expires_at, self.authorization_digest)
+                == (authorization.action_id, authorization.attempt_id, authorization.action.device_id,
+                    authorization.credential_id, authorization.key_id, authorization.issued_at,
+                    authorization.expires_at, sha256(wire).hexdigest()))
+
+
+def signed_acknowledgement(ack: DefenderAcknowledgement, signing_key) -> str:
+    if ack.key_id != signing_key.key_id:
+        raise ValueError("Defender acknowledgement signer mismatch")
+    payload = ack.payload()
+    signature = signing_key._private_key.sign(_DOMAIN + _canonical_json(payload))
+    return _encode_base64url(_canonical_json({"payload": payload, "signature": _encode_base64url(signature)}))
+
+
+def verify_ack_signature(ack: DefenderAcknowledgement, signature: str, trust: TrustedActionKeys) -> None:
+    key = trust.get(ack.key_id)
+    if key is None:
+        raise ValueError("Defender acknowledgement signer is not trusted")
+    try:
+        key.verify(_decode_base64url(signature, 64), _DOMAIN + _canonical_json(ack.payload()))
+    except InvalidSignature:
+        raise ValueError("Defender acknowledgement signature is invalid") from None
+
+
+def parse_signed_acknowledgement(encoded: str, trust: TrustedActionKeys) -> tuple[DefenderAcknowledgement, str]:
+    try:
+        if type(encoded) is not str or not 0 < len(encoded) <= MAX_TIMED_ACK_BYTES or not encoded.isascii():
+            raise ValueError
+        import base64
+
+        wire = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        if _encode_base64url(wire) != encoded:
+            raise ValueError
+        body = json.loads(wire, object_pairs_hook=_unique_object)
+        if type(body) is not dict or body.keys() != {"payload", "signature"} or _canonical_json(body) != wire:
+            raise ValueError
+        payload = body["payload"]
+        ack = DefenderAcknowledgement(
+            *(_parse_uuid(payload[field]) for field in ("action_id", "attempt_id", "device_id", "credential_id")),
+            payload["authorization_digest"],
+            *(_parse_time(payload[field]) for field in ("issued_at", "expires_at", "acknowledged_at", "sampled_at")),
+            payload["nonce"], payload["key_id"],
+        )
+        if ack.payload() != payload:
+            raise ValueError
+        verify_ack_signature(ack, body["signature"], trust)
+        return ack, body["signature"]
+    except (AttributeError, KeyError, OverflowError, RecursionError, TypeError, ValueError):
+        raise ValueError("invalid signed Defender acknowledgement") from None

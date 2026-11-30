@@ -1,6 +1,7 @@
 """Response Agent enrollment, communication and administrator routes."""
 
-from datetime import datetime
+from datetime import datetime, timezone
+import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -17,12 +18,14 @@ from app.response.agent_wire import (
     ENROLLMENT_PREFIX, POLL_CURSOR_HEADER as _CURSOR_HEADER, POLL_CURSOR_LENGTH, SECRET_LENGTH,
     agent_uuid as _agent_uuid, credential_identifier, format_poll_cursor as _format_cursor,
     parse_poll_cursor as _parse_cursor,
+    TIMING_HEALTH_HEADER, TIMING_NONCE_HEADER, TIMING_TIME_HEADER, TimingHealth, valid_timing_nonce,
 )
 from app.response.agent_service import AgentAuthenticationFailed, AgentPrincipal, ResponseAgentService
 from app.response.agent_state import (
     HEARTBEAT_BODY_LIMIT, HEARTBEAT_INTERVAL, Availability, Capability, HeartbeatReport, Platform,
 )
 from app.response.domain import normalize_device_id
+from app.response.defender_timing import TIMED_ACK_HEADER
 from app.response.execution import ResponseExecutionService
 from app.response.execution_persistence import AttemptState, OutcomeCode
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
@@ -36,6 +39,7 @@ from app.services.auth_rate_limit_service import (
 
 router = APIRouter(prefix="/response", tags=["response-agent"], route_class=ResponseRoute)
 _DEVICE = "/agent-admin/devices/{device_id}"
+log = logging.getLogger(__name__)
 
 
 class EnrollmentRequest(ResponseRequest):
@@ -234,11 +238,26 @@ heartbeat_router = APIRouter(route_class=HeartbeatRoute)
 
 @heartbeat_router.post("/agent/heartbeat", response_model=HeartbeatAccepted)
 def heartbeat(
-    report: HeartbeatReport, response: Response, service: AgentService,
+    report: HeartbeatReport, request: Request, response: Response, service: AgentService,
     agent: Annotated[AgentPrincipal, Depends(require_heartbeat_agent)],
 ):
     response.headers.update(NO_STORE)
-    accepted = _invoke(_agent_call, service.heartbeat, agent, report)
+    nonces = request.headers.getlist(TIMING_NONCE_HEADER)
+    health = request.headers.getlist(TIMING_HEALTH_HEADER)
+    if not nonces and not health:
+        accepted = _invoke(_agent_call, service.heartbeat, agent, report)
+    else:
+        if (len(nonces) != 1 or not valid_timing_nonce(nonces[0]) or len(health) > 1
+                or (health and health[0] not in tuple(TimingHealth))):
+            raise _error(422, "invalid_request", "Invalid response timing headers")
+        accepted, sampled = _invoke(_agent_call, service.heartbeat_with_time, agent, report)
+        # A retained heartbeat from a newer database clock cannot be a fresh time assertion.
+        if sampled.utcoffset() is not None and accepted.utcoffset() is not None and sampled >= accepted:
+            response.headers[TIMING_NONCE_HEADER] = nonces[0]
+            response.headers[TIMING_TIME_HEADER] = sampled.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        log.info("Response timing health device_id=%s endpoint_status=%s server_sample=%s",
+                 agent.device_id, health[0] if health else "not_reported",
+                 "available" if TIMING_TIME_HEADER in response.headers else "unavailable")
     return HeartbeatAccepted(last_heartbeat_at=accepted, heartbeat_interval_seconds=HEARTBEAT_INTERVAL)
 
 
@@ -263,6 +282,10 @@ class PollRequest(ResponseRequest):
 
 class AcknowledgeRequest(ResponseRequest):
     attempt_id: AgentIdentifier
+
+
+class TimedAcknowledgeRequest(AcknowledgeRequest):
+    observer_timing_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
 
 
 class OutcomeRequest(AcknowledgeRequest):
@@ -368,11 +391,19 @@ def poll(body: PollRequest, agent: CommunicationAgent, service=Depends(get_poll_
 
 
 @communication_router.post("/agent/actions/{action_id}/ack", response_model=AttemptAccepted)
-def acknowledge(action_id: AgentIdentifier, body: AcknowledgeRequest, response: Response,
+def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, response: Response,
                 agent: CommunicationAgent, service: ExecutionService):
     response.headers.update(NO_STORE)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
-    attempt = _invoke(service.acknowledge, identity, agent)
+    if body.observer_timing_nonce is not None or getattr(service, "requires_defender_timing", False) is True:
+        from app.response.lab_scan_evidence import LabScanExecutionService
+
+        if type(service) is not LabScanExecutionService or not valid_timing_nonce(body.observer_timing_nonce):
+            raise _error(403, "response_forbidden", "Independent timing acknowledgement required")
+        attempt, proof = _invoke(service.acknowledge_with_timing, identity, agent, body.observer_timing_nonce)
+        response.headers[TIMED_ACK_HEADER] = proof
+    else:
+        attempt = _invoke(service.acknowledge, identity, agent)
     return AttemptAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state)
 
 

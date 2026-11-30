@@ -176,6 +176,7 @@ class AgentConfig:
     request_timeout: float = 10
     max_backoff: float = 120
     protected_targets: ProtectedTargets = ProtectedTargets()
+    timing_health: bool = False
     trusted_keys: TrustedActionKeys = field(init=False, repr=False)
 
     def __post_init__(self, public_keys):
@@ -200,7 +201,7 @@ class AgentConfig:
                 raise ValueError
             if not isinstance(public_keys, Mapping) or not 1 <= len(public_keys) <= 32:
                 raise ValueError
-            if type(self.protected_targets) is not ProtectedTargets:
+            if type(self.protected_targets) is not ProtectedTargets or type(self.timing_health) is not bool:
                 raise ValueError
             trusted = TrustedActionKeys(public_keys)
         except (OSError, TypeError, ValueError):
@@ -218,6 +219,9 @@ class AgentConfig:
     def from_environment(cls, values: Mapping[str, str], *, public_keys: Mapping[str, str] | None = None) -> "AgentConfig":
         prefix = "INTELSOC_RESPONSE_"
         try:
+            timing_health = values.get(prefix + "TIMING_HEALTH", "0")
+            if timing_health not in ("0", "1"):
+                raise ValueError
             if public_keys is None:
                 raw_keys = values[prefix + "TRUSTED_KEYS"]
                 if len(raw_keys) > 4096:
@@ -235,6 +239,7 @@ class AgentConfig:
                 connect_timeout=float(values.get(prefix + "CONNECT_TIMEOUT", "5")),
                 request_timeout=float(values.get(prefix + "REQUEST_TIMEOUT", "10")),
                 max_backoff=float(values.get(prefix + "MAX_BACKOFF", "120")),
+                timing_health=timing_health == "1",
             )
         except (KeyError, ValueError, TypeError, RecursionError):
             raise ConfigurationError("invalid response agent configuration") from None

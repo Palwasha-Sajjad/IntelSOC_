@@ -7,6 +7,8 @@ from typing import Protocol
 
 import httpx
 
+from app.response.agent_wire import TIMING_HEALTH_HEADER, TIMING_NONCE_HEADER, TimingHealth, valid_timing_nonce
+
 from .config import (
     AgentConfig, AgentCredential, AgentError, ConfigurationError, ConnectionProfile, _check_local_ca_file, _local_ca_path,
 )
@@ -77,7 +79,14 @@ class HttpsTransport:
             raise ProtocolError("invalid response agent request limits")
         return await self._send(path, body, bearer=bearer, response_limit=response_limit)
 
-    async def _send(self, path: str, body: bytes, *, bearer: str | None, response_limit: int) -> AgentReply:
+    async def timed_heartbeat(self, body: bytes, *, bearer: str, nonce: str, health: TimingHealth) -> AgentReply:
+        if bearer is None or not valid_timing_nonce(nonce) or type(health) is not TimingHealth:
+            raise ProtocolError("invalid response timing request")
+        return await self._send(HEARTBEAT, body, bearer=bearer, response_limit=MAX_METADATA_BYTES,
+                                timing_headers={TIMING_NONCE_HEADER: nonce, TIMING_HEALTH_HEADER: health.value})
+
+    async def _send(self, path: str, body: bytes, *, bearer: str | None, response_limit: int,
+                    timing_headers: dict[str, str] | None = None) -> AgentReply:
         if type(body) is not bytes or not 0 < len(body) <= MAX_REQUEST_BYTES:
             raise ProtocolError("invalid response agent request limits")
         if (path == ENROLL) != (bearer is None):
@@ -85,6 +94,8 @@ class HttpsTransport:
         headers = {"Content-Type": "application/json", "Accept": "application/json", "Accept-Encoding": "identity"}
         if bearer is not None:
             headers["Authorization"] = "Bearer " + AgentCredential(bearer).value
+        if timing_headers is not None:
+            headers.update(timing_headers)
 
         profile = self.profile
         timeout = httpx.Timeout(profile.request_timeout, connect=profile.connect_timeout)

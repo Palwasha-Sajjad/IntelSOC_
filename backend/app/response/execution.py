@@ -271,9 +271,11 @@ class ResponseExecutionService(ResponseService):
             if attempt.state is not AttemptState.EXECUTING:
                 raise ResponseConflict("execution attempt cannot accept verification")
             binding = self._outcome_binding(attempt, outcome)
-            expires = min(attempt.lease_expires_at, now + _VERIFICATION_LIFETIME)
+            expires = self._verification_expiry(binding, attempt.lease_expires_at, now)
+            if now >= expires:
+                raise ResponseForbidden("execution verification is no longer current")
         try:
-            confirmed = verifier(binding)
+            confirmed = self._evaluate_outcome_verifier(verifier, binding, now)
         except Exception:
             raise ResponseForbidden("independent execution verification is unavailable") from None
         if confirmed is not outcome:
@@ -281,6 +283,12 @@ class ResponseExecutionService(ResponseService):
         verification = VerifiedOutcome(binding, now, expires)
         object.__setattr__(verification, "_provenance", self._outcome_provenance)
         return verification
+
+    def _verification_expiry(self, binding, lease_expires_at, now):
+        return min(lease_expires_at, now + _VERIFICATION_LIFETIME)
+
+    def _evaluate_outcome_verifier(self, verifier, binding, now):
+        return verifier(binding)
 
     def finalize_outcome(
         self, identity: AttemptIdentity, principal: AgentPrincipal, outcome: OutcomeCode, *,

@@ -1,0 +1,178 @@
+"""Explicit Windows lab observer and one-shot agent. The SCM heartbeat entry stays separate."""
+
+import argparse
+from asyncio import run
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from uuid import UUID
+
+
+PILOT_DATA = Path(r"C:\ProgramData\IntelSOC-Response-Pilot")
+FIXTURE = PILOT_DATA / "defender-fixture" / "fixture.txt"
+FIXTURE_BYTES = b"IntelSOC Windows Defender pilot fixture.\r\n"
+FIXTURE_SHA256 = sha256(FIXTURE_BYTES).hexdigest()
+CLAIMS = PILOT_DATA / "defender-observer"
+JOURNAL = PILOT_DATA / "defender-journal" / "attempts.sqlite3"
+HANDOFF_HASH = "f20a1befa90c59528b6bd69b4cf177ab963e4b87435a425c31abde9dbf07c473"
+
+
+def main() -> int:
+    if (sys.platform != "win32" or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode
+            or Path(sys.executable).resolve() != Path(sys._base_executable).resolve()):
+        return 2
+    root = Path(__file__).resolve().parent
+    dependencies = root / "dependencies"
+    if not dependencies.is_dir() or dependencies.resolve() != dependencies:
+        return 2
+    sys.path[:0] = [str(root), str(dependencies)]
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.endpoint_agent.__main__ import _configuration, _load_credential
+    from app.endpoint_agent.client import AgentClient
+    from app.endpoint_agent.journal import ExecutionJournal
+    from app.endpoint_agent.lab_defender_observer import _fixture_digest, _latest_record_id, _process_sid, _system_directory
+    from app.endpoint_agent.lab_defender_observer import DefenderObservationError, DefenderObserverTiming, observe_defender_scan
+    from app.endpoint_agent.lab_defender_pipe import DefenderObserverPipe, DefenderPipeError, claim_once, serve_defender_observer
+    from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN, LabScanRuntime, ScanStep
+    from app.endpoint_agent.native_scan import DefenderScan, _protected_path
+    from app.endpoint_agent.timing import TimingTracker
+    from app.endpoint_agent.transport import HttpsTransport
+    from app.response.action_protocol import _encode_base64url
+    from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE, _SID
+
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("mode", choices=("observer-pin", "observer", "initialize-journal", "timing-check", "scan"))
+    parser.add_argument("--observer-sid")
+    parser.add_argument("--agent-sid")
+    parser.add_argument("--defender")
+    parser.add_argument("--action", type=UUID)
+    parser.add_argument("--credential-id", type=UUID)
+    parser.add_argument("--journal-instance", type=UUID)
+    parser.add_argument("--observer-wait-seconds", type=int)
+    parser.add_argument("--authenticated-timing", action="store_true")
+    args = parser.parse_args()
+    if args.observer_wait_seconds is not None and (
+        args.mode != "observer" or not 1 <= args.observer_wait_seconds <= 600
+    ):
+        parser.error("--observer-wait-seconds is for observer mode and must be between 1 and 600")
+    if args.authenticated_timing and args.mode not in {"observer", "scan"}:
+        parser.error("--authenticated-timing requires coordinated observer and scan modes")
+    stage = "local identity"
+    try:
+        system = _system_directory()
+        active_sid = _process_sid(system)
+        is_observer = args.mode in {"observer", "observer-pin"}
+        if args.mode != "timing-check" and (
+            not _SID.fullmatch(args.observer_sid or "") or not _SID.fullmatch(args.agent_sid or "")
+            or args.observer_sid == args.agent_sid or not args.defender
+            or active_sid != (args.observer_sid if is_observer else args.agent_sid)
+        ):
+            raise ValueError
+        adapter = DefenderScan(args.defender, str(FIXTURE))
+        if is_observer:
+            stage = "protected observer directory"
+            protected_directory, _ = _protected_path(str(CLAIMS), windows=True, directory=True)
+            directory = Path(protected_directory)
+            stage = "Defender executable and fixture paths"
+            adapter.command()
+            stage = "protected fixture hash"
+            if _fixture_digest(FIXTURE) != FIXTURE_SHA256:
+                raise ValueError
+            stage = "Defender Operational event log"
+            _latest_record_id(system)
+            stage = "verified enrollment DPAPI helper"
+            handoff = root / "enroll-handoff.py"
+            if sha256(handoff.read_bytes()).hexdigest() != HANDOFF_HASH:
+                raise ValueError
+            dpapi = runpy.run_path(str(handoff))["dpapi"]
+            key_file = directory / "observer-key.dpapi"
+            stage = "protected observer key path"
+            if args.mode == "observer-pin" and not key_file.exists():
+                stage = "protected observer key creation"
+                key = Ed25519PrivateKey.generate()
+                protected_key = dpapi(key.private_bytes_raw(), True)
+                with key_file.open("xb") as handle:
+                    handle.write(protected_key)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            stage = "protected observer key read and DPAPI unseal"
+            _protected_path(str(key_file), windows=True)
+            with key_file.open("rb") as handle:
+                blob = handle.read(8193)
+            if not 0 < len(blob) <= 8192:
+                raise ValueError
+            key = Ed25519PrivateKey.from_private_bytes(dpapi(blob, False))
+            if args.mode == "observer-pin":
+                public = key.public_key().public_bytes_raw()
+                print(json.dumps({"observer_key_id": sha256(public).hexdigest(), "observer_public_key": _encode_base64url(public),
+                                  "fixture_sha256": FIXTURE_SHA256}))
+                return 0
+
+        stage = "provisioned lab configuration"
+        config = _configuration(os.environ)
+        if config.server_url != LAB_ORIGIN or config.device_id != WINDOWS_PILOT_DEVICE:
+            raise ValueError
+        if args.mode == "observer":
+            stage = "observer handoff"
+            if not args.action or not args.credential_id:
+                raise ValueError
+            timing = DefenderObserverTiming(args.credential_id) if args.authenticated_timing else None
+
+            def observe(wire):
+                return observe_defender_scan(wire, action_id=args.action, credential_id=args.credential_id,
+                                             action_trust=config.trusted_keys, observer_key=key, observer_sid=active_sid,
+                                             agent_sid=args.agent_sid, adapter=adapter, fixture_sha256=FIXTURE_SHA256,
+                                             claim_once=lambda action: claim_once(directory, action), timing=timing)
+
+            serve_defender_observer(args.action, args.observer_sid, args.agent_sid, observe,
+                                    wait_seconds=args.observer_wait_seconds or 90,
+                                    timing_challenge=timing.begin if timing is not None else None)
+            return 0
+
+        stage = "existing agent credential and journal"
+        store, credential = _load_credential(config)
+        if credential is None or args.credential_id != credential.identifier:
+            raise ValueError
+        if args.mode == "timing-check":
+            stage = "authenticated heartbeat timing"
+            tracker = TimingTracker()
+            run(AgentClient(config, HttpsTransport(config)).heartbeat(credential, timing=tracker))
+            bounds = tracker.bounds()
+            print(json.dumps({"timing": tracker.health.value,
+                              "uncertainty_ms": round((bounds.latest - bounds.earliest).total_seconds() * 1000)
+                              if bounds else None}))
+            return 0 if bounds is not None else 2
+        if args.mode == "initialize-journal":
+            print("JournalInstance=" + str(ExecutionJournal.initialize(JOURNAL, config, store).instance_id))
+            return 0
+        if not args.journal_instance or not args.action:
+            raise ValueError
+        timing = TimingTracker() if args.authenticated_timing else None
+        journal = ExecutionJournal.reopen(JOURNAL, config, store, expected_instance_id=args.journal_instance,
+                                          timing=timing.bounds if timing is not None else None)
+        stage = "one-shot runtime"
+        runtime = LabScanRuntime(config, journal, adapter, approved_action=args.action,
+                                 defender_observer=DefenderObserverPipe(args.action, args.observer_sid),
+                                 defender_credential_id=credential.identifier, timing=timing)
+        result = run(runtime.run_once(credential))
+        print(result)
+        return 0 if result is ScanStep.VERIFIED_REPORTED else 2
+    except DefenderObservationError as error:
+        print(f"defender_observer stage={error.stage} reason={error.reason} scanner_exit={error.scanner_exit} "
+              f"event_count={error.event_count} system_code={error.system_code}", file=sys.stderr)
+        return 2
+    except DefenderPipeError as error:
+        print(f"defender_observer stage=pipe reason={error.code}", file=sys.stderr)
+        return 2
+    except Exception:
+        print("Windows Defender pilot stopped at " + stage, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
