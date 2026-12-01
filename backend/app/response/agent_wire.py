@@ -8,6 +8,7 @@ from uuid import UUID
 
 
 POLL_CURSOR_LENGTH = 102
+REVERSAL_COMPLETION_HEADER = "X-IntelSOC-Reversal-Completion"
 POLL_CURSOR_HEADER = "X-IntelSOC-Poll-Cursor"
 TIMING_NONCE_HEADER = "X-IntelSOC-Timing-Nonce-V1"
 TIMING_TIME_HEADER = "X-IntelSOC-Timing-Server-Time-V1"

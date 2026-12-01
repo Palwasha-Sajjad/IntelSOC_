@@ -66,6 +66,8 @@ class ActionInsert:
     deadline: datetime
     evidence: dict[str, Any]
     policy: dict[str, Any]
+    action_id: UUID | None = None
+    original_action_id: UUID | None = None
 
 
 class ResponseRepository:
@@ -339,18 +341,18 @@ class ResponseRepository:
                 action_id, device_id, incident_id, alert_id, action_type, authorization_mode,
                 execution_state, target_key, parameters, requested_by, reason, is_recommendation,
                 idempotency_scope, idempotency_key, request_digest, created_at, updated_at,
-                execution_deadline, mitigation_duration_seconds, evidence_snapshot, policy_snapshot
+                execution_deadline, mitigation_duration_seconds, evidence_snapshot, policy_snapshot, original_action_id
             ) VALUES (
                 %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s
             ) RETURNING *
             """,
             (
-                uuid4(), spec.device_id, entry.incident_id, entry.alert_id, spec.action_type.value,
+                entry.action_id if entry.action_id is not None else uuid4(), spec.device_id, entry.incident_id, entry.alert_id, spec.action_type.value,
                 spec.mode.value, entry.state.value, spec.target_key, Jsonb(spec.parameters.model_dump()),
                 entry.requester, entry.reason, entry.recommendation, entry.scope, entry.key,
                 entry.digest, entry.now, entry.now, entry.deadline, spec.duration_seconds,
-                Jsonb(entry.evidence), Jsonb(entry.policy),
+                Jsonb(entry.evidence), Jsonb(entry.policy), entry.original_action_id,
             ),
         )
         return ResponseAction.from_row(row)
@@ -421,7 +423,7 @@ class ResponseRepository:
 
     def insert_decision(
         self, action_id: UUID, approved: bool, actor_id: UUID, reason: str, now: datetime, *,
-        actor: Actor, policy_revision: int,
+        actor: Actor, policy_revision: int, approval_id: UUID | None = None,
     ) -> None:
         self.cursor.execute(
             """
@@ -430,7 +432,7 @@ class ResponseRepository:
                  authorization_policy_revision)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (uuid4(), action_id, "approved" if approved else "rejected", actor.value,
+            (approval_id if approval_id is not None else uuid4(), action_id, "approved" if approved else "rejected", actor.value,
              actor_id, reason, now, policy_revision),
         )
 

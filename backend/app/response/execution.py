@@ -178,6 +178,8 @@ class ResponseExecutionService(ResponseService):
         duration = _lease_duration(lease_seconds)
         with self._transaction() as (_, repo):
             action, attempt = self._lock_attempt(repo, identity)
+            if getattr(action, "original_action_id", None) is not None:
+                raise ResponseForbidden("signed reversal requires the scoped exchange")
             self._bound_device(repo, identity)
             now = repo.now()
             self._require_live(attempt, now)
@@ -199,6 +201,8 @@ class ResponseExecutionService(ResponseService):
         _require_agent(identity, principal)
         with self._transaction() as (_, repo):
             action, attempt = self._lock_attempt(repo, identity)
+            if getattr(action, "original_action_id", None) is not None:
+                raise ResponseForbidden("signed reversal requires the scoped exchange")
             self._bound_device(repo, identity)
             if attempt.acknowledged_at is not None:
                 return attempt
@@ -264,7 +268,9 @@ class ResponseExecutionService(ResponseService):
         if verifier is None:
             raise ResponseForbidden("independent execution verification is unavailable")
         with self._transaction() as (_, repo):
-            _, attempt = self._lock_attempt(repo, identity)
+            action, attempt = self._lock_attempt(repo, identity)
+            if getattr(action, "original_action_id", None) is not None:
+                raise ResponseForbidden("signed reversal requires the scoped exchange")
             self._bound_device(repo, identity)
             now = repo.now()
             self._require_live(attempt, now)
@@ -302,6 +308,8 @@ class ResponseExecutionService(ResponseService):
             raise ResponseForbidden("trusted execution verification is required")
         with self._transaction() as (_, repo):
             action, attempt = self._lock_attempt(repo, identity)
+            if getattr(action, "original_action_id", None) is not None:
+                raise ResponseForbidden("signed reversal requires the scoped exchange")
             self._bound_device(repo, identity)
             if verification.binding != self._outcome_binding(attempt, outcome):
                 raise ResponseForbidden("execution verification does not match the authoritative attempt and outcome")

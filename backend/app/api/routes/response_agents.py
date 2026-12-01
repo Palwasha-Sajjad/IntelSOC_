@@ -15,7 +15,7 @@ from app.api.routes.response import (
     MutationOperator, NO_STORE, Operator, ResponseRoute, _error, _invoke,
 )
 from app.response.agent_wire import (
-    ENROLLMENT_PREFIX, POLL_CURSOR_HEADER as _CURSOR_HEADER, POLL_CURSOR_LENGTH, SECRET_LENGTH,
+    ENROLLMENT_PREFIX, POLL_CURSOR_HEADER as _CURSOR_HEADER, POLL_CURSOR_LENGTH, REVERSAL_COMPLETION_HEADER, SECRET_LENGTH,
     agent_uuid as _agent_uuid, credential_identifier, format_poll_cursor as _format_cursor,
     parse_poll_cursor as _parse_cursor,
     TIMING_HEALTH_HEADER, TIMING_NONCE_HEADER, TIMING_TIME_HEADER, TimingHealth, valid_timing_nonce,
@@ -271,6 +271,7 @@ AgentIdentifier = Annotated[UUID, BeforeValidator(_agent_uuid)]
 
 class PollRequest(ResponseRequest):
     cursor: Annotated[str, StringConstraints(strict=True, min_length=POLL_CURSOR_LENGTH, max_length=POLL_CURSOR_LENGTH)] | None = None
+    reversal_journal_id: AgentIdentifier | None = None
 
     @field_validator("cursor")
     @classmethod
@@ -286,6 +287,7 @@ class AcknowledgeRequest(ResponseRequest):
 
 class TimedAcknowledgeRequest(AcknowledgeRequest):
     observer_timing_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
+    reversal_offer_digest: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
 class OutcomeRequest(AcknowledgeRequest):
@@ -295,6 +297,8 @@ class OutcomeRequest(AcknowledgeRequest):
     ]
     observer_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_LIVE_RECEIPT,
                                                        pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
+    reversal_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_LIVE_RECEIPT,
+                                                      pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
 
 
 class AttemptAccepted(BaseModel):
@@ -339,6 +343,19 @@ def get_execution_service() -> ResponseExecutionService:
     return ResponseExecutionService()
 
 
+def get_reversal_exchange(request: Request):
+    from app.response.reversal_exchange import ReversalExchangeService
+
+    configured = getattr(request.app.state, "response_reversal_exchange", None)
+    return configured if type(configured) is ReversalExchangeService else None
+
+
+def _require_reversal_exchange(exchange):
+    if exchange is None:
+        raise _error(403, "reversal_unavailable", "Response reversal is unavailable")
+    return exchange
+
+
 def get_poll_service():
     # Signing is loaded only for authenticated polling. Enrollment and startup
     # retain their existing dependency boundaries.
@@ -364,10 +381,19 @@ communication_router = APIRouter(route_class=CommunicationRoute)
         204: {"description": "No instruction; optional X-IntelSOC-Poll-Cursor continuation"},
     },
 )
-def poll(body: PollRequest, agent: CommunicationAgent, service=Depends(get_poll_service)):
+def poll(body: PollRequest, agent: CommunicationAgent, service=Depends(get_poll_service),
+         reversal=Depends(get_reversal_exchange)):
     from app.response.action_signing_keys import SigningKeyError
     from app.response.dispatch import CommittedAuthorizationUnavailable, InvalidPollCursor
     from app.response.signed_actions import ActionAuthorizationError
+
+    if body.reversal_journal_id is not None:
+        if body.cursor is not None:
+            raise _error(422, "invalid_request", "Reversal polling does not support a continuation")
+        wire = _invoke(_require_reversal_exchange(reversal).poll_delivery, agent, body.reversal_journal_id)
+        if wire is not None:
+            return Response(content=wire, media_type="application/json", headers=NO_STORE)
+        return Response(status_code=204, headers=NO_STORE)
 
     after = _parse_cursor(body.cursor) if body.cursor is not None else None
     try:
@@ -392,8 +418,15 @@ def poll(body: PollRequest, agent: CommunicationAgent, service=Depends(get_poll_
 
 @communication_router.post("/agent/actions/{action_id}/ack", response_model=AttemptAccepted)
 def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, response: Response,
-                agent: CommunicationAgent, service: ExecutionService):
+                agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if body.reversal_offer_digest is not None:
+        if body.observer_timing_nonce is not None:
+            raise _error(422, "invalid_request", "Invalid reversal acknowledgement")
+        exchange = _require_reversal_exchange(reversal)
+        identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)
+        wire = _invoke(exchange.acknowledge_delivery, identity, agent, body.reversal_offer_digest)
+        return Response(content=wire, media_type="application/json", headers=NO_STORE)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
     if body.observer_timing_nonce is not None or getattr(service, "requires_defender_timing", False) is True:
         from app.response.lab_scan_evidence import LabScanExecutionService
@@ -409,8 +442,17 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
 
 @communication_router.post("/agent/actions/{action_id}/result", response_model=OutcomeAccepted)
 def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: Response,
-                   agent: CommunicationAgent, service: ExecutionService):
+                   agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if body.reversal_receipt is not None:
+        if body.observer_receipt is not None or body.outcome not in {OutcomeCode.POSTCONDITION_VERIFIED, OutcomeCode.ALREADY_SATISFIED}:
+            raise _error(422, "invalid_request", "Invalid reversal outcome")
+        exchange = _require_reversal_exchange(reversal)
+        identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)
+        attempt, completion = _invoke(exchange.finalize_delivery, identity, agent, body.reversal_receipt.encode("ascii"),
+                          expected_outcome=body.outcome)
+        response.headers[REVERSAL_COMPLETION_HEADER] = completion.decode("ascii")
+        return OutcomeAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state, outcome_verified=True)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
     if body.observer_receipt is None:
         attempt = _invoke(service.report_outcome, identity, agent, body.outcome)

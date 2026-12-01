@@ -91,3 +91,126 @@ def test_reversal_rejects_invalid_binding_without_writing(reversal, change):
     with pytest.raises(JournalAuthorizationError):
         journal.claim_reversal(grant, binding, observed_effect_digest=effect)
     assert saved.path.read_bytes() == before
+
+
+def test_reversal_offer_is_read_only_and_cannot_authorize_execution(reversal):
+    from app.response.reversal_protocol import read_reversal_authorization, require_linked_reversal_grant, sign_reversal_offer
+
+    saved, binding, _ = reversal
+    saved.journal.enable_reversal_claims()
+    journal = saved.reopen(timing=lambda: TimeBounds(saved.at, saved.at + timedelta(milliseconds=10)))
+    offer_wire = sign_reversal_offer(binding, saved.signing.key)
+    before = saved.path.read_bytes()
+    journal.check_reversal_offer(offer_wire, binding, observed_effect_digest=binding.owned_effect_digest)
+    with pytest.raises(JournalAuthorizationError):
+        journal.claim_reversal(offer_wire, binding, observed_effect_digest=binding.owned_effect_digest)
+    assert saved.path.read_bytes() == before
+    offer = read_reversal_authorization(offer_wire, saved.config.trusted_keys, offer=True)
+    changed = replace(binding, owned_effect_digest="a"*64)
+    grant_wire = sign_reversal_binding(changed, saved.signing.key)
+    with pytest.raises(ValueError, match="offered scope"):
+        require_linked_reversal_grant(offer, read_reversal_authorization(grant_wire, saved.config.trusted_keys))
+
+
+@pytest.mark.parametrize("failure", [None, "lost_completion", "forged_completion", "observer_failed", "journal_upgrade",
+                                     "forged_ownership", "stale_ownership"])
+def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal, monkeypatch, failure):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock
+
+    from app.endpoint_agent.client import AgentClient
+    from app.endpoint_agent.reversal_runtime import ManagedReversalRuntime, ReversalClient
+    from app.endpoint_agent.runtime import AgentRuntime
+    from app.endpoint_agent.timing import TimingTracker
+    from app.endpoint_agent.transport import AgentReply, POLL
+    from app.response.action_protocol import _canonical_json, _encode_base64url, _wire_time
+    from app.response.agent_wire import REVERSAL_COMPLETION_HEADER
+    from app.response.reversal_protocol import (
+        _OBSERVATION_DOMAIN, sign_reversal_completion, sign_reversal_offer, sign_reversal_ownership,
+    )
+    from test_response_execution import ephemeral_dispatch_key
+
+    saved, binding, _ = reversal
+    before = saved.journal.get(binding.original_action_id)
+    saved.journal.enable_reversal_claims()
+    if failure != "journal_upgrade":
+        saved.journal.enable_reversal_completion()
+    observer, observer_trust = ephemeral_dispatch_key()
+    credential = saved.credentials.current
+    timing = TimingTracker()
+    monkeypatch.setattr(TimingTracker, "bounds", lambda self: TimeBounds(saved.at, saved.at + timedelta(milliseconds=1)))
+    journal = saved.reopen(timing=timing.bounds)
+    offer = sign_reversal_offer(binding, saved.signing.key)
+    grant = sign_reversal_binding(binding, saved.signing.key)
+    receipt_fields = {"authorization_digest": sha256(grant).hexdigest(), "key_id": observer.key_id,
+                      "outcome": "restored", "evidence_digest": "c"*64,
+                      "acknowledged_at": _wire_time(binding.acknowledged_at), "checked_at": _wire_time(saved.at)}
+    signature = observer._private_key.sign(_OBSERVATION_DOMAIN + _canonical_json(receipt_fields))
+    receipt = _canonical_json({"payload": receipt_fields, "signature": _encode_base64url(signature)})
+    completion = sign_reversal_completion(binding, sha256(grant).hexdigest(), sha256(receipt).hexdigest(),
+                                          "restored", observer if failure == "forged_completion" else saved.signing.key)
+    seen = []
+    api = f"/api/v1/response/agent/actions/{binding.reversal_action_id}"
+
+    class Transport:
+        async def post(self, path, body, *, bearer, response_limit):
+            assert bearer == credential.value
+            seen.append(path)
+            request = json.loads(body)
+            headers = (("Content-Type", "application/json"),)
+            if path == POLL:
+                assert request == {"reversal_journal_id": str(journal.instance_id)}
+                return AgentReply(200, headers, offer)
+            if path == api + "/ack":
+                assert request == {"attempt_id": str(binding.reversal_attempt_id),
+                                   "reversal_offer_digest": sha256(offer).hexdigest()}
+                return AgentReply(200, headers, grant)
+            assert path == api + "/result" and request["reversal_receipt"] == receipt.decode("ascii")
+            if failure != "lost_completion":
+                headers += ((REVERSAL_COMPLETION_HEADER, completion.decode("ascii")),)
+            return AgentReply(200, headers, _canonical_json({"attempt_id": str(binding.reversal_attempt_id),
+                                                           "state": "SUCCEEDED", "outcome_verified": True}))
+
+    async def native_effect(claim, received):
+        assert received == binding and claim.digest == sha256(grant).hexdigest()
+        with sqlite3.connect(saved.path) as db:
+            assert db.execute("SELECT envelope FROM reversal_claims").fetchone() == (grant,)
+
+    actor = ReversalClient.__new__(ReversalClient)
+    AgentClient.__init__(actor, saved.config, Transport())
+    heartbeat = AgentRuntime(actor, credential)
+    monkeypatch.setattr(actor, "heartbeat", AsyncMock())
+    monkeypatch.setattr(heartbeat, "run", AsyncMock())
+    native = AsyncMock(side_effect=native_effect)
+    observer_call = AsyncMock(return_value=b"invalid receipt" if failure == "observer_failed" else receipt)
+    checked_at = saved.at - timedelta(seconds=1) if failure == "stale_ownership" else saved.at
+    signer = saved.signing.key if failure == "forged_ownership" else observer
+    ownership = sign_reversal_ownership(binding, checked_at, signer)
+    runtime = ManagedReversalRuntime(actor, heartbeat, journal, credential, timing, enabled=True,
+        inspect_ownership=AsyncMock(return_value=ownership), execute=native,
+        observe_outcome=observer_call, observer_trust=observer_trust, observer_key_id=observer.key_id)
+
+    async def run():
+        await runtime.run(asyncio.Event())
+
+    asyncio.run(run())
+    heartbeat.run.assert_awaited_once()
+    assert saved.reopen().get(binding.original_action_id) == before
+    if failure in {"journal_upgrade", "forged_ownership", "stale_ownership"}:
+        native.assert_not_awaited()
+        assert seen == ([] if failure == "journal_upgrade" else [POLL])
+        return
+    native.assert_awaited_once()
+    observer_call.assert_awaited_once()
+    assert seen == [POLL, api + "/ack"] + ([] if failure == "observer_failed" else [api + "/result"])
+    with sqlite3.connect(saved.path) as db:
+        persisted_completion = db.execute("SELECT completion FROM reversal_completions").fetchall()
+        persisted_observation = db.execute("SELECT receipt FROM reversal_observations").fetchall()
+    assert persisted_observation == ([] if failure == "observer_failed" else [(receipt,)])
+    if failure is None:
+        assert persisted_completion == [(completion,)]
+        assert not journal.mark_reversal_completed(binding.reversal_attempt_id, completion)
+    else:
+        assert persisted_completion == []
+    assert journal.has_unresolved_work()  # The original observation is still historical.

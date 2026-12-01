@@ -4,9 +4,11 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-022
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-023
 before running. Also create the empty database re008_upgrade_<id> in the
-same instance. The caller verifies Docker isolation and removes the instance.
+same instance. Windows can instead use a temporary, loopback-only PostgreSQL 18
+cluster by providing its marked RE007_DISPOSABLE_NATIVE_DATA directory.
+The caller verifies isolation and removes the instance.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -72,7 +74,13 @@ def verified_connection():
         server_address = IPv4Address(os.environ.get("RE007_DISPOSABLE_SERVER_IP", ""))
     except ValueError:
         pytest.fail("a verified disposable container address is required")
-    if not server_address.is_private or server_address.is_loopback or server_address.is_unspecified:
+    native_root = os.environ.get("RE007_DISPOSABLE_NATIVE_DATA")
+    if native_root:
+        native_root = Path(native_root).resolve()
+        if (os.name != "nt" or server_address != IPv4Address(host) or native_root.name != f"intelsoc-pg-{token}"
+                or not native_root.joinpath("PG_VERSION").is_file()):
+            pytest.fail("the native disposable cluster must use a dedicated Windows data directory and loopback")
+    elif not server_address.is_private or server_address.is_loopback or server_address.is_unspecified:
         pytest.fail("the disposable server must use a private container address")
     def connect(*, upgrade=False):
         prefix = "re008_upgrade" if upgrade else "re007"
@@ -92,12 +100,15 @@ def verified_connection():
                 """
             ).fetchone()
             if actual != (
-                database, "re007", str(server_address), 5432, str(server_address),
+                database, "re007", str(server_address), int(port_text) if native_root else 5432, str(server_address),
                 connection.info.server_version, token,
             ) or not (
-                170000 <= connection.info.server_version < 180000
+                180000 <= connection.info.server_version < 190000 if native_root
+                else 170000 <= connection.info.server_version < 180000
             ):
                 raise RuntimeError("database failed disposable identity validation")
+            if native_root and Path(connection.execute("SHOW data_directory").fetchone()[0]).resolve() != native_root:
+                raise RuntimeError("database failed disposable data directory validation")
             connection.autocommit = False
             return connection
         except BaseException:
@@ -4245,3 +4256,112 @@ def test_postgres_endpoint_journal_preserves_uncertain_communication(
     for secret in {credential.value, credentials.current.value}:
         assert not any(secret in audit for _, audit in audits)
         assert secret.encode() not in path.read_bytes()
+def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_communication_world, operator_api, monkeypatch):
+    from hashlib import sha256
+
+    from app.response.action_protocol import _canonical_json, _encode_base64url, _wire_time
+    from app.response.agent_wire import REVERSAL_COMPLETION_HEADER
+    from app.response.dispatch import ResponseDispatchService
+    from app.response.domain import ActionType, AuthorizationMode, validate_action
+    from app.response.execution_persistence import OutcomeCode
+    from app.response.reversal_exchange import ReversalExchangeService
+    from app.response.reversal_protocol import (
+        ReversalBinding, _OBSERVATION_DOMAIN, read_reversal_authorization, require_linked_reversal_grant,
+        sign_reversal_ownership, verify_reversal_completion,
+    )
+    from test_response_execution import ephemeral_dispatch_key
+
+    w = agent_communication_world
+    request = replace(temporary_block(w.request), idempotency_key="reversal-exchange-original")
+    original = w.response.create_manual(request, w.admin, directly_authorized=True)
+    w.response.queue(original.action_id)
+    identity = replace(w.identity, action_id=original.action_id, attempt_id=uuid4())
+    dispatcher = ResponseDispatchService(connect=w.connect, signing_key=w.signing_key,
+                                         outcome_verifier=lambda binding: binding.outcome)
+    dispatcher.reserve(identity, lease_seconds=60)
+    original_wire = dispatcher.dispatch(identity)
+    dispatcher.acknowledge(identity, w.principal)
+    outcome = OutcomeCode.POSTCONDITION_VERIFIED
+    proof = dispatcher.verify_reported_outcome(identity, w.principal, outcome)
+    dispatcher.finalize_outcome(identity, w.principal, outcome, verification=proof)
+    observer, observation_trust = ephemeral_dispatch_key()
+    ownership_signer = w.signing_key
+
+    def db_time():
+        with w.connect() as connection:
+            return connection.execute("SELECT clock_timestamp()").fetchone()[0]
+
+    def own(binding):
+        return sign_reversal_ownership(binding, db_time(), ownership_signer)
+
+    service = ReversalExchangeService(device_id=w.device, connect=w.connect, signing_key=w.signing_key, ownership_verifier=own,
+        authorization_trust=w.trusted_keys, observer_trust=observation_trust, observer_key_id=observer.key_id)
+    current = db_time()
+    scope = ReversalBinding(original.action_id, identity.attempt_id, uuid4(), uuid4(), w.issued.credential_id,
+        uuid4(), uuid4(), sha256(original_wire).hexdigest(), "a" * 64,
+        validate_action(w.device, ActionType.UNBLOCK_IP, AuthorizationMode.MANUAL, original.parameters),
+        current, current, current+timedelta(seconds=30), current+timedelta(seconds=40), current+timedelta(seconds=45))
+    admin = authenticated_principal(w.admin.user_id, "administrator", session_id=operator_api.session_ids["admin"])
+    with pytest.raises(ResponseForbidden, match="ownership"):
+        service.prepare_delivery(scope, admin, reason="Synthetic forged ownership")
+    ownership_signer = observer
+    wire = service.prepare_delivery(scope, admin, reason="Synthetic independent reversal")
+    with pytest.raises(ResponseConflict):
+        service.prepare_delivery(scope, admin, reason="Synthetic duplicate reversal")
+    poll = {"reversal_journal_id": str(scope.journal_id)}
+    assert w.client.post(_AGENT_POLL, json=poll, headers=w.headers).status_code == 403
+    monkeypatch.setattr(w.client.app.state, "response_reversal_exchange", service, raising=False)
+    assert w.client.post(_AGENT_POLL, json={"reversal_journal_id": str(uuid4())}, headers=w.headers).status_code == 204
+    delivery = w.client.post(_AGENT_POLL, json=poll, headers=w.headers)
+    assert delivery.status_code == 200 and delivery.content == wire
+    offer = read_reversal_authorization(wire, w.trusted_keys, offer=True)
+
+    route = f"{_AGENT_API}/actions/{scope.reversal_action_id}"
+    body = {"attempt_id": str(scope.reversal_attempt_id)}
+    assert w.client.post(route+"/ack", json=body, headers=w.headers).status_code == 403
+    assert w.client.post(route+"/ack", json=body|{"reversal_offer_digest": "0"*64}, headers=w.headers).status_code == 409
+    ack = body | {"reversal_offer_digest": sha256(wire).hexdigest()}
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        calls = [callers.submit(w.client.post, route+"/ack", json=ack, headers=w.headers) for _ in range(2)]
+        issued, repeated = [call.result(timeout=10) for call in calls]
+    assert issued.status_code == repeated.status_code == 200 and issued.content == repeated.content
+    grant = read_reversal_authorization(issued.content, w.trusted_keys)
+    require_linked_reversal_grant(offer, grant)
+    assert w.client.post(route+"/ack", json=ack, headers=w.headers).content == issued.content
+    assert w.client.post(_AGENT_POLL, json=poll, headers=w.headers).status_code == 204
+
+    def receipt(signer):
+        payload = {"authorization_digest": sha256(issued.content).hexdigest(), "key_id": observer.key_id,
+            "outcome": "restored", "evidence_digest": "b"*64,
+            "acknowledged_at": _wire_time(grant.acknowledged_at), "checked_at": _wire_time(db_time())}
+        signature = signer._private_key.sign(_OBSERVATION_DOMAIN + _canonical_json(payload))
+        return _canonical_json({"payload": payload, "signature": _encode_base64url(signature)}).decode("ascii")
+
+    report = body | {"outcome": "postcondition_verified"}
+    forged = w.client.post(route+"/result", json=report|{"reversal_receipt": receipt(w.signing_key)}, headers=w.headers)
+    assert forged.status_code == 403
+    valid_report = report | {"reversal_receipt": receipt(observer)}
+    completions = []
+    for _ in range(2):
+        result = w.client.post(route+"/result", json=valid_report, headers=w.headers)
+        assert result.status_code == 200 and result.json() == body | {"state": "SUCCEEDED", "outcome_verified": True}
+        completions.append(result.headers[REVERSAL_COMPLETION_HEADER].encode("ascii"))
+    assert completions[0] == completions[1]
+    verify_reversal_completion(completions[0], w.trusted_keys, binding=grant,
+        authorization_digest=sha256(issued.content).hexdigest(),
+        receipt_digest=sha256(valid_report["reversal_receipt"].encode("ascii")).hexdigest())
+    _, audit = action_events(w.connect, scope.reversal_action_id)
+    for event in ("execution_reversal_offered", "execution_acknowledged",
+                  "execution_reversal_claim_authorized", "execution_outcome"):
+        assert audit.count(event) == 1
+    with w.connect() as connection:
+        saved = connection.execute("""SELECT original_attempt_id, receipt_digest FROM public.response_reversal_exchanges
+                                   WHERE attempt_id=%s""", (scope.reversal_attempt_id,)).fetchone()
+        assert saved == (identity.attempt_id, sha256(valid_report["reversal_receipt"].encode("ascii")).hexdigest())
+    with w.connect() as connection, pytest.raises(psycopg.errors.RaiseException):
+        connection.execute("UPDATE public.response_reversal_exchanges SET completion=%s WHERE attempt_id=%s",
+                           (b"untrusted", scope.reversal_attempt_id))
+    with w.connect() as connection, pytest.raises(psycopg.errors.ForeignKeyViolation):
+        connection.execute("UPDATE public.response_execution_attempts SET authorization_digest=%s WHERE attempt_id=%s",
+                           ("f"*64, identity.attempt_id))
+    assert w.response.get_action(original.action_id, w.admin).execution_state is ExecutionState.SUCCEEDED

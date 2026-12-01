@@ -1,6 +1,6 @@
 """Signed linkage between an approved reversal and one independently established effect."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -10,13 +10,15 @@ from cryptography.exceptions import InvalidSignature
 
 from .action_protocol import (
     MAX_LIFETIME, TrustedActionKeys, VerifiedActionAuthorization, _canonical_json, _decode_base64url,
-    _encode_base64url, _is_digest, _parse_time, _utc, _unique_object, _wire_time, _wire_uuid,
+    _encode_base64url, _is_digest, _parse_time, _parse_uuid, _utc, _unique_object, _wire_time, _wire_uuid,
 )
 from .action_signing_keys import ActionSigningKey
 from .domain import ActionSpec, AuthorizationMode, ROLLBACK_TYPES, validate_action, validate_rollback
 
 
 _DOMAIN = b"IntelSOC:response-reversal:v1\x00"
+_OFFER_DOMAIN = b"IntelSOC:response-reversal-offer:v1\x00"
+_OWNERSHIP_DOMAIN = b"IntelSOC:response-reversal-ownership:v1\x00"
 _OBSERVATION_DOMAIN = b"IntelSOC:response-reversal-observation:v1\x00"
 _MAX_BYTES = 4096
 _UUID_FIELDS = ("original_action_id", "original_attempt_id", "reversal_action_id", "reversal_attempt_id",
@@ -78,10 +80,21 @@ class ReversalBinding:
 
 def sign_reversal_binding(binding: ReversalBinding, signing_key: ActionSigningKey) -> bytes:
     """Encode a trusted caller's authorized binding. This primitive does not approve or dispatch work."""
+    return _sign(binding, signing_key, offer=False)
+
+
+def sign_reversal_offer(binding: ReversalBinding, signing_key: ActionSigningKey) -> bytes:
+    """Sign a delivery offer in a domain that cannot authorize a journal claim."""
+    return _sign(binding, signing_key, offer=True)
+
+
+def _sign(binding: ReversalBinding, signing_key: ActionSigningKey, *, offer: bool) -> bytes:
     if type(signing_key) is not ActionSigningKey or type(binding) is not ReversalBinding:
         raise ValueError("invalid reversal signer or binding")
     payload = binding.payload(signing_key.key_id)
-    signature = signing_key._private_key.sign(_DOMAIN + _canonical_json(payload))
+    if offer:
+        del payload["acknowledged_at"]
+    signature = signing_key._private_key.sign((_OFFER_DOMAIN if offer else _DOMAIN) + _canonical_json(payload))
     wire = _canonical_json({"payload": payload, "signature": _encode_base64url(signature)})
     if len(wire) > _MAX_BYTES:
         raise ValueError("reversal authorization exceeds size limit")
@@ -92,25 +105,86 @@ def verify_reversal_binding(wire: bytes, trusted: TrustedActionKeys, *, expected
                             earliest_at: datetime, latest_at: datetime) -> str:
     """Require exact expected scope and the entire authenticated time interval within the signed window."""
     try:
-        if (type(wire) is not bytes or not 0 < len(wire) <= _MAX_BYTES or type(trusted) is not TrustedActionKeys
-                or type(expected) is not ReversalBinding):
+        if type(expected) is not ReversalBinding:
             raise ValueError
-        envelope = json.loads(wire, object_pairs_hook=_unique_object)
-        if type(envelope) is not dict or envelope.keys() != {"payload", "signature"} or _canonical_json(envelope) != wire:
+        payload = _read_signed(wire, trusted, _DOMAIN)
+        if _canonical_json(expected.payload(payload["key_id"])) != _canonical_json(payload):
             raise ValueError
-        payload = envelope["payload"]
-        if type(payload) is not dict or not _is_digest(payload.get("key_id")):
-            raise ValueError
-        key = trusted.get(payload["key_id"])
-        canonical = _canonical_json(payload)
-        if key is None or _canonical_json(expected.payload(payload["key_id"])) != canonical:
-            raise ValueError
-        key.verify(_decode_base64url(envelope["signature"], 64), _DOMAIN + canonical)
         if not _utc(expected.issued_at) <= _utc(earliest_at) <= _utc(latest_at) < _utc(expected.expires_at):
             raise ValueError
         return payload["key_id"]
-    except (AttributeError, InvalidSignature, OverflowError, RecursionError, TypeError, ValueError):
+    except (AttributeError, InvalidSignature, KeyError, OverflowError, RecursionError, TypeError, ValueError):
         raise ValueError("invalid, expired or mismatched reversal authorization") from None
+
+
+def _read_signed(wire: bytes, trusted: TrustedActionKeys, domain: bytes) -> dict:
+    if type(wire) is not bytes or not 0 < len(wire) <= _MAX_BYTES or type(trusted) is not TrustedActionKeys:
+        raise ValueError
+    envelope = json.loads(wire, object_pairs_hook=_unique_object)
+    if type(envelope) is not dict or envelope.keys() != {"payload", "signature"} or _canonical_json(envelope) != wire:
+        raise ValueError
+    payload = envelope["payload"]
+    if type(payload) is not dict or not _is_digest(payload.get("key_id")):
+        raise ValueError
+    key = trusted.get(payload["key_id"])
+    if key is None:
+        raise ValueError
+    key.verify(_decode_base64url(envelope["signature"], 64), domain + _canonical_json(payload))
+    return payload
+
+
+def read_reversal_authorization(wire: bytes, trusted: TrustedActionKeys, *, offer: bool = False) -> ReversalBinding:
+    """Authenticate and decode historical wire bytes. Callers check authorization freshness separately."""
+    try:
+        payload = _read_signed(wire, trusted, _OFFER_DOMAIN if offer else _DOMAIN)
+        action = validate_action(_parse_uuid(payload["device_id"]), payload["action_type"],
+                                 payload["authorization_mode"], payload["parameters"])
+        issued = _parse_time(payload["issued_at"])
+        binding = ReversalBinding(*(_parse_uuid(payload[name]) for name in _UUID_FIELDS),
+            payload["original_authorization_digest"], payload["owned_effect_digest"], action,
+            issued if offer else _parse_time(payload["acknowledged_at"]), issued,
+            _parse_time(payload["expires_at"]), _parse_time(payload["lease_expires_at"]),
+            _parse_time(payload["execution_deadline"]))
+        expected = binding.payload(payload["key_id"])
+        if offer:
+            del expected["acknowledged_at"]
+        if _canonical_json(payload) != _canonical_json(expected):
+            raise ValueError
+        return binding
+    except (AttributeError, InvalidSignature, KeyError, OverflowError, RecursionError, TypeError, ValueError):
+        raise ValueError("invalid signed reversal token") from None
+
+
+def require_linked_reversal_grant(offer: ReversalBinding, grant: ReversalBinding) -> None:
+    """Permit only the acknowledgement and a narrower lifetime to differ from the signed offer."""
+    if (not offer.issued_at <= grant.acknowledged_at <= grant.issued_at < grant.expires_at <= offer.expires_at
+            or replace(grant, acknowledged_at=offer.acknowledged_at, issued_at=offer.issued_at,
+                       expires_at=offer.expires_at) != offer):
+        raise ValueError("reversal grant does not match the offered scope")
+
+
+def _ownership_payload(binding: ReversalBinding, checked_at: datetime, key_id: str) -> dict:
+    return {"key_id": key_id, "binding_digest": sha256(_canonical_json(binding.payload(key_id))).hexdigest(),
+            "checked_at": _wire_time(checked_at)}
+
+
+def sign_reversal_ownership(binding: ReversalBinding, checked_at: datetime, observer_key: ActionSigningKey) -> bytes:
+    """Serialize a trusted observer's independent read of the exact original effect."""
+    payload = _ownership_payload(binding, checked_at, observer_key.key_id)
+    signature = observer_key._private_key.sign(_OWNERSHIP_DOMAIN + _canonical_json(payload))
+    return _canonical_json({"payload": payload, "signature": _encode_base64url(signature)})
+
+
+def verify_reversal_ownership(wire: bytes, trusted: TrustedActionKeys, *, binding: ReversalBinding,
+                              observer_key_id: str) -> datetime:
+    try:
+        payload = _read_signed(wire, trusted, _OWNERSHIP_DOMAIN)
+        checked_at = _parse_time(payload["checked_at"])
+        if payload != _ownership_payload(binding, checked_at, observer_key_id):
+            raise ValueError
+        return checked_at
+    except (AttributeError, InvalidSignature, KeyError, OverflowError, RecursionError, TypeError, ValueError):
+        raise ValueError("invalid independent reversal ownership observation") from None
 
 
 @dataclass(frozen=True)
@@ -153,3 +227,34 @@ def verify_reversal_observation(wire: bytes, authorization: bytes, binding: Reve
         return ReversalObservation(payload["outcome"], payload["evidence_digest"], checked_at)
     except (AttributeError, InvalidSignature, OverflowError, RecursionError, TypeError, ValueError):
         raise ValueError("invalid, expired or mismatched reversal observation") from None
+
+_COMPLETION_DOMAIN = b"IntelSOC:response-reversal-completion:v1\x00"
+
+
+def _completion_payload(binding, authorization_digest, receipt_digest, outcome, key_id):
+    if (type(binding) is not ReversalBinding or outcome not in {"restored", "already_restored"}
+            or not all(_is_digest(digest) for digest in (authorization_digest, receipt_digest, key_id))):
+        raise ValueError("invalid reversal completion")
+    return {
+        "version": 1, "key_id": key_id, "device_id": _wire_uuid(binding.action.device_id),
+        "journal_id": _wire_uuid(binding.journal_id), "attempt_id": _wire_uuid(binding.reversal_attempt_id),
+        "authorization_digest": authorization_digest, "receipt_digest": receipt_digest, "outcome": outcome,
+    }
+
+
+def sign_reversal_completion(binding, authorization_digest, receipt_digest, outcome, signing_key: ActionSigningKey) -> bytes:
+    """Confirm that the backend durably accepted the independently verified receipt."""
+    payload = _completion_payload(binding, authorization_digest, receipt_digest, outcome, signing_key.key_id)
+    signature = signing_key._private_key.sign(_COMPLETION_DOMAIN + _canonical_json(payload))
+    return _canonical_json({"payload": payload, "signature": _encode_base64url(signature)})
+
+
+def verify_reversal_completion(wire, trusted, *, binding, authorization_digest, receipt_digest=None) -> None:
+    try:
+        payload = _read_signed(wire, trusted, _COMPLETION_DOMAIN)
+        expected = _completion_payload(binding, authorization_digest,
+                                       payload["receipt_digest"], payload["outcome"], payload["key_id"])
+        if payload != expected or (receipt_digest is not None and receipt_digest != payload["receipt_digest"]):
+            raise ValueError
+    except (AttributeError, InvalidSignature, KeyError, OverflowError, RecursionError, TypeError, ValueError):
+        raise ValueError("invalid signed reversal completion") from None
