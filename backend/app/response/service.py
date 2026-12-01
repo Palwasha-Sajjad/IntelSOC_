@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import logging
 import re
 from typing import Any
 from uuid import UUID, uuid4
@@ -190,7 +191,13 @@ def response_transaction(connect, repository=ResponseRepository):
             connection.isolation_level = IsolationLevel.READ_COMMITTED
             with connection.transaction(), connection.cursor(row_factory=dict_row) as cursor:
                 yield connection, repository(cursor)
-    except psycopg.Error:
+    except psycopg.Error as error:
+        # Keep database messages, statements, parameters and connection details out
+        # of both logs and client responses. SQLSTATE is enough to diagnose common
+        # deployment failures without exposing the contents of the database.
+        state = error.sqlstate
+        safe_state = state if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state) else "unavailable"
+        logging.getLogger(__name__).warning("response storage operation failed (sqlstate=%s)", safe_state)
         raise ResponseStorageError("response storage operation failed") from None
 
 
