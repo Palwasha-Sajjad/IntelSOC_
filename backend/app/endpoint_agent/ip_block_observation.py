@@ -36,12 +36,14 @@ def windows_ip_block_observed(raw: bytes, expected: tuple[IPBlockRule, IPBlockRu
         if type(rows) is not list or len(rows) > _MAX_OBJECTS:
             raise ValueError
         observed = []
+        names = {rule.name.casefold(): rule.name for rule in expected}
         for row in rows:
             if type(row) is not dict or type(row.get("name")) is not str:
                 raise ValueError
-            if row["name"] not in {rule.name for rule in expected}:
+            name = names.get(row["name"].casefold())
+            if name is None:
                 continue
-            if (row["source"] != "Local" or row["profile"] != "Any" or row["primary_status"] != "OK"
+            if (row["name"] != name or row["source"] != "Local" or row["profile"] != "Any" or row["primary_status"] != "OK"
                     or row["local_address"] != ["Any"] or type(row["remote_address"]) is not list
                     or len(row["remote_address"]) != 1 or row["protocol"] not in ("Any", 256)
                     or row["program"] != "Any" or row["package"] != "Any" or row["service"] != "Any"

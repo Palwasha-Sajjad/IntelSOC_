@@ -1,15 +1,22 @@
 """Validate read-only rule snapshots of both native platforms with inert fixtures."""
 
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_network
 import json
 from uuid import uuid4
 
 import pytest
 
-from app.endpoint_agent.ip_block import IPBlockRejected, admit_ip_block
+from test_endpoint_reversal_claim import reversal, persisted, profile, credential, setup, signing
+
+from app.endpoint_agent.ip_block import IPBlockRejected, admit_ip_block, owned_ip_block_rules
+from app.endpoint_agent.ip_block_effect import (
+    ControlledIPObservation, IPFirewallSnapshot, plan_expired_ip_mitigation, verify_ip_postcondition,
+)
 from app.endpoint_agent.ip_block_native import linux_block_plan, linux_unblock_plan, windows_block_plan, windows_unblock_plan
 from app.endpoint_agent.ip_block_observation import linux_ip_block_observed, windows_ip_block_absent, windows_ip_block_observed
+from app.endpoint_agent.timing import TimeBounds
 from app.response.domain import ActionType, AuthorizationMode, ProtectedTargets, validate_action
 
 
@@ -24,13 +31,17 @@ def _wire(value):
     return json.dumps(value).encode()
 
 
-def test_windows_requires_two_exact_active_local_rules(expected):
-    rules = [{"name": rule.name, "remote_address": [rule.remote_address], "direction": rule.direction.capitalize(),
+def _windows_rules(expected):
+    return [{"name": rule.name, "remote_address": [rule.remote_address], "direction": rule.direction.capitalize(),
               "enabled": "True", "action": "Block", "source": "Local", "profile": "Any", "primary_status": "OK",
               "local_address": ["Any"], "protocol": "Any", "program": "Any", "package": "Any", "service": "Any",
               "interface_alias": ["Any"], "interface_type": "Any", "local_port": ["Any"], "remote_port": ["Any"],
               "authentication": "NotRequired", "encryption": "NotRequired", "local_user": "Any",
               "remote_user": "Any", "remote_machine": "Any"} for rule in expected]
+
+
+def test_windows_requires_two_exact_active_local_rules(expected):
+    rules = _windows_rules(expected)
     assert windows_ip_block_observed(_wire(rules), expected)
     create = windows_block_plan(expected)
     remove = windows_unblock_plan(expected, _wire(rules), _wire(rules))
@@ -45,6 +56,7 @@ def test_windows_requires_two_exact_active_local_rules(expected):
         windows_block_plan((replace(expected[0], name="arbitrary' command"), expected[1]))
     assert not windows_ip_block_observed(_wire(rules[:1]), expected)
     assert not windows_ip_block_observed(_wire([*rules, rules[0]]), expected)
+    assert not windows_ip_block_observed(_wire([*rules, {"name": rules[0]["name"].upper()}]), expected)
     for key, value in (("enabled", "False"), ("source", "GroupPolicy"), ("action", "Allow"),
                        ("remote_address", [rules[1]["remote_address"][0], "10.8.0.5"])):
         assert not windows_ip_block_observed(_wire([rules[0], rules[1] | {key: value}]), expected)
@@ -85,3 +97,49 @@ def test_linux_requires_exact_drop_on_active_input_and_output_hooks(expected):
     assert not observed(table, *chains, {"rule": rules[0]["rule"] | {"chain": "output"}}, rules[1])
     with pytest.raises(IPBlockRejected):
         linux_ip_block_observed(b'{}', expected)
+
+
+@pytest.mark.parametrize("fault", [None, "packet_timeout", "wrong_attempt", "wrong_target", "management", "stale_rules"])
+def test_ip_observation_requires_independent_scoped_packet_and_rule_evidence(expected, fault):
+    at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    digest = "a" * 64
+    window = {"authorization_digest": digest, "started_at": at, "latest_at": at + timedelta(seconds=15)}
+    observations = ControlledIPObservation(digest, expected[0].remote_address, at, "observed_drop", "observed_drop", True)
+    rules = _wire(_windows_rules(expected))
+    snapshot = IPFirewallSnapshot("windows", rules, at, rules)
+    if fault == "stale_rules":
+        snapshot = replace(snapshot, captured_at=at - timedelta(seconds=1))
+    elif fault:
+        observations = replace(observations, **{
+            "packet_timeout": {"outbound": "timeout"},
+            "wrong_attempt": {"authorization_digest": "b" * 64},
+            "wrong_target": {"target": "10.1.0.13/32"},
+            "management": {"management_reachable": False},
+        }[fault])
+    if fault:
+        with pytest.raises(IPBlockRejected, match="packet evidence"):
+            verify_ip_postcondition(expected, snapshot, observations, blocked=True, **window)
+        return
+    first = verify_ip_postcondition(expected, snapshot, observations, blocked=True, **window)
+    assert first == verify_ip_postcondition(expected, snapshot, observations, blocked=True, **window)
+    restored = replace(observations, inbound="observed_delivery", outbound="observed_delivery")
+    cleared = replace(snapshot, active=b"[]", persistent=b"[]")
+    assert first != verify_ip_postcondition(expected, cleared, restored, blocked=False, **window)
+
+
+def test_expiry_plan_reopens_the_journal_and_preserves_exact_ownership(reversal):
+    saved, scope, _ = reversal
+    entry = saved.reopen().get(scope.original_action_id)
+    pair = owned_ip_block_rules(scope.original_action_id, entry.authorization.action)
+    end = entry.authorization.issued_at + timedelta(seconds=entry.authorization.action.duration_seconds)
+    rules = _wire(_windows_rules(pair))
+    snapshot = IPFirewallSnapshot("windows", rules, end, rules)
+    trust = {"trusted_keys": saved.config.trusted_keys}
+    assert plan_expired_ip_mitigation(entry, snapshot, timing=TimeBounds(end - timedelta(milliseconds=1), end), **trust) is None
+    assert plan_expired_ip_mitigation(entry, snapshot, timing=TimeBounds(end, end), **trust) == windows_unblock_plan(pair, rules, rules)
+    assert plan_expired_ip_mitigation(entry, replace(snapshot, active=b"[]", persistent=b"[]"),
+                                     timing=TimeBounds(end, end), **trust) is None
+    snapshot = replace(snapshot, persistent=_wire(_windows_rules(pair)[:1]))
+    with pytest.raises(IPBlockRejected, match="ownership"):
+        plan_expired_ip_mitigation(entry, snapshot, timing=TimeBounds(end, end), **trust)
+    assert saved.reopen().get(scope.original_action_id) == entry
