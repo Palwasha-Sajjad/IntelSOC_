@@ -149,12 +149,19 @@ def test_observer_review_dispatch_and_durable_journal_share_one_exact_release(re
     assert admitted_predecessor(r.repo, grant, signing.trusted, **(dispatch | {"successor_id":uuid4()})) is None
     r.repo.cursor.execute.return_value.fetchone.return_value = None
     assert admitted_predecessor(r.repo, grant, signing.trusted, **dispatch) is None
+    resumed = local.reopen(scan_release=grant)
+    unchanged = local.path.read_bytes()
+    assert resumed.has_unresolved_work()
+    assert not resumed.has_unresolved_work(scan_successor_id=successor.action_id)
+    with pytest.raises(JournalConflict):
+        resumed.has_unresolved_work(scan_successor_id=uuid4())
+    assert local.path.read_bytes() == unchanged
     new_ids = successor.action_id, uuid4()
     new_wire = local.wire(candidate=successor, attempt_id=new_ids[1], now=local.at, expires_at=local.at + timedelta(seconds=60))
     local.journal.receive(new_wire)
     with pytest.raises(JournalConflict):
         local.journal.begin_acknowledgement(*new_ids)
-    resumed = local.reopen(scan_release=grant)
+    assert resumed.has_unresolved_work(scan_successor_id=successor.action_id)
     assert resumed.begin_acknowledgement(*new_ids)
     assert resumed.confirm_acknowledgement(*new_ids)
     assert resumed.claim_instruction(*new_ids, expected_digest=sha256(new_wire).hexdigest())

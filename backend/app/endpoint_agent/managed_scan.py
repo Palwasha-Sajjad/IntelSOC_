@@ -55,7 +55,7 @@ class ManagedScanRuntime:
         if self._enabled:
             while not stop.is_set():
                 try:
-                    if self._pilot._journal.has_unresolved_work():
+                    if self._pilot._journal.has_unresolved_work(scan_successor_id=self._pilot._approved_action):
                         log.warning("Managed scan suspended: unresolved journal work")
                         break
                 except JournalError:
@@ -66,7 +66,9 @@ class ManagedScanRuntime:
                     log.info("Managed scan polling ended status=%s", result)
                     break
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=self._pilot._client.config.poll_interval)
+                    # Each scoped poll samples time, advertises readiness and withdraws it.
+                    config = self._pilot._client.config
+                    await asyncio.wait_for(stop.wait(), timeout=max(config.poll_interval, config.heartbeat_interval))
                 except TimeoutError:
                     continue
         if not stop.is_set():

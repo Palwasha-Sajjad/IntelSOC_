@@ -22,7 +22,7 @@ def main() -> int:
     from app.endpoint_agent.lab_scan_observer import PILOT_CREDENTIAL, PILOT_DEVICE, serve_once
     from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN, LabScanRuntime
     from app.endpoint_agent.managed_scan import ManagedObserverRuntime, ManagedScanRuntime
-    from app.endpoint_agent.native_scan import ClamAVScan, ScanUnavailable
+    from app.endpoint_agent.native_scan import ClamAVScan, ScanUnavailable, _protected_path
     from app.endpoint_agent.runtime import AgentRuntime
     from app.endpoint_agent.transport import HttpsTransport
     from app.response.action_protocol import _parse_uuid
@@ -61,8 +61,17 @@ def main() -> int:
             raise ValueError
         stage = "durable_journal"
         instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
-        journal = ExecutionJournal.reopen("/var/lib/intelsoc-response/journal/scan.sqlite3", config, store,
-                                          expected_instance_id=instance)
+        journal_path = os.environ.get("INTELSOC_RESPONSE_JOURNAL_PATH", "/var/lib/intelsoc-response/journal/scan.sqlite3")
+        release_file = os.environ.get("INTELSOC_RESPONSE_SCAN_RELEASE_FILE")
+        release = None
+        if release_file is not None:
+            stage = "signed_scan_release"
+            path, info = _protected_path(release_file, windows=False)
+            if info.st_nlink != 1 or not 0 < info.st_size <= 2048:
+                raise ValueError
+            with Path(path).open("rb") as source:
+                release = source.read(2049)
+        journal = ExecutionJournal.reopen(journal_path, config, store, expected_instance_id=instance, scan_release=release)
         stage = "managed_execution"
         adapter = ClamAVScan("/usr/bin/clamscan", PILOT_FIXTURE, "/var/lib/intelsoc-clamav")
         pilot = LabScanRuntime(config, journal, adapter, observer_uid=observer_uid, approved_action=action)

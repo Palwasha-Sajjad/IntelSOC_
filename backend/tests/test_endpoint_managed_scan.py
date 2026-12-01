@@ -79,6 +79,22 @@ def test_no_new_poll_after_supervisor_stop(persisted):
     heartbeat.run.assert_not_awaited()
 
 
+def test_empty_scan_poll_waits_for_heartbeat_interval(persisted, monkeypatch):
+    managed, pilot, heartbeat = _compose(persisted, enabled=True)
+    pilot.run_once.return_value = ScanStep.NO_DELIVERY
+    stop = Event()
+
+    async def wait_for(wait, *, timeout):
+        assert timeout >= persisted.config.heartbeat_interval
+        stop.set()
+        await wait
+
+    monkeypatch.setattr("app.endpoint_agent.managed_scan.asyncio.wait_for", wait_for)
+    run(managed.run(stop))
+    pilot.run_once.assert_awaited_once()
+    heartbeat.run.assert_not_awaited()
+
+
 def test_managed_observer_stop_drains_the_independent_listener():
     ready = ThreadEvent()
     drained = ThreadEvent()

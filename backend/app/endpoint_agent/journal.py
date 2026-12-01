@@ -467,14 +467,30 @@ class ExecutionJournal:
         """Persist a future observation-delivery marker. Unverified effects remain unresolved."""
         return self._change(action_id, attempt_id, _STATE.REPORTED) is not None
 
-    def has_unresolved_work(self) -> bool:
+    def has_unresolved_work(self, *, scan_successor_id: UUID | None = None) -> bool:
         """Report the local barrier without transitioning any attempt."""
         placeholders = ",".join("?" for _ in _UNRESOLVED)
         with self._transaction(read_only=True) as db:
             if self._has_reversal_claim(db):
                 return True
+            predecessor = None
+            if scan_successor_id is not None:
+                if db.execute("SELECT 1 FROM receipts WHERE action_id=?", (_wire_uuid(scan_successor_id),)).fetchone():
+                    return True
+                if self._scan_release is not None:
+                    now = self._checked_now()
+                    try:
+                        grant = verify_scan_release(self._scan_release, self._config.trusted_keys, now=now)
+                    except ValueError:
+                        raise JournalConflict("signed scan release is unavailable or expired") from None
+                    self._scan_release_predecessor(db, grant, scan_successor_id, self._current_credential().identifier, now)
+                    predecessor = grant.action_id
             rows = db.execute(f"SELECT * FROM receipts WHERE state IN ({placeholders})", _UNRESOLVED)
-            return any(self._primary_unresolved(db, self._entry(row)) for row in rows)
+            for row in rows:
+                entry = self._entry(row)
+                if entry.authorization.action_id != predecessor and self._primary_unresolved(db, entry):
+                    return True
+            return False
 
     def primary_completion_enabled(self) -> bool:
         with self._transaction(read_only=True) as db:
@@ -868,6 +884,13 @@ class ExecutionJournal:
             grant = verify_scan_release(self._scan_release, self._config.trusted_keys, now=at, key_id=successor.key_id)
         except ValueError:
             raise JournalConflict("signed scan release is not valid for this successor") from None
+        if (successor.action.action_type is not ActionType.SCAN_ENDPOINT
+                or successor.action.mode is not AuthorizationMode.MANUAL
+                or successor.action.parameters.model_dump() != {"profile": "pilot-file"}):
+            raise JournalConflict("signed scan release requires a manual pilot scan")
+        return self._scan_release_predecessor(db, grant, successor.action_id, successor.credential_id, at)
+
+    def _scan_release_predecessor(self, db, grant, successor_id, credential_id, at) -> UUID:
         row = db.execute("SELECT * FROM receipts WHERE action_id=?", (str(grant.action_id),)).fetchone()
         if row is None:
             raise JournalConflict("signed scan release requires its original journal record")
@@ -878,12 +901,11 @@ class ExecutionJournal:
             and (grant.action_id, grant.attempt_id, grant.authorization_digest)
             == (previous.action_id, previous.attempt_id, older.digest)
             and (grant.successor_id, grant.journal_id, grant.device_id, grant.credential_id)
-            == (successor.action_id, self.instance_id, self._config.device_id, successor.credential_id)
+            == (successor_id, self.instance_id, self._config.device_id, credential_id)
             and previous.credential_id == grant.credential_id
-            and all(item.action.action_type is ActionType.SCAN_ENDPOINT
-                    and item.action.mode is AuthorizationMode.MANUAL
-                    and item.action.parameters.model_dump() == {"profile": "pilot-file"}
-                    for item in (previous, successor))
+            and previous.action.action_type is ActionType.SCAN_ENDPOINT
+            and previous.action.mode is AuthorizationMode.MANUAL
+            and previous.action.parameters.model_dump() == {"profile": "pilot-file"}
         ):
             raise JournalConflict("signed scan release does not match its original journal record")
         return grant.action_id
