@@ -231,7 +231,7 @@ class ReversalExchangeService(ResponseReversalService):
         return wire
 
     def finalize_delivery(self, identity: AttemptIdentity, principal: AgentPrincipal, receipt: bytes, *,
-                          expected_outcome: OutcomeCode):
+                          expected_outcome: OutcomeCode, confirmation_only: bool = False):
         _require_agent(identity, principal)
         if identity.device_id != self._device_id:
             raise ResponseForbidden("reversal observer is scoped to a different device")
@@ -247,6 +247,8 @@ class ReversalExchangeService(ResponseReversalService):
                         and attempt.state in {AttemptState.SUCCEEDED, AttemptState.NO_OP}):
                     return attempt, bytes(delivery["completion"])
                 raise ResponseConflict("reversal outcome is already recorded")
+            if confirmation_only:
+                raise ResponseConflict("reversal completion has not been committed")
             now = repo.now()
             self._require_live(attempt, now)
             if delivery["claim_authorization"] is None or attempt.state is not AttemptState.EXECUTING:

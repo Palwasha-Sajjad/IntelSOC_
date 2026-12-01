@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, BeforeValidator, Field, SecretStr, StringConstraints, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, SecretStr, StrictBool, StringConstraints, field_validator
 
 from app.api.response_schemas import Page, ResponseRequest
 from app.api.routes.response import (
@@ -299,6 +299,7 @@ class OutcomeRequest(AcknowledgeRequest):
                                                        pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
     reversal_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_LIVE_RECEIPT,
                                                       pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
+    reversal_confirmation_only: StrictBool = False
 
 
 class AttemptAccepted(BaseModel):
@@ -444,13 +445,15 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
 def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: Response,
                    agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if body.reversal_confirmation_only and body.reversal_receipt is None:
+        raise _error(422, "invalid_request", "Missing reversal receipt")
     if body.reversal_receipt is not None:
         if body.observer_receipt is not None or body.outcome not in {OutcomeCode.POSTCONDITION_VERIFIED, OutcomeCode.ALREADY_SATISFIED}:
             raise _error(422, "invalid_request", "Invalid reversal outcome")
         exchange = _require_reversal_exchange(reversal)
         identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)
         attempt, completion = _invoke(exchange.finalize_delivery, identity, agent, body.reversal_receipt.encode("ascii"),
-                          expected_outcome=body.outcome)
+                          expected_outcome=body.outcome, confirmation_only=body.reversal_confirmation_only)
         response.headers[REVERSAL_COMPLETION_HEADER] = completion.decode("ascii")
         return OutcomeAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state, outcome_verified=True)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)

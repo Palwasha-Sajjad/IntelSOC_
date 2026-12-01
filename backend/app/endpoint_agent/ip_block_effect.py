@@ -1,13 +1,17 @@
 """Validate scoped native readback and controlled traffic observations for IP actions."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 
 from app.response.action_protocol import _canonical_json, _is_digest, _utc, _wire_time
 from app.response.domain import ActionType, ProtectedTargets
+from app.response.reversal_protocol import (
+    ReversalObservation, read_reversal_authorization, sign_reversal_observation,
+)
 from app.response.signed_actions import verify_action_envelope
 
+from .config import detect_platform
 from .ip_block import IPBlockRejected, owned_ip_block_rules
 from .ip_block_native import _validated_pair, linux_unblock_plan, windows_unblock_plan
 from .ip_block_observation import linux_ip_block_observed, windows_ip_block_absent, windows_ip_block_observed
@@ -51,6 +55,31 @@ class ControlledIPObservation:
     management_reachable: bool
 
 
+def ip_ownership_digest(original_digest: str, pair) -> str:
+    """Identify the exact owned rule pair independently of native handles or capture time."""
+    _validated_pair(pair)
+    if not _is_digest(original_digest):
+        raise IPBlockRejected("invalid original authorization digest")
+    return sha256(_canonical_json({"authorization_digest": original_digest,
+                                  "rules": [asdict(rule) for rule in pair]})).hexdigest()
+
+
+def _authorized_ip_unblock(wire: bytes, original: JournalEntry, trust, identity):
+    binding = read_reversal_authorization(wire, trust)
+    if (type(original) is not JournalEntry or original.state is not JournalState.REPORTED
+            or binding.action.action_type is not ActionType.UNBLOCK_IP
+            or (binding.action.device_id, binding.credential_id, binding.journal_id) != identity):
+        raise IPBlockRejected("invalid IP reversal identity")
+    primary = verify_action_envelope(original._wire, trusted_keys=trust, expected_device_id=identity[0],
+        expected_credential_id=original.authorization.credential_id, now=original.received_at,
+        protected_targets=ProtectedTargets())
+    if primary != original.authorization or original.digest != binding.original_authorization_digest:
+        raise IPBlockRejected("invalid original IP authorization")
+    pair = owned_ip_block_rules(primary.action_id, primary.action)
+    binding.match_original(primary, original._wire, ip_ownership_digest(original.digest, pair))
+    return binding, pair
+
+
 def verify_ip_postcondition(pair, snapshot: IPFirewallSnapshot, packets: ControlledIPObservation, *,
                             authorization_digest: str, started_at: datetime, latest_at: datetime,
                             blocked: bool) -> str:
@@ -79,6 +108,24 @@ def verify_ip_postcondition(pair, snapshot: IPFirewallSnapshot, packets: Control
         "persistent_digest": sha256(snapshot.persistent).hexdigest() if snapshot.persistent is not None else None,
         "management_reachable": True,
     })).hexdigest()
+
+
+def observe_ip_unblock(wire: bytes, original: JournalEntry, *, identity, trust, observer_key,
+                       timing: TimeBounds, native_finished_at: datetime,
+                       snapshot: IPFirewallSnapshot, packets: ControlledIPObservation) -> bytes:
+    """Issue a receipt in the protected observer after independently collecting both readbacks."""
+    binding, pair = _authorized_ip_unblock(wire, original, trust, identity)
+    if (type(timing) is not TimeBounds or not timing.fits_window(binding.issued_at, binding.expires_at)
+            or type(snapshot) is not IPFirewallSnapshot or snapshot.platform != detect_platform()
+            or not _utc(binding.issued_at) <= _utc(native_finished_at) <= _utc(timing.latest)):
+        raise IPBlockRejected("independent IP verification window is unavailable")
+    digest = verify_ip_postcondition(pair, snapshot, packets, authorization_digest=sha256(wire).hexdigest(),
+                                    started_at=native_finished_at, latest_at=timing.latest, blocked=False)
+    checked_at = max(_utc(snapshot.captured_at), _utc(packets.observed_at))
+    if _utc(timing.latest) - checked_at > timedelta(seconds=30):
+        raise IPBlockRejected("independent IP evidence is stale")
+    return sign_reversal_observation(wire, binding, ReversalObservation("restored", digest, checked_at),
+                                     authorization_trust=trust, observer_key=observer_key)
 
 
 def plan_expired_ip_mitigation(entry: JournalEntry, snapshot: IPFirewallSnapshot, *,

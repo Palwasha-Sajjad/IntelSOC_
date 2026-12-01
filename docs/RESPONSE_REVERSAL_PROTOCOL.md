@@ -41,6 +41,13 @@ confirmation cannot close another attempt or remove an unrelated historical
 barrier. The managed reversal candidate requires version 4, authenticated
 timing and a separate observer pin before polling.
 
+On restart with a stored signed observer receipt, the managed service makes
+one confirmation-only request for the exact receipt and attempt before
+polling. The backend returns only an existing signed completion. This
+works after the original authorization expires because it grants no new
+execution or finalization. A conflict, missing receipt or rejected signature
+leaves the local claim blocked for reconciliation.
+
 The default application and launchers leave the exchange and native
 reversal runtime disabled. A protected ownership provider, native actuator
 and independent effect observer must be present before enabling the
@@ -54,13 +61,22 @@ digest and exact target. It also requires independent confirmation that
 the management path remains reachable. Packet timeouts alone are
 insufficient. A controlled packet source on each OS is still required.
 
-Native command preparation generates two exact, locally owned NetSecurity
-rules or a single nftables JSON transaction. Removal requires exact matches
-from both Windows policy stores or exact Linux rule handles from the
-dedicated table. The expiry planner derives its upper deadline from the
+The candidate `unblock_ip` actuator verifies the committed grant and the
+original signed authorization, then consumes a separate native claim before
+reading live inventory and submitting removal. Windows requires exact
+matches from both NetSecurity policy stores. Linux requires exact kernel
+handles from the dedicated nftables table. A native timeout, partial
+inventory or uncertain outcome retains the claim. The independent receipt
+requires both exact readback and controlled traffic evidence collected
+after native completion. See [NetSecurity removal](https://learn.microsoft.com/en-us/powershell/module/netsecurity/remove-netfirewallrule)
+and the [nftables manual](https://www.netfilter.org/projects/nftables/manpage.html).
+
+The expiry planner derives its upper deadline from the
 signed issuance time plus the mitigation duration. After a process
 restart it can use the original durable claim, a fresh authenticated time
 interval and a fresh native inventory to prepare the same exact cleanup.
 An ambiguous or partial inventory requires explicit review. Native change
-dispatch and timed enforcement still need a protected actuator and
-supervisor. The plans and verifier perform no firewall writes.
+dispatch for `block_ip` still needs a signed acknowledged start permit
+and an installed expiry supervisor. The `unblock_ip` actuator defaults to
+disabled and still needs isolated service, local claim store and independent
+inventory and packet providers on both operating systems.

@@ -194,6 +194,24 @@ class ReversalObservation:
     checked_at: datetime
 
 
+def sign_reversal_observation(authorization: bytes, binding: ReversalBinding, observation: ReversalObservation, *,
+                              authorization_trust: TrustedActionKeys, observer_key: ActionSigningKey) -> bytes:
+    """Sign a postcondition already established inside the independently trusted observer."""
+    if (type(authorization) is not bytes or type(observation) is not ReversalObservation
+            or type(observer_key) is not ActionSigningKey or observation.outcome not in ("restored", "already_restored")
+            or not _is_digest(observation.evidence_digest)):
+        raise ValueError("invalid reversal observation")
+    key = verify_reversal_binding(authorization, authorization_trust, expected=binding,
+                                  earliest_at=observation.checked_at, latest_at=observation.checked_at)
+    if key == observer_key.key_id or authorization_trust.get(observer_key.key_id) is not None:
+        raise ValueError("the independent observer key must be separate")
+    payload = {"authorization_digest": sha256(authorization).hexdigest(), "key_id": observer_key.key_id,
+               "outcome": observation.outcome, "evidence_digest": observation.evidence_digest,
+               "acknowledged_at": _wire_time(binding.acknowledged_at), "checked_at": _wire_time(observation.checked_at)}
+    sig = observer_key._private_key.sign(_OBSERVATION_DOMAIN + _canonical_json(payload))
+    return _canonical_json({"payload": payload, "signature": _encode_base64url(sig)})
+
+
 def verify_reversal_observation(wire: bytes, authorization: bytes, binding: ReversalBinding, *,
                                 authorization_trust: TrustedActionKeys, observer_trust: TrustedActionKeys,
                                 observer_key_id: str, acknowledged_at: datetime, now: datetime) -> ReversalObservation:

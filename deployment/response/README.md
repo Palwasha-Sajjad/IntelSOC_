@@ -276,3 +276,27 @@ the unit configuration. Existing Windows tests exercise the current account's
 native vault when run on Windows. Service-account profile persistence, SCM
 and systemd supervision, and host-level filesystem controls require the
 disposable-host checks above.
+
+### Consolidated IP pair acceptance
+
+1. Keep native execution and automatic response disabled. Validate the
+   installed Windows SCM and Linux systemd lifecycles, credential storage,
+   protected actuator claim store, observer key separation and management
+   reachability on one disposable host per platform. An endpoint with
+   missing prerequisites must stay capability-free.
+2. Complete the primary action's acknowledged permit and the independent
+   packet collector and expiry supervisor before enabling the pair. With
+   separate operator approval, use the dashboard to block and unblock one
+   exact disposable test address per platform. Confirm both directions,
+   management reachability and unchanged unrelated rules in each case.
+3. Repeat acceptance with a service restart after a native claim, a lost
+   result response and a timed expiry. The original action must never run
+   again. Only committed completion can be recovered automatically. An
+   uncertain outcome stays blocked. Keep automatic response disabled.
+
+For the unresolved Defender attempt, inspect the retained Windows process
+termination audit and Defender Operational completion or failure events on
+the original endpoint. Pair by the known process creation record, process
+identity and timestamp window. Record bounded event IDs, times and exit
+status. Preserve the existing attempt if those records are absent or
+inconclusive.

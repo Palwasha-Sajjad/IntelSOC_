@@ -519,6 +519,35 @@ class ExecutionJournal:
                 raise JournalConflict("conflicting reversal observation")
         return observed
 
+    def pending_reversal_confirmation(self, *, observer_trust: TrustedActionKeys,
+                                      observer_key_id: str) -> tuple[ReversalBinding, bytes, ReversalObservation] | None:
+        """Read one pending signed result without granting execution eligibility."""
+        with self._transaction(read_only=True) as db:
+            if db.execute("PRAGMA user_version").fetchone() != (_REVERSAL_COMPLETION_VERSION,):
+                raise JournalConflict("reversal confirmation requires an explicitly upgraded journal")
+            rows = db.execute("""SELECT claim.attempt_id, claim.digest, claim.envelope, observation.receipt
+                FROM reversal_claims claim LEFT JOIN reversal_observations observation USING (attempt_id)
+                LEFT JOIN reversal_completions completion USING (attempt_id)
+                WHERE completion.attempt_id IS NULL LIMIT 2""").fetchall()
+            if not rows:
+                return None
+            if len(rows) != 1 or rows[0][3] is None:
+                raise JournalConflict("unresolved reversal has no recoverable completion")
+            attempt, digest, authorization, receipt = rows[0]
+            try:
+                binding = read_reversal_authorization(authorization, self._config.trusted_keys)
+                if (digest != sha256(authorization).hexdigest() or attempt != str(binding.reversal_attempt_id)
+                        or binding.action.device_id != self._config.device_id or binding.journal_id != self.instance_id
+                        or binding.credential_id != self._current_credential().identifier):
+                    raise ValueError
+                checked = _parse_time(_bounded_json(receipt, 1500)["payload"]["checked_at"])
+                observed = verify_reversal_observation(receipt, authorization, binding,
+                    authorization_trust=self._config.trusted_keys, observer_trust=observer_trust,
+                    observer_key_id=observer_key_id, acknowledged_at=binding.acknowledged_at, now=checked)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise JournalAuthorizationError("reversal confirmation evidence does not match the claim") from None
+            return binding, receipt, observed
+
     def mark_reversal_completed(self, attempt_id: UUID, completion: bytes) -> bool:
         if type(attempt_id) is not UUID:
             raise JournalAuthorizationError("invalid reversal completion identity")

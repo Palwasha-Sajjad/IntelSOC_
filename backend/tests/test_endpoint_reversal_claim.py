@@ -167,13 +167,15 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
                                    "reversal_offer_digest": sha256(offer).hexdigest()}
                 return AgentReply(200, headers, grant)
             assert path == api + "/result" and request["reversal_receipt"] == receipt.decode("ascii")
+            assert request.get("reversal_confirmation_only", False) == (saved.at > binding.expires_at)
             if failure != "lost_completion":
                 headers += ((REVERSAL_COMPLETION_HEADER, completion.decode("ascii")),)
             return AgentReply(200, headers, _canonical_json({"attempt_id": str(binding.reversal_attempt_id),
                                                            "state": "SUCCEEDED", "outcome_verified": True}))
 
-    async def native_effect(claim, received):
+    async def native_effect(claim, received, authorization):
         assert received == binding and claim.digest == sha256(grant).hexdigest()
+        assert authorization == grant
         with sqlite3.connect(saved.path) as db:
             assert db.execute("SELECT envelope FROM reversal_claims").fetchone() == (grant,)
 
@@ -214,3 +216,19 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
     else:
         assert persisted_completion == []
     assert journal.has_unresolved_work()  # The original observation is still historical.
+
+    if failure == "lost_completion":
+        saved.at = binding.expires_at + timedelta(minutes=1)
+        failure = None
+        seen.clear()
+        asyncio.run(run())
+        assert seen == [api + "/result"]
+        native.assert_awaited_once()
+        observer_call.assert_awaited_once()
+        with sqlite3.connect(saved.path) as db:
+            assert db.execute("SELECT completion FROM reversal_completions").fetchall() == [(completion,)]
+    if failure == "observer_failed":
+        seen.clear()
+        asyncio.run(run())
+        assert not seen
+        native.assert_awaited_once()

@@ -4341,9 +4341,11 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
     forged = w.client.post(route+"/result", json=report|{"reversal_receipt": receipt(w.signing_key)}, headers=w.headers)
     assert forged.status_code == 403
     valid_report = report | {"reversal_receipt": receipt(observer)}
+    recovery = valid_report | {"reversal_confirmation_only": True}
+    assert w.client.post(route+"/result", json=recovery, headers=w.headers).status_code == 409
     completions = []
-    for _ in range(2):
-        result = w.client.post(route+"/result", json=valid_report, headers=w.headers)
+    for request in (valid_report, recovery):
+        result = w.client.post(route+"/result", json=request, headers=w.headers)
         assert result.status_code == 200 and result.json() == body | {"state": "SUCCEEDED", "outcome_verified": True}
         completions.append(result.headers[REVERSAL_COMPLETION_HEADER].encode("ascii"))
     assert completions[0] == completions[1]

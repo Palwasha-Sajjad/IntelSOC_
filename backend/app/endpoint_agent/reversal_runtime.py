@@ -14,6 +14,7 @@ from app.response.reversal_protocol import (
 
 from .client import AgentClient, _json_response
 from .config import AgentCredential, AgentError, ConfigurationError
+from .ip_block_actuator import NativeIPChangeError
 from .journal import ExecutionJournal, JournalError
 from .lab_scan_runtime import LabScanTransport, _ACTION_ROOT
 from .runtime import AgentRuntime
@@ -58,15 +59,18 @@ class ReversalClient(AgentClient):
             raise ProtocolError("reversal grant differs from the delivered offer") from None
         return grant, wire
 
-    async def report_reversal(self, credential, grant, receipt, observed):
+    async def report_reversal(self, credential, grant, receipt, observed, *, confirmation_only=False):
         if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_LIVE_RECEIPT or not receipt.isascii():
             raise ProtocolError("invalid independent reversal receipt")
         restored = observed.outcome == "restored"
         attempt = str(grant.reversal_attempt_id)
-        reply = await self._post(f"{_ACTION_ROOT}{grant.reversal_action_id}/result", {
+        body = {
             "attempt_id": attempt, "outcome": "postcondition_verified" if restored else "already_satisfied",
             "reversal_receipt": receipt.decode("ascii"),
-        }, credential=credential)
+        }
+        if confirmation_only:
+            body["reversal_confirmation_only"] = True
+        reply = await self._post(f"{_ACTION_ROOT}{grant.reversal_action_id}/result", body, credential=credential)
         if reply.status != 200 or _json_response(reply) != {
             "attempt_id": attempt, "state": "SUCCEEDED" if restored else "NO_OP", "outcome_verified": True,
         }:
@@ -116,8 +120,17 @@ class ManagedReversalRuntime:
             await self._heartbeat.run(stop)
             return
         while self._enabled and not stop.is_set():
-            stage = "timing_heartbeat"
+            stage = "pending_confirmation"
             try:
+                pending = self._journal.pending_reversal_confirmation(observer_trust=self._observer_trust,
+                                                                       observer_key_id=self._observer_key_id)
+                if pending is not None:
+                    grant, receipt, observed = pending
+                    completion = await self._client.report_reversal(self._credential, grant, receipt, observed,
+                                                                   confirmation_only=True)
+                    self._journal.mark_reversal_completed(grant.reversal_attempt_id, completion)
+                    break
+                stage = "timing_heartbeat"
                 await self._heartbeat._client.heartbeat(self._credential, timing=self._timing)
                 if self._timing.bounds() is None:
                     raise ProtocolError("authenticated reversal timing is unavailable")
@@ -149,7 +162,7 @@ class ManagedReversalRuntime:
                     if claim is None:
                         raise ProtocolError("reversal claim already exists")
                     stage = "native_reversal"
-                    await self._execute(claim, grant)
+                    await self._execute(claim, grant, authorization)
                     stage = "independent_outcome"
                     receipt = await self._observe_outcome(grant, authorization)
                     await self._wait_window(grant)
@@ -160,6 +173,10 @@ class ManagedReversalRuntime:
                     stage = "journal_completion"
                     self._journal.mark_reversal_completed(grant.reversal_attempt_id, completion)
                     break
+            except NativeIPChangeError as error:
+                log.warning("Managed reversal paused stage=%s reason=%s exit_code=%s",
+                            stage, error.stage, error.exit_code)
+                break
             except (AgentError, OSError, ValueError) as error:
                 if isinstance(error, JournalError):
                     reason = "journal_rejected"
