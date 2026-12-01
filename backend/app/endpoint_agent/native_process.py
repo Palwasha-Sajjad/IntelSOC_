@@ -1,5 +1,6 @@
 """Journal-gated termination of a locally created disposable lab process."""
 
+from asyncio import to_thread
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ from uuid import UUID
 
 from app.response.domain import ActionType, AuthorizationMode, ProcessParameters, executable_identity
 
+from .config import AgentCredential
 from .journal import ExecutionJournal, JournalState, LocalObservation
+from .lab_scan_runtime import LabScanClient
 
 
 def _now():
@@ -133,3 +136,25 @@ def run_journal_process(journal: ExecutionJournal, action_id: UUID, attempt_id: 
     if not journal.record_outcome(action_id, attempt_id, observation):
         return None
     return observation
+
+
+async def report_disposable_process(journal: ExecutionJournal, client: LabScanClient, credential: AgentCredential, action_id: UUID,
+                                    attempt_id: UUID, *, expected_digest: str, target: DisposableProcess,
+                                    read_observer_receipt) -> bool:
+    """Execute an already acknowledged claim and relay only independently supplied evidence."""
+    if (type(journal) is not ExecutionJournal or type(client) is not LabScanClient
+            or type(credential) is not AgentCredential
+            or client.config is not journal._config or not callable(read_observer_receipt)):
+        return False
+    entry = journal.get(action_id)
+    if entry is None or entry.authorization.credential_id != credential.identifier:
+        return False
+    result = await to_thread(run_journal_process, journal, action_id, attempt_id,
+                             expected_digest=expected_digest, target=target)
+    if result is not LocalObservation.EFFECT_UNVERIFIED:
+        return False
+    receipt = await read_observer_receipt(attempt_id)
+    if receipt is None:
+        return False
+    await client.report_observed(action_id, attempt_id, credential, receipt)
+    return journal.mark_reported(action_id, attempt_id)

@@ -27,6 +27,7 @@ from .lab_scan_receipt import (
     LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT, PILOT_FIXTURE as PILOT_FIXTURE, PILOT_FIXTURE_DIGEST,
     observed_clean_file as _observed_clean_file,
 )
+from .process_verification import ProcessExitVerifier
 from .service import ResponseForbidden
 
 
@@ -165,9 +166,9 @@ class LabScanExecutionService(ResponseExecutionService):
 
     requires_defender_timing = False
 
-    def __init__(self, verifier: LabClamAVVerifier | LabDefenderVerifier, **kwargs):
-        if type(verifier) not in (LabClamAVVerifier, LabDefenderVerifier):
-            raise ValueError("a pinned lab scan verifier is required")
+    def __init__(self, verifier: LabClamAVVerifier | LabDefenderVerifier | ProcessExitVerifier, **kwargs):
+        if type(verifier) not in (LabClamAVVerifier, LabDefenderVerifier, ProcessExitVerifier):
+            raise ValueError("a pinned lab outcome verifier is required")
         super().__init__(outcome_verifier=verifier, **kwargs)
 
     @classmethod
@@ -198,6 +199,16 @@ class LabScanExecutionService(ResponseExecutionService):
             service._timing_scope = (action_id, device_id, credential_id)
         return service
 
+    @classmethod
+    def live_process(cls, *, scope, authorization_trust, observer_trust, observer_key_id, read_envelope, **kwargs):
+        receipt = ContextVar("pilot_process_receipt", default=None)
+        verifier = ProcessExitVerifier(scope=scope, authorization_trust=authorization_trust,
+            observer_trust=observer_trust, observer_key_id=observer_key_id, read_envelope=read_envelope,
+            read_receipt=lambda _: receipt.get())
+        service = cls(verifier, **kwargs)
+        service._live_receipt = receipt
+        return service
+
     def acknowledge_with_timing(self, identity, principal, nonce):
         if (not self.requires_defender_timing or not valid_timing_nonce(nonce)
                 or (identity.action_id, identity.device_id, identity.credential_id) != self._timing_scope):
@@ -223,10 +234,12 @@ class LabScanExecutionService(ResponseExecutionService):
 
     def _verification_expiry(self, binding, lease_expires_at, now):
         expires = super()._verification_expiry(binding, lease_expires_at, now)
-        return min(expires, binding.authorization_expires_at) if self.requires_defender_timing else expires
+        if self.requires_defender_timing or type(self._outcome_verifier) is ProcessExitVerifier:
+            return min(expires, binding.authorization_expires_at)
+        return expires
 
     def _evaluate_outcome_verifier(self, verifier, binding, now):
-        if self.requires_defender_timing:
+        if self.requires_defender_timing or type(verifier) is ProcessExitVerifier:
             return verifier.verify_at(binding, now)
         return super()._evaluate_outcome_verifier(verifier, binding, now)
 

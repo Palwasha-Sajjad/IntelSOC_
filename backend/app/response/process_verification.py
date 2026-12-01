@@ -1,26 +1,15 @@
 """Check an independently observed process exit against the signed attempt."""
 
-from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 from uuid import UUID
+from cryptography.exceptions import InvalidSignature
 
 from .action_protocol import MAX_ENVELOPE_BYTES, TrustedActionKeys, _utc, verify_action_envelope
 from .domain import ActionType, ProcessParameters, ProtectedTargets, executable_identity
 from .execution import OutcomeBinding
 from .execution_persistence import OutcomeCode
-
-
-@dataclass(frozen=True)
-class ProcessExitObservation:
-    """Positive exit evidence captured by a trusted observer holding the process identity."""
-
-    attempt_id: UUID
-    authorization_digest: str
-    pid: int
-    started_at: datetime
-    executable: str
-    exited_at: datetime
+from .process_receipt import ProcessExitObservation, read_process_exit
 
 
 def verify_process_exit(binding: OutcomeBinding, wire: bytes, observation: ProcessExitObservation, *,
@@ -52,3 +41,33 @@ def verify_process_exit(binding: OutcomeBinding, wire: bytes, observation: Proce
         return OutcomeCode.POSTCONDITION_VERIFIED
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None
+
+
+class ProcessExitVerifier:
+    """Verify only the explicitly configured process attempt scope."""
+
+    def __init__(self, *, scope, authorization_trust, observer_trust, observer_key_id, read_envelope, read_receipt):
+        if (type(scope) is not tuple or len(scope) != 3 or
+                any(type(value) is not UUID or not value.int for value in scope)
+                or type(authorization_trust) is not TrustedActionKeys or type(observer_trust) is not TrustedActionKeys
+                or observer_trust.get(observer_key_id) is None or authorization_trust.get(observer_key_id) is not None
+                or not callable(read_envelope) or not callable(read_receipt)):
+            raise ValueError("invalid process observer configuration")
+        self._scope, self._authorization_trust = scope, authorization_trust
+        self._observer_trust, self._observer_key_id = observer_trust, observer_key_id
+        self._read_envelope, self._read_receipt = read_envelope, read_receipt
+
+    def __call__(self, binding):
+        return self.verify_at(binding, datetime.now(timezone.utc))
+
+    def verify_at(self, binding, now):
+        try:
+            identity = binding.identity
+            if (identity.action_id, identity.device_id, identity.credential_id) != self._scope:
+                return None
+            wire = self._read_envelope(identity.attempt_id)
+            observation = read_process_exit(self._read_receipt(identity.attempt_id), self._observer_trust,
+                                            observer_key_id=self._observer_key_id)
+            return verify_process_exit(binding, wire, observation, trust=self._authorization_trust, now=now)
+        except (AttributeError, InvalidSignature, KeyError, OSError, RecursionError, TypeError, ValueError):
+            return None
