@@ -3497,6 +3497,46 @@ def test_postgres_worker_expires_actions_and_reconciles_attempts(execution_world
         assert action_events(w.connect, identity.action_id)[1].count(event) == 1
 
 
+def test_postgres_worker_loop_resumes_expired_lease_after_stop(execution_world):
+    from app.workers.response_worker import ResponseWorker, WorkerSettings
+
+    w = execution_world
+    reservation = w.reserve(lease_seconds=8)
+    w.mark_issued()
+    settings = WorkerSettings(poll_seconds=0.1)
+
+    def run_until(pool, predicate):
+        stop = Event()
+        worker = ResponseWorker(settings, connect=w.connect)
+        future = pool.submit(worker.run, stop)
+        try:
+            deadline = monotonic() + 6
+            while not predicate() and monotonic() < deadline:
+                sleep(0.05)
+            assert predicate()
+            assert not future.done()
+        finally:
+            stop.set()
+            future.result(timeout=6)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        approved = w.response.create_manual(replace(w.request, idempotency_key="worker-loop-start"), w.admin,
+                                           directly_authorized=True)
+        run_until(pool, lambda: w.response.get_action(approved.action_id, w.admin).execution_state is ExecutionState.QUEUED)
+        assert w.attempt_row() == ("DISPATCHED", None)
+        with w.connect() as connection:
+            remaining = connection.execute("SELECT extract(epoch FROM %s - clock_timestamp())",
+                                           (reservation.lease_expires_at,)).fetchone()[0]
+        if remaining > 0:
+            sleep(float(remaining) + 0.05)
+        assert w.attempt_row() == ("DISPATCHED", None)
+        run_until(pool, lambda: w.attempt_row() == ("UNKNOWN", "lease_expired"))
+
+    events = action_events(w.connect, w.identity.action_id)[1]
+    assert events.count("execution_lease_uncertain") == 1
+    assert w.response.get_action(w.identity.action_id, w.admin).execution_state is ExecutionState.UNKNOWN
+
+
 def test_postgres_worker_contends_safely_with_cancellation_and_issuance(execution_world):
     from app.workers.response_worker import ResponseWorker, WorkerSettings
 
