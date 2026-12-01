@@ -111,6 +111,24 @@ def test_other_profile_is_rejected_without_claim_or_acknowledgement(scan):
     scan.native.assert_not_called()
 
 
+def test_fresh_managed_scan_requires_exact_configured_origin_and_credential(scan):
+    origin = "https://response-pilot.example.invalid"
+    new = Fixture(scan.directory / "new.sqlite3", scan.profile | {"server_url": origin}, scan.signing, scan.credential)
+    settings = {"observer_uid": 1001, "approved_action": new.ids[0], "lab_origin": origin}
+    with pytest.raises(ConfigurationError, match="explicit Linux pilot"):
+        lab.LabScanRuntime(new.config, new.journal, scan.adapter, **settings)
+    with pytest.raises(ConfigurationError, match="isolated lab origin"):
+        lab.LabScanRuntime(new.config, new.journal, scan.adapter,
+                           **(settings | {"lab_origin": "https://another.example.invalid"}),
+                           linux_credential_id=scan.credential.identifier)
+    current = uuid4()
+    runtime = lab.LabScanRuntime(new.config, new.journal, scan.adapter, **settings, linux_credential_id=current)
+    assert runtime._client.config.server_url == origin and runtime._pilot_credential == current
+    assert run(runtime._run_once(scan.credential)) is lab.ScanStep.UNAVAILABLE
+    assert scan.posts == []
+    scan.native.assert_not_called()
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_observed_scan_claims_once_before_calling_observer_and_reports_once(scan, monkeypatch, accepted):
     action, attempt = scan.saved.ids

@@ -157,10 +157,13 @@ def _verify_fixture() -> None:
             raise ScanUnavailable("protected pilot fixture integrity check failed")
 
 
-def _observe(wire: bytes, action_id: UUID, trust: TrustedActionKeys, key: Ed25519PrivateKey, directory: int) -> bytes:
+def _observe(wire: bytes, action_id: UUID, trust: TrustedActionKeys, key: Ed25519PrivateKey, directory: int, *,
+             device_id: UUID | None = None, credential_id: UUID | None = None) -> bytes:
+    device_id = PILOT_DEVICE if device_id is None else device_id
+    credential_id = PILOT_CREDENTIAL if credential_id is None else credential_id
     with _observer_stage("authorization"):
         authorization = verify_action_envelope(
-            wire, trusted_keys=trust, expected_device_id=PILOT_DEVICE, expected_credential_id=PILOT_CREDENTIAL,
+            wire, trusted_keys=trust, expected_device_id=device_id, expected_credential_id=credential_id,
             now=_now(), protected_targets=ProtectedTargets(),
         )
         if authorization.action_id != action_id or not _is_pilot_scan(authorization.action):
@@ -210,8 +213,8 @@ def _observe(wire: bytes, action_id: UUID, trust: TrustedActionKeys, key: Ed2551
         raise ObserverStageError("scanner_output", "clean_summary_invalid", scanner_exit=result.returncode)
     with _observer_stage("receipt_signing"):
         observation = {
-            "action_id": str(action_id), "attempt_id": str(authorization.attempt_id), "device_id": str(PILOT_DEVICE),
-            "credential_id": str(PILOT_CREDENTIAL), "authorization_digest": sha256(wire).hexdigest(),
+            "action_id": str(action_id), "attempt_id": str(authorization.attempt_id), "device_id": str(authorization.action.device_id),
+            "credential_id": str(authorization.credential_id), "authorization_digest": sha256(wire).hexdigest(),
             "dispatched_at": _wire_time(authorization.issued_at), "authorization_expires_at": _wire_time(deadline),
             "started_at": _wire_time(started), "completed_at": _wire_time(completed), "profile": "pilot-file",
             "scanner": "clamav", "fixture_sha256": PILOT_FIXTURE_DIGEST, "finding": "one_clean_file",
@@ -271,9 +274,12 @@ def initialize_observer(private_dir: Path, agent_uid: int) -> tuple[str, str]:
 
 
 def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, private_dir: Path, *, ready=print,
-               stop=None) -> None:
+               stop=None, device_id: UUID | None = None, credential_id: UUID | None = None) -> None:
     """Serve a single approved action. Read the observer-only 32-byte Ed25519 seed."""
-    if type(action_id) is not UUID or not action_id.int or type(trust) is not TrustedActionKeys:
+    if (type(action_id) is not UUID or not action_id.int or type(trust) is not TrustedActionKeys
+            or (device_id is None) != (credential_id is None)
+            or (device_id is not None and (type(device_id) is not UUID or not device_id.int
+                or type(credential_id) is not UUID or not credential_id.int))):
         raise ScanUnavailable("invalid pilot observer configuration")
     directory = _private_directory(private_dir, agent_uid)
     try:
@@ -305,7 +311,7 @@ def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, privat
                         continue  # Authenticated local readiness probe, with no action data.
                     if stop is not None and stop.is_set():
                         return
-                    receipt = _observe(wire, action_id, trust, key, directory)
+                    receipt = _observe(wire, action_id, trust, key, directory, device_id=device_id, credential_id=credential_id)
                     with _observer_stage("receipt_ipc"):
                         connection.settimeout(2)
                         connection.sendall(receipt)

@@ -12,7 +12,7 @@ from test_endpoint_reversal_claim import reversal, persisted, profile, credentia
 
 from app.endpoint_agent.ip_block import IPBlockRejected, admit_ip_block, owned_ip_block_rules
 from app.endpoint_agent.ip_block_effect import (
-    ControlledIPObservation, IPFirewallSnapshot, ip_ownership_digest, observe_ip_unblock,
+    ControlledIPObservation, IPFirewallSnapshot, ip_ownership_digest, observe_ip_reversal_ownership, observe_ip_unblock,
     plan_expired_ip_mitigation, verify_ip_postcondition,
 )
 from app.endpoint_agent.ip_block_native import linux_block_plan, linux_unblock_plan, windows_block_plan, windows_unblock_plan
@@ -98,6 +98,42 @@ def test_linux_requires_exact_drop_on_active_input_and_output_hooks(expected):
     assert not observed(table, *chains, {"rule": rules[0]["rule"] | {"chain": "output"}}, rules[1])
     with pytest.raises(IPBlockRejected):
         linux_ip_block_observed(b'{}', expected)
+
+
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+@pytest.mark.parametrize("fault", [None, "missing_rule", "management", "stale", "shared_key"])
+def test_reversal_ownership_proof_requires_fresh_independent_native_inventory(reversal, monkeypatch, platform, fault):
+    from app.response.reversal_protocol import verify_reversal_ownership
+    from test_response_execution import ephemeral_dispatch_key
+
+    saved, scope, _ = reversal
+    primary = saved.journal.get(scope.original_action_id)
+    pair = owned_ip_block_rules(scope.original_action_id, primary.authorization.action)
+    scope = replace(scope, owned_effect_digest=ip_ownership_digest(primary.digest, pair))
+    at = scope.issued_at + timedelta(seconds=5)
+    captured = at - timedelta(seconds=4) if fault == "stale" else at
+    if platform == "windows":
+        rows = _windows_rules(pair)
+        active = persistent = _wire(rows[:1] if fault == "missing_rule" else rows)
+    else:
+        table = {"family": "inet", "name": "intelsoc_response"}
+        chains = [{"chain": table | {"table": table["name"], "name": name, "hook": name,
+                                       "type": "filter", "policy": "accept"}} for name in ("input", "output")]
+        rows = [{"rule": item["add"]["rule"]} for item in json.loads(linux_block_plan(pair))["nftables"]]
+        active = _wire({"nftables": [{"table": table}, *chains, *(rows[:1] if fault == "missing_rule" else rows)]})
+        persistent = None
+    monkeypatch.setattr("app.endpoint_agent.ip_block_effect.detect_platform", lambda: platform)
+    observer, observer_trust = ephemeral_dispatch_key()
+    args = dict(identity=(scope.action.device_id, scope.credential_id, scope.journal_id),
+                trust=saved.config.trusted_keys, observer_key=saved.signing.key if fault == "shared_key" else observer,
+                timing=TimeBounds(at, at), snapshot=IPFirewallSnapshot(platform, active, captured, persistent),
+                management_reachable=fault != "management")
+    if fault:
+        with pytest.raises(IPBlockRejected):
+            observe_ip_reversal_ownership(scope, primary, **args)
+        return
+    wire = observe_ip_reversal_ownership(scope, primary, **args)
+    assert verify_reversal_ownership(wire, observer_trust, binding=scope, observer_key_id=observer.key_id) == at
 
 
 @pytest.mark.parametrize("fault", [None, "packet_timeout", "wrong_attempt", "wrong_target", "management", "stale_rules"])

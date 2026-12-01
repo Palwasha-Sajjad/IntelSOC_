@@ -171,11 +171,16 @@ def test_observer_rejects_incomplete_or_unbound_evidence(observation, signing, c
         issue_observed_clamav_receipt(binding, **config)
 
 
-def test_live_observer_capture_validates_against_backend_and_cannot_rescan(observation, monkeypatch):
+@pytest.mark.parametrize("explicit_scope", [False, True])
+def test_live_observer_capture_validates_against_backend_and_cannot_rescan(observation, monkeypatch, explicit_scope):
     binding, config, trust, pin = observation
     identity = binding.identity
-    monkeypatch.setattr(observer, "PILOT_DEVICE", identity.device_id)
-    monkeypatch.setattr(observer, "PILOT_CREDENTIAL", identity.credential_id)
+    if explicit_scope:
+        scope = {"device_id": identity.device_id, "credential_id": identity.credential_id}
+    else:
+        monkeypatch.setattr(observer, "PILOT_DEVICE", identity.device_id)
+        monkeypatch.setattr(observer, "PILOT_CREDENTIAL", identity.credential_id)
+        scope = {}
     monkeypatch.setattr(observer, "_now", Mock(side_effect=[config["started"]] * 3 + [config["completed"]]
                                                          + [config["started"]] * 2))
     monkeypatch.setattr(observer, "_verify_fixture", Mock())
@@ -195,14 +200,14 @@ def test_live_observer_capture_validates_against_backend_and_cannot_rescan(obser
     monkeypatch.setattr(observer, "os", mock_os)
     run = Mock(return_value=SimpleNamespace(stdout=config["stdout"], stderr=b"", returncode=0))
     monkeypatch.setattr(observer.subprocess, "run", run)
-    wire = observer._observe(config["wire"], identity.action_id, config["action_trust"], config["observer_key"], 3)
+    wire = observer._observe(config["wire"], identity.action_id, config["action_trust"], config["observer_key"], 3, **scope)
     observer._verify_fixture.assert_has_calls([call(), call()])
     assert mock_os.fsync.call_count == 2
     assert run.call_args.args == (("/usr/bin/clamscan", PILOT_FIXTURE),)
     assert run.call_args.kwargs["env"] == {"LANG": "C", "LC_ALL": "C"}
     assert run.call_args.kwargs["capture_output"] is True
     with pytest.raises(observer.ObserverStageError) as duplicate:
-        observer._observe(config["wire"], identity.action_id, config["action_trust"], config["observer_key"], 3)
+        observer._observe(config["wire"], identity.action_id, config["action_trust"], config["observer_key"], 3, **scope)
     assert (duplicate.value.stage, duplicate.value.code) == ("claim_open", "already_claimed")
     run.assert_called_once()
     verifier = LabClamAVVerifier(trust, pin, identity.action_id, identity.device_id, identity.credential_id,

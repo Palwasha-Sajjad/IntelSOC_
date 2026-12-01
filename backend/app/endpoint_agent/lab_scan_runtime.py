@@ -105,9 +105,9 @@ class _PilotHeartbeatTransport(HttpsTransport):
 class LabScanTransport(HttpsTransport):
     """Use the existing TLS checks with a lab-only action route allowlist."""
 
-    def __init__(self, config: AgentConfig, status=None):
+    def __init__(self, config: AgentConfig, status=None, *, lab_origin: str = LAB_ORIGIN):
         super().__init__(config)
-        if self.profile.origin != LAB_ORIGIN:
+        if self.profile.origin != lab_origin:
             raise ConfigurationError("scan transport requires the isolated lab origin")
         object.__setattr__(self, "_status", status)
 
@@ -132,8 +132,8 @@ class LabScanTransport(HttpsTransport):
 
 
 class LabScanClient(AgentClient):
-    def __init__(self, config: AgentConfig, status=None):
-        super().__init__(config, LabScanTransport(config, status))
+    def __init__(self, config: AgentConfig, status=None, *, lab_origin: str = LAB_ORIGIN):
+        super().__init__(config, LabScanTransport(config, status, lab_origin=lab_origin))
 
     async def probe_poll_route(self, credential: AgentCredential) -> None:
         # An empty cursor is rejected by this pilot's request schema before the
@@ -181,7 +181,17 @@ class LabScanRuntime:
     def __init__(self, config: AgentConfig, journal: ExecutionJournal, adapter: NativeScanAdapter, *,
                  observer_uid: int | None = None, approved_action: UUID | None = None,
                  defender_observer: DefenderObserverPipe | None = None, defender_credential_id: UUID | None = None,
-                 timing: TimingTracker | None = None):
+                 timing: TimingTracker | None = None, linux_credential_id: UUID | None = None,
+                 lab_origin: str = LAB_ORIGIN):
+        if linux_credential_id is not None and (
+            observer_uid is None or defender_observer is not None or type(linux_credential_id) is not UUID
+            or not linux_credential_id.int or linux_credential_id == PILOT_CREDENTIAL
+            or config.device_id in {PILOT_DEVICE, WINDOWS_PILOT_DEVICE}
+            or type(journal) is not ExecutionJournal or journal._config is not config
+        ):
+            raise ConfigurationError("alternate Linux pilot requires a dedicated observer and credential")
+        if lab_origin != LAB_ORIGIN and linux_credential_id is None:
+            raise ConfigurationError("alternate lab origin requires explicit Linux pilot provisioning")
         if timing is not None and (type(timing) is not TimingTracker or defender_observer is None
                                    or type(journal) is not ExecutionJournal or journal._timing != timing.bounds):
             raise ConfigurationError("authenticated timing requires the independent Windows observer")
@@ -195,18 +205,18 @@ class LabScanRuntime:
             raise ConfigurationError("Windows pilot credential requires its independent observer")
         elif observer_uid is not None:
             if (type(observer_uid) is not int or observer_uid <= 0 or type(approved_action) is not UUID
-                    or not approved_action.int or config.device_id != PILOT_DEVICE):
+                    or not approved_action.int or (linux_credential_id is None and config.device_id != PILOT_DEVICE)):
                 raise ConfigurationError("invalid independent pilot configuration")
         elif approved_action is not None or config.device_id == WINDOWS_PILOT_DEVICE:
             raise ConfigurationError("approved pilot requires an independent observer")
-        self._client = LabScanClient(config, self._observed_status)
+        self._client = LabScanClient(config, self._observed_status, lab_origin=lab_origin)
         self._journal = journal
         self._adapter = adapter
         self._lock = Lock()
         self._observer_uid = observer_uid
         self._defender_observer = defender_observer
         self._timing = timing
-        self._pilot_credential = defender_credential_id if defender_observer is not None else PILOT_CREDENTIAL
+        self._pilot_credential = defender_credential_id if defender_observer is not None else (linux_credential_id or PILOT_CREDENTIAL)
         self._pilot_platform = "windows" if defender_observer is not None else "linux"
         self._approved_action = approved_action
         self._stage = "idle"

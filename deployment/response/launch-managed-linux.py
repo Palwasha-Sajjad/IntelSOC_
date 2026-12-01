@@ -26,13 +26,25 @@ def main() -> int:
     from app.endpoint_agent.runtime import AgentRuntime
     from app.endpoint_agent.transport import HttpsTransport
     from app.response.action_protocol import _parse_uuid
+    from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
     from app.response.lab_scan_receipt import PILOT_FIXTURE
 
     stage = "configuration"
     try:
         config = _configuration(os.environ)
-        if config.server_url != LAB_ORIGIN or config.device_id != PILOT_DEVICE:
+        origin = os.environ.get("INTELSOC_RESPONSE_PILOT_ORIGIN")
+        credential_id = os.environ.get("INTELSOC_RESPONSE_PILOT_CREDENTIAL_ID")
+        explicit_scope = origin is not None or credential_id is not None
+        if explicit_scope:
+            if origin != config.server_url or credential_id is None or config.device_id in {PILOT_DEVICE, WINDOWS_PILOT_DEVICE}:
+                raise ValueError
+            pinned_credential = _parse_uuid(credential_id)
+            if pinned_credential == PILOT_CREDENTIAL:
+                raise ValueError
+        elif config.server_url != LAB_ORIGIN or config.device_id != PILOT_DEVICE:
             raise ValueError
+        else:
+            pinned_credential = PILOT_CREDENTIAL
         enabled = os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") == "1"
         stage = "service_identity"
         agent_uid = pwd.getpwnam("intelsoc-response").pw_uid
@@ -48,7 +60,8 @@ def main() -> int:
         action = _parse_uuid(os.environ["INTELSOC_RESPONSE_PILOT_ACTION"])
         if role == "observer" and os.geteuid() == observer_uid:
             def observe(stop):
-                serve_once(action, agent_uid, config.trusted_keys, Path("/var/lib/intelsoc-scan-observer"), stop=stop)
+                serve_once(action, agent_uid, config.trusted_keys, Path("/var/lib/intelsoc-scan-observer"), stop=stop,
+                           device_id=config.device_id, credential_id=pinned_credential)
 
             stage = "independent_observer"
             asyncio.run(_run(ManagedObserverRuntime(observe)))
@@ -57,7 +70,7 @@ def main() -> int:
             raise ValueError
         stage = "execution_credentials"
         store, credential = _load_credential(config)
-        if credential is None or credential.identifier != PILOT_CREDENTIAL:
+        if credential is None or credential.identifier != pinned_credential:
             raise ValueError
         stage = "durable_journal"
         instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
@@ -66,6 +79,8 @@ def main() -> int:
         release = None
         if release_file is not None:
             stage = "signed_scan_release"
+            if explicit_scope:
+                raise ValueError
             path, info = _protected_path(release_file, windows=False)
             if info.st_nlink != 1 or not 0 < info.st_size <= 2048:
                 raise ValueError
@@ -74,7 +89,9 @@ def main() -> int:
         journal = ExecutionJournal.reopen(journal_path, config, store, expected_instance_id=instance, scan_release=release)
         stage = "managed_execution"
         adapter = ClamAVScan("/usr/bin/clamscan", PILOT_FIXTURE, "/var/lib/intelsoc-clamav")
-        pilot = LabScanRuntime(config, journal, adapter, observer_uid=observer_uid, approved_action=action)
+        pilot = LabScanRuntime(config, journal, adapter, observer_uid=observer_uid, approved_action=action,
+                               linux_credential_id=pinned_credential if explicit_scope else None,
+                               lab_origin=origin if explicit_scope else LAB_ORIGIN)
         heartbeat = AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)
         asyncio.run(_run(ManagedScanRuntime(pilot, heartbeat, credential, enabled=True)))
         return 0

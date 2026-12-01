@@ -9,7 +9,7 @@ from app.response.domain import ActionType, ProtectedTargets
 from app.response.defender_timing import parse_signed_ip_block_acknowledgement
 from app.response.ip_block_receipt import sign_ip_block_receipt
 from app.response.reversal_protocol import (
-    ReversalObservation, read_reversal_authorization, sign_reversal_observation,
+    ReversalBinding, ReversalObservation, read_reversal_authorization, sign_reversal_observation, sign_reversal_ownership,
 )
 
 from .config import detect_platform
@@ -65,9 +65,8 @@ def ip_ownership_digest(original_digest: str, pair) -> str:
                                   "rules": [asdict(rule) for rule in pair]})).hexdigest()
 
 
-def _authorized_ip_unblock(wire: bytes, original: JournalEntry, trust, identity):
-    binding = read_reversal_authorization(wire, trust)
-    if (type(original) is not JournalEntry or original.state is not JournalState.REPORTED
+def _original_rule_pair(binding: ReversalBinding, original: JournalEntry, trust, identity):
+    if (type(binding) is not ReversalBinding or type(original) is not JournalEntry or original.state is not JournalState.REPORTED
             or binding.action.action_type is not ActionType.UNBLOCK_IP
             or (binding.action.device_id, binding.credential_id, binding.journal_id) != identity):
         raise IPBlockRejected("invalid IP reversal identity")
@@ -78,7 +77,27 @@ def _authorized_ip_unblock(wire: bytes, original: JournalEntry, trust, identity)
         raise IPBlockRejected("invalid original IP authorization")
     pair = owned_ip_block_rules(primary.action_id, primary.action)
     binding.match_original(primary, original._wire, ip_ownership_digest(original.digest, pair))
-    return binding, pair
+    return pair
+
+
+def _authorized_ip_unblock(wire: bytes, original: JournalEntry, trust, identity):
+    binding = read_reversal_authorization(wire, trust)
+    return binding, _original_rule_pair(binding, original, trust, identity)
+
+
+def observe_ip_reversal_ownership(binding: ReversalBinding, original: JournalEntry, *, identity, trust,
+                                  observer_key, timing: TimeBounds, snapshot: IPFirewallSnapshot,
+                                  management_reachable: bool) -> bytes:
+    """Sign a fresh, exact owned-rule inventory from the independent observer."""
+    pair = _original_rule_pair(binding, original, trust, identity)
+    if (type(timing) is not TimeBounds or not timing.fits_window(binding.issued_at, binding.expires_at)
+            or type(snapshot) is not IPFirewallSnapshot or snapshot.platform != detect_platform()
+            or management_reachable is not True or trust.get(observer_key.key_id) is not None
+            or not max(_utc(binding.issued_at), _utc(timing.latest) - timedelta(seconds=3))
+                <= _utc(snapshot.captured_at) <= _utc(timing.latest)
+            or not snapshot.matches(pair, blocked=True)):
+        raise IPBlockRejected("original IP mitigation ownership is unproven or stale")
+    return sign_reversal_ownership(binding, snapshot.captured_at, observer_key)
 
 
 def verify_ip_postcondition(pair, snapshot: IPFirewallSnapshot, packets: ControlledIPObservation, *,

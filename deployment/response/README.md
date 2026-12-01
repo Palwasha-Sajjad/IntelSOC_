@@ -142,6 +142,14 @@ acceptance. Leave `INTELSOC_RESPONSE_MANAGED_SCAN_PILOT` unset for heartbeat
 only. Polling remains limited to the configured approved pilot action.
 The managed and existing heartbeat services must not run concurrently.
 
+For a separately authorized clean Linux endpoint, set `INTELSOC_RESPONSE_PILOT_ORIGIN`
+to the exact enrolled HTTPS origin and `INTELSOC_RESPONSE_PILOT_CREDENTIAL_ID`
+to the active credential UUID in the protected managed-scan configuration.
+Both roles use the same device UUID, signing trust and approved action UUID.
+Keep the legacy recovery grant unset for this mode. Use the existing responder
+environment, enrollment workflow and protected journal provisioning. The
+Fluent Bit installers and their services are independent of this release.
+
 The Common Response Agent packages have separate execution-disabled service
 entrypoints for Windows SCM and Linux systemd. See
 [Common Response Agent acceptance](../../docs/COMMON_RESPONSE_AGENT_ACCEPTANCE.md)
