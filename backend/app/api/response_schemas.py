@@ -63,6 +63,7 @@ class Page(ResponseRequest):
 
 class AttemptHistoryQuery(Page):
     include_adjudication: bool = False
+    include_reversal: bool = False
 
 
 class ActionQuery(Page):
@@ -157,6 +158,7 @@ class AttemptView(BaseModel):
     acknowledged_at: datetime | None
     completed_at: datetime | None
     historical_adjudication: HistoricalAdjudicationView | None = None
+    original_action_id: UUID | None = None
 
 
 class EvidenceReviewRequest(ResponseRequest):

@@ -148,7 +148,8 @@ def test_expiry_plan_reopens_the_journal_and_preserves_exact_ownership(reversal)
 
 @pytest.mark.parametrize("platform", ["linux", "windows"])
 @pytest.mark.parametrize("fault", [None, "disabled", "forgery", "ownership", "claim", "expired",
-                                   "insufficient_budget", "stale_inventory", "already_absent", "ambiguous", "native_timeout"])
+                                   "insufficient_budget", "stale_inventory", "already_absent", "ambiguous", "native_timeout",
+                                   "management_unavailable", "management_unconfigured"])
 def test_native_unblock_requires_signed_scope_and_an_independent_exclusive_claim(reversal, monkeypatch, platform, fault):
     from base64 import b64decode
     from hashlib import sha256
@@ -197,19 +198,23 @@ def test_native_unblock_requires_signed_scope_and_an_independent_exclusive_claim
         current = scope.expires_at - timedelta(seconds=4)
     executor = native.ProtectedIPActuator(device=scope.action.device_id, credential=scope.credential_id,
         journal=scope.journal_id, trust=saved.config.trusted_keys, timing=lambda: TimeBounds(current, current),
-        snapshot=snapshot, consume=consume, enabled=fault != "disabled")
+        snapshot=snapshot, consume=consume, enabled=fault != "disabled",
+        management_ready=None if fault == "management_unconfigured" else lambda: fault != "management_unavailable")
 
     rejected = {"disabled": "disabled", "forgery": "authorization_scope", "ownership": "authorization_scope",
                 "claim": "native_claim_conflict", "expired": "authorization_window",
                 "insufficient_budget": "authorization_window",
                 "stale_inventory": "native_ownership_stale", "ambiguous": "native_ownership",
-                "native_timeout": "native_timeout"}
+                "native_timeout": "native_timeout", "management_unavailable": "management_unavailable",
+                "management_unconfigured": "management_unavailable"}
     if fault in rejected:
         with pytest.raises(native.NativeIPChangeError) as error:
             executor.unblock(claim, wire, original)
         assert error.value.stage == rejected[fault]
         assert "private process arguments" not in str(error.value)
         assert run.call_count == (1 if fault == "native_timeout" else 0)
+        if error.value.stage == "management_unavailable":
+            consume.assert_not_called()
         return
     executor.unblock(claim, wire, original)
     consume.assert_called_once_with(scope.reversal_attempt_id)

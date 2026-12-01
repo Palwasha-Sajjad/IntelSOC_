@@ -57,6 +57,7 @@ export type HistoricalOutcome = {
   decided_at: string;
 };
 export type ExecutionAttempt = {
+  original_action_id?: string;
   attempt_id: string;
   state: keyof typeof attemptStates;
   uncertainty_reason: keyof typeof uncertaintyReasons | null;
@@ -96,7 +97,7 @@ export const responseApi = {
     api<ResponseAction[]>(base + '/actions' + queryString(params), {signal}),
   action: (id: string, signal?: AbortSignal) => api<ResponseAction>(actionPath(id), {signal}),
   attempts: (id: string, page: Page, signal?: AbortSignal) => api<ExecutionAttempt[]>(
-    attemptsPath(id) + queryString({...page, include_adjudication: 'true'}), {signal}),
+    attemptsPath(id) + queryString({...page, include_adjudication: 'true', include_reversal: 'true'}), {signal}),
   evidenceReviews: (id: string, attemptId: string, page: Page, signal?: AbortSignal) => api<EvidenceReview[]>(
     attemptsPath(id) + '/' + encodeURIComponent(attemptId) + '/reviews' + queryString(page), {signal}),
   create: ({key, serialized}: Attempt) => api<ResponseAction>(base + '/actions', {

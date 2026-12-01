@@ -59,7 +59,9 @@ function AttemptEvidence({session, actionId, attempt}: {
   </>;
 }
 
-export function ExecutionHistory({session, actionId}: {session: ResponseSession; actionId: string}) {
+export function ExecutionHistory({session, actionId, inspectOriginal}: {
+  session: ResponseSession; actionId: string; inspectOriginal: (id: string) => void;
+}) {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string>();
   const page = {limit: pageSize, offset};
@@ -75,6 +77,8 @@ export function ExecutionHistory({session, actionId}: {session: ResponseSession;
       {rows.map(attempt => <section className="record" key={attempt.attempt_id}>
         <Fields row={{attempt_id: attempt.attempt_id, state: attemptStates[attempt.state], created_at: attempt.created_at,
           ...(attempt.uncertainty_reason ? {uncertainty: uncertaintyReasons[attempt.uncertainty_reason]} : {})}}/>
+        {attempt.original_action_id && <button type="button"
+          onClick={() => inspectOriginal(attempt.original_action_id!)}>Inspect original mitigation</button>}
         <button type="button" aria-expanded={selected === attempt.attempt_id}
           aria-controls={'evidence-' + attempt.attempt_id} onClick={() => setSelected(
             selected === attempt.attempt_id ? undefined : attempt.attempt_id,

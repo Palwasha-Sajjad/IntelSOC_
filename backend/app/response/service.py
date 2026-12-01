@@ -500,18 +500,27 @@ class ResponseService:
 
     def list_attempts(
         self, action_id: UUID, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,
-        include_adjudication: bool = False,
+        include_adjudication: bool = False, include_reversal: bool = False,
     ) -> list[dict[str, Any]]:
         _page(limit, offset)
         with self._transaction() as (_, repo):
             reviewer = self._administrator(repo, principal)
-            if include_adjudication and (type(principal.session_id) is not UUID or not repo.active_operator_session(
+            if (include_adjudication or include_reversal) and (type(principal.session_id) is not UUID or not repo.active_operator_session(
                 reviewer, principal.session_id, SESSION_IDLE_SECONDS,
             )):
                 raise ResponseForbidden("an active administrator session is required")
-            if not repo.action_exists(action_id):
+            original_action_id = None
+            if include_reversal:
+                action = repo.get(action_id)
+                if action is None:
+                    raise ResponseNotFound("response action not found")
+                original_action_id = action.original_action_id
+            elif not repo.action_exists(action_id):
                 raise ResponseNotFound("response action not found")
-            return repo.attempt_history(action_id, limit, offset, include_adjudication=include_adjudication)
+            rows = repo.attempt_history(action_id, limit, offset, include_adjudication=include_adjudication)
+            if original_action_id is not None:
+                return [row | {"original_action_id": original_action_id} for row in rows]
+            return rows
 
     def list_evidence_reviews(
         self, action_id: UUID, attempt_id: UUID, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,

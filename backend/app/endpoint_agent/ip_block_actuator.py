@@ -220,6 +220,13 @@ class ProtectedIPActuator:
             raise NativeIPChangeError("authorization_scope") from None
         self._current_window(binding, budget=_START_BUDGET)
         try:
+            management_ready = callable(self._management_ready) and self._management_ready() is True
+        except (OSError, ValueError):
+            management_ready = False
+        if not management_ready:
+            raise NativeIPChangeError("management_unavailable")
+        self._current_window(binding, budget=_START_BUDGET)
+        try:
             if self._ledger is None:
                 consumed = self._consume(binding.reversal_attempt_id)
             else:

@@ -22,7 +22,9 @@ import './response.css';
 
 const decisionNames = {approve: 'Approve', reject: 'Reject', cancel: 'Cancel request'};
 
-function ActionDetail({user, session, id, close}: {user: User; session: ResponseSession; id: string; close: () => void}) {
+function ActionDetail({user, session, id, close, inspect}: {
+  user: User; session: ResponseSession; id: string; close: () => void; inspect: (id: string) => void;
+}) {
   const [choice, setChoice] = useState<Decision>();
   const [reason, setReason] = useState('');
   const [notice, setNotice] = useState('');
@@ -100,7 +102,7 @@ function ActionDetail({user, session, id, close}: {user: User; session: Response
         }}/>
         {action.execution_state === 'APPROVED' && <p className="muted">Authorization recorded. Waiting for queueing.</p>}
         {advisory && <p className="muted">Delegated review is subject to server verification of policy, endpoint criticality and evidence.</p>}
-        {user.role === 'administrator' && <ExecutionHistory session={session} actionId={id}/>}
+        {user.role === 'administrator' && <ExecutionHistory session={session} actionId={id} inspectOriginal={inspect}/>}
       </>}
     </Feedback>
     {notice && <p className="notice" role="status">{notice}</p>}
@@ -250,6 +252,7 @@ export function ResponseCenter({user, session}: {user: User; session: ResponseSe
       : <ActionList key={tab} session={session} pending={tab === 'pending'} inspect={setSelected}/>}
     <ResponseRequest user={user} session={session} open={requestOpen} close={() => setRequestOpen(false)}
       created={action => {setRequestOpen(false); setSelected(action.action_id);}}/>
-    {selected && !requestOpen && <ActionDetail key={selected} user={user} session={session} id={selected} close={() => setSelected(undefined)}/>}
+    {selected && !requestOpen && <ActionDetail key={selected} user={user} session={session} id={selected}
+      close={() => setSelected(undefined)} inspect={setSelected}/>}
   </div>;
 }

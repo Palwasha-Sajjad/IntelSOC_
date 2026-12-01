@@ -1,0 +1,46 @@
+# Isolated lab only. Point a separately authorized ngrok endpoint at 127.0.0.1:18767.
+{
+    admin off
+    auto_https off
+}
+
+http://:18767 {
+    bind 127.0.0.1
+
+    @lab_host host {$INTELSOC_RESPONSE_LAB_TUNNEL_HOST}
+    handle @lab_host {
+        reverse_proxy 127.0.0.1:18445 {
+            header_up -Forwarded
+            header_up -X-Real-IP
+        }
+    }
+    handle {
+        respond "Not Found" 404
+    }
+}
+
+http://:18445 {
+    bind 127.0.0.1
+
+    @response_agent {
+        host {$INTELSOC_RESPONSE_LAB_TUNNEL_HOST}
+        method POST
+        path_regexp response_agent ^/api/v1/response/agent/(enroll|heartbeat|poll|actions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(ack|result))$
+    }
+    handle @response_agent {
+        request_body {
+            max_size 2KB
+        }
+        reverse_proxy 127.0.0.1:18000 {
+            # Requests on this path came through the local HTTPS tunnel.
+            # Ignore caller-supplied IP headers and share the conservative source quota.
+            header_up -Forwarded
+            header_up -X-Real-IP
+            header_up X-Forwarded-For 127.0.0.1
+            header_up X-Forwarded-Proto https
+        }
+    }
+    handle {
+        respond "Not Found" 404
+    }
+}

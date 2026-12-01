@@ -416,6 +416,31 @@ def test_attempt_history_and_audit_projections_are_read_only(api):
     assert api.charged == []
 
 
+def test_opt_in_reversal_history_identifies_original_for_current_administrator(api):
+    api.user.update(role="administrator", session_id=uuid4())
+    api.repo.active_operator_session.return_value = True
+    assert api.create().status_code == 200
+    action_id = next(iter(api.actions))
+    action = api.actions[action_id]
+    original_id = uuid4()
+    api.actions[action_id] = replace(action, action_type=ActionType.UNBLOCK_IP, original_action_id=original_id)
+    api.repo.attempt_history.return_value = [{
+        "action_id": action_id, "attempt_id": uuid4(), "device_id": action.device_id,
+        "state": "DISPATCHED", "uncertainty_reason": None, "created_at": NOW, "updated_at": NOW,
+        "lease_started_at": NOW, "lease_expires_at": NOW + timedelta(seconds=60), "dispatched_at": NOW,
+        "authorization_expires_at": NOW + timedelta(seconds=30), "acknowledged_at": None, "completed_at": None,
+    }]
+    path = f"/actions/{action_id}/attempts"
+    api.repo.reset_mock()
+    included = api.send("GET", path, params={"include_reversal": True})
+    assert included.status_code == 200 and included.json()[0]["original_action_id"] == str(original_id)
+    assert "original_action_id" not in api.send("GET", path).json()[0]
+    api.repo.active_operator_session.return_value = False
+    assert api.send("GET", path, params={"include_reversal": True}).status_code == 403
+    api.repo.update_state.assert_not_called()
+    api.repo.append_audit.assert_not_called()
+
+
 @pytest.mark.parametrize(("path", "params"), [
     ("/actions/{action}/attempts", {"limit": 0}),
     ("/actions/{action}/attempts", {"limit": 101}),
