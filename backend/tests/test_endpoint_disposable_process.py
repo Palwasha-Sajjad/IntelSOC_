@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.endpoint_agent.journal import JournalState, LocalObservation
+from app.endpoint_agent.journal import JournalAuthorizationError, JournalState, LocalObservation
 from app.endpoint_agent import native_process
+from app.endpoint_agent.client import PolledAuthorization
 from app.endpoint_agent.lab_scan_runtime import LabScanClient
 from app.endpoint_agent.native_process import DisposableProcess, run_journal_process
 from app.endpoint_agent.transport import ProtocolError
@@ -62,6 +63,60 @@ def test_process_result_relay_preserves_unresolved_delivery(persisted, monkeypat
         JournalState.REPORTED if mode == "accepted" else JournalState.OUTCOME_RECORDED)
     assert relay() is False
     read_receipt.assert_awaited_once_with(saved.ids[1])
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_action", "wrong_fixture", "wrong_envelope", "lost_ack"])
+def test_managed_process_intake_requires_exact_pilot_scope_and_ack(persisted, monkeypatch, fault):
+    saved = persisted
+    spec = validate_action(saved.config.device_id, ActionType.KILL_PROCESS, AuthorizationMode.MANUAL,
+            {"pid": 1234, "executable": r"C:\Lab\test.exe" if os.name == "nt" else "/opt/lab/test",
+             "started_at": (saved.at - timedelta(seconds=2)).isoformat()})
+    action = replace(saved.signing.action, action_type=spec.action_type, target_key=spec.target_key,
+                     parameters=spec.parameters.model_dump())
+    wire = saved.wire(candidate=action)
+    credential = saved.credentials.current
+    verified = saved.signing.verify(wire, now=saved.at, expected_credential_id=credential.identifier)
+    if fault == "wrong_envelope":
+        verified = replace(verified, expires_at=verified.expires_at + timedelta(seconds=1))
+    client = object.__new__(LabScanClient)
+    client._config = saved.config
+    monkeypatch.setattr(native_process, "_now", saved.clock)
+    monkeypatch.setattr(native_process, "_matches_fixture", lambda signed, target: fault != "wrong_fixture")
+
+    async def acknowledge(*args):
+        assert args == (*saved.ids, credential)
+        assert saved.journal.get(saved.ids[0]).state is JournalState.ACK_PENDING
+        if fault == "lost_ack":
+            raise ProtocolError("unconfirmed acknowledgement")
+
+    async def relay(*args, **kwargs):
+        assert saved.journal.get(saved.ids[0]).state is JournalState.ACKNOWLEDGED
+        assert kwargs["expected_digest"] == sha256(wire).hexdigest()
+        return True
+
+    send = AsyncMock(side_effect=acknowledge)
+    report = AsyncMock(side_effect=relay)
+    monkeypatch.setattr(client, "acknowledge_scan", send)
+    monkeypatch.setattr(native_process, "report_disposable_process", report)
+
+    def accept():
+        return run(native_process.accept_disposable_process_delivery(saved.journal, client, credential,
+            PolledAuthorization(wire, verified), approved_action=uuid4() if fault == "wrong_action" else saved.ids[0],
+            target=object(), read_observer_receipt=AsyncMock()))
+
+    if fault == "wrong_envelope":
+        with pytest.raises(JournalAuthorizationError):
+            accept()
+        assert saved.journal.get(saved.ids[0]) is None
+    elif fault == "lost_ack":
+        with pytest.raises(ProtocolError):
+            accept()
+    else:
+        assert accept() is (fault is None)
+    if fault != "wrong_envelope":
+        assert accept() is False
+    assert send.await_count == int(fault in {None, "lost_ack"})
+    assert report.await_count == int(fault is None)
 
 
 @pytest.mark.skipif(os.getenv("INTELSOC_DISPOSABLE_PROCESS_TEST") != "1", reason="native child requires explicit opt-in")

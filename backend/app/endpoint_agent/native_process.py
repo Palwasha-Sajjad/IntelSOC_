@@ -11,6 +11,7 @@ from uuid import UUID
 
 from app.response.domain import ActionType, AuthorizationMode, ProcessParameters, executable_identity
 
+from .client import PolledAuthorization
 from .config import AgentCredential
 from .journal import ExecutionJournal, JournalState, LocalObservation
 from .lab_scan_runtime import LabScanClient
@@ -106,6 +107,15 @@ class DisposableProcess:
         return _now()
 
 
+def _matches_fixture(authorization, target):
+    spec = authorization.action
+    params = spec.parameters
+    return (type(target) is DisposableProcess and spec.action_type is ActionType.KILL_PROCESS
+            and spec.mode is AuthorizationMode.MANUAL and type(params) is ProcessParameters
+            and params.pid == target.pid and datetime.fromisoformat(params.started_at) == target.started_at
+            and executable_identity(params.executable) == executable_identity(target.executable))
+
+
 def run_journal_process(journal: ExecutionJournal, action_id: UUID, attempt_id: UUID, *, expected_digest: str,
                         target: DisposableProcess) -> LocalObservation | None:
     """Execute once against the held fixture. A local exit remains unverified."""
@@ -115,12 +125,7 @@ def run_journal_process(journal: ExecutionJournal, action_id: UUID, attempt_id: 
     if entry is None or entry.state is not JournalState.ACKNOWLEDGED or entry.digest != expected_digest:
         return None
     auth = entry.authorization
-    spec = auth.action
-    params = spec.parameters
-    if (auth.attempt_id != attempt_id or spec.action_type is not ActionType.KILL_PROCESS
-            or spec.mode is not AuthorizationMode.MANUAL or type(params) is not ProcessParameters
-            or params.pid != target.pid or datetime.fromisoformat(params.started_at) != target.started_at
-            or executable_identity(params.executable) != executable_identity(target.executable)):
+    if auth.attempt_id != attempt_id or not _matches_fixture(auth, target):
         return None
     if (_now() >= auth.expires_at
             or journal.claim_instruction(action_id, attempt_id, expected_digest=expected_digest) is None):
@@ -158,3 +163,28 @@ async def report_disposable_process(journal: ExecutionJournal, client: LabScanCl
         return False
     await client.report_observed(action_id, attempt_id, credential, receipt)
     return journal.mark_reported(action_id, attempt_id)
+
+
+async def accept_disposable_process_delivery(journal: ExecutionJournal, client: LabScanClient,
+                                             credential: AgentCredential, delivery: PolledAuthorization, *,
+                                             approved_action: UUID, target: DisposableProcess,
+                                             read_observer_receipt) -> bool:
+    """Use common delivery intake for one scoped process, without advertising or polling."""
+    if (type(journal) is not ExecutionJournal or type(client) is not LabScanClient
+            or client.config is not journal._config or type(credential) is not AgentCredential
+            or type(delivery) is not PolledAuthorization or type(approved_action) is not UUID
+            or not callable(read_observer_receipt)):
+        return False
+    signed = delivery.authorization
+    if (signed.action_id != approved_action or signed.credential_id != credential.identifier
+            or signed.action.device_id != client.config.device_id or _now() >= signed.expires_at
+            or not _matches_fixture(signed, target) or journal.has_unresolved_work()):
+        return False
+    digest = journal.begin_delivered_acknowledgement(delivery.wire, signed)
+    if digest is None:
+        return False
+    await client.acknowledge_scan(signed.action_id, signed.attempt_id, credential)
+    if not journal.confirm_acknowledgement(signed.action_id, signed.attempt_id):
+        return False
+    return await report_disposable_process(journal, client, credential, signed.action_id, signed.attempt_id,
+        expected_digest=digest, target=target, read_observer_receipt=read_observer_receipt)

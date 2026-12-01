@@ -402,6 +402,9 @@ class ExecutionJournal:
 
     def receive(self, wire: bytes) -> bool:
         """Return True for a new verified receipt, False for identical replay."""
+        return self._receive(wire) is not None
+
+    def _receive(self, wire: bytes, *, expected: VerifiedActionAuthorization | None = None) -> str | None:
         with self._transaction() as db:
             credential = self._current_credential()
             checked_at = self._checked_now()
@@ -413,6 +416,8 @@ class ExecutionJournal:
                 validate_action_platform(verified.action, detect_platform())
             except (ActionAuthorizationError, ValueError):
                 raise JournalAuthorizationError("invalid execution journal authorization") from None
+            if expected is not None and verified != expected:
+                raise JournalAuthorizationError("verified delivery differs from the authorized bytes")
             self._require_authenticated_window(verified)
             at = self._checked_now()
             if not checked_at <= at < verified.expires_at:
@@ -424,14 +429,14 @@ class ExecutionJournal:
             if rows:
                 entries = tuple(self._entry(row) for row in rows)
                 if len(entries) == 1 and entries[0].digest == digest and entries[0].authorization == verified:
-                    return False
+                    return None
                 raise JournalConflict("execution journal authorization identity conflicts with prior receipt")
             history = _canonical_json([[_STATE.RECEIVED, _wire_time(at), None]])
             db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?, ?)", (
                 action, attempt, digest, wire, _wire_time(at),
                 _STATE.RECEIVED, history,
             ))
-            return True
+            return digest
 
     def get(self, action_id: UUID) -> JournalEntry | None:
         with self._transaction() as db:
@@ -440,6 +445,17 @@ class ExecutionJournal:
 
     def begin_acknowledgement(self, action_id: UUID, attempt_id: UUID) -> bool:
         return self._change(action_id, attempt_id, _STATE.ACK_PENDING) is not None
+
+    def begin_delivered_acknowledgement(self, wire: bytes, expected: VerifiedActionAuthorization) -> str | None:
+        """Return the exact digest after journaling a new delivery and pending acknowledgement."""
+        if type(expected) is not VerifiedActionAuthorization:
+            raise JournalAuthorizationError("invalid typed delivery")
+        digest = self._receive(wire, expected=expected)
+        if digest is None:
+            return None
+        if not self.begin_acknowledgement(expected.action_id, expected.attempt_id):
+            raise JournalConflict("journal record differs from the verified delivery")
+        return digest
 
     def confirm_acknowledgement(self, action_id: UUID, attempt_id: UUID) -> bool:
         return self._change(action_id, attempt_id, _STATE.ACKNOWLEDGED) is not None

@@ -3,7 +3,6 @@
 from asyncio import Lock, sleep
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
-from hashlib import sha256
 import logging
 import json
 from time import monotonic
@@ -18,7 +17,7 @@ from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
 
 from .client import AgentClient, CredentialRejected, RateLimited, ReconciliationRequired, RetryLater, _json_response, _timestamp
 from .config import AgentConfig, AgentCredential, AgentError, ConfigurationError
-from .journal import ExecutionJournal, JournalError, JournalState, LocalObservation
+from .journal import ExecutionJournal, JournalError, LocalObservation
 from .lab_defender_pipe import DefenderObserverPipe, DefenderPipeError
 from .lab_scan_observer import ObserverReadinessError, PILOT_CREDENTIAL, PILOT_DEVICE, request_receipt, require_observer_ready
 from .native_scan import DefenderScan, NativeScanAdapter, ScanUnavailable, _is_pilot_scan, run_journal_scan
@@ -370,18 +369,12 @@ class LabScanRuntime:
             return ScanStep.RECONCILIATION_REQUIRED
         journal = self._journal
         ids = authorization.action_id, authorization.attempt_id
-        digest = sha256(delivery.wire).hexdigest()
         self._set_stage("journal_receive")
         if self._timing is not None:
             await self._wait_for_timed_window(authorization.issued_at, authorization.expires_at)
-        if not journal.receive(delivery.wire):
+        digest = journal.begin_delivered_acknowledgement(delivery.wire, authorization)
+        if digest is None:
             return ScanStep.DUPLICATE
-        entry = journal.get(ids[0])
-        if (entry is None or entry.state is not JournalState.RECEIVED
-                or entry.authorization != authorization or entry.digest != digest):
-            return ScanStep.RECONCILIATION_REQUIRED
-        if not journal.begin_acknowledgement(*ids):
-            return ScanStep.RECONCILIATION_REQUIRED
         self._set_stage("acknowledgement")
         proof = None
         if self._timing is None:

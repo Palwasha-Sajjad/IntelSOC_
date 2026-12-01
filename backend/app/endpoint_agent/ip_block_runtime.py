@@ -1,7 +1,6 @@
 """Managed primary IP action wired to the shared signed dispatch and reversal lifecycle."""
 
 from asyncio import get_running_loop, sleep, wait_for
-from hashlib import sha256
 import logging
 from random import uniform
 from typing import Protocol
@@ -118,7 +117,8 @@ class ManagedIPRuntime:
         if stop.is_set():
             return False
         self._stage = "primary_receive"
-        if not self._journal.receive(delivery.wire) or not self._journal.begin_acknowledgement(*scope):
+        digest = self._journal.begin_delivered_acknowledgement(delivery.wire, signed)
+        if digest is None:
             raise ProtocolError("managed IP delivery conflicts with existing work")
         self._stage = "actuator_start"
         nonce = await self._begin()
@@ -134,7 +134,7 @@ class ManagedIPRuntime:
         self._stage = "primary_claim"
         if not self._journal.confirm_acknowledgement(*scope):
             raise ProtocolError("managed IP acknowledgement conflicts with existing work")
-        claim = self._journal.claim_instruction(*scope, expected_digest=sha256(delivery.wire).hexdigest())
+        claim = self._journal.claim_instruction(*scope, expected_digest=digest)
         if claim is None:
             raise ProtocolError("IP block was already claimed")
         if stop.is_set():

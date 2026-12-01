@@ -7,6 +7,7 @@ import logging
 
 from app.response.action_protocol import MAX_ENVELOPE_BYTES, TrustedActionKeys
 from app.response.agent_wire import POLL_CURSOR_HEADER, REVERSAL_COMPLETION_HEADER
+from app.response.domain import ActionType, ROLLBACK_TYPES
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
 from app.response.reversal_protocol import (
     read_reversal_authorization, require_linked_reversal_grant, verify_reversal_ownership,
@@ -86,19 +87,24 @@ class ManagedReversalRuntime:
 
     def __init__(self, client: ReversalClient, heartbeat: AgentRuntime, journal: ExecutionJournal,
                  credential: AgentCredential, timing: TimingTracker, *, inspect_ownership, execute, observe_outcome,
-                 observer_trust: TrustedActionKeys, observer_key_id: str, enabled=False):
+                 observer_trust: TrustedActionKeys, observer_key_id: str,
+                 accepted_actions: frozenset[ActionType] = frozenset({ActionType.UNBLOCK_IP}), enabled=False):
         if (type(client) is not ReversalClient or type(heartbeat) is not AgentRuntime or type(journal) is not ExecutionJournal
                 or type(credential) is not AgentCredential or type(timing) is not TimingTracker or journal._timing != timing.bounds
                 or client.config is not heartbeat._client.config or client.config is not journal._config
                 or credential != heartbeat._credential or type(enabled) is not bool
                 or type(observer_trust) is not TrustedActionKeys or observer_trust.get(observer_key_id) is None
                 or client.config.trusted_keys.get(observer_key_id) is not None
+                or type(accepted_actions) is not frozenset or not accepted_actions
+                or any(type(action) is not ActionType or action not in ROLLBACK_TYPES.values()
+                       for action in accepted_actions)
                 or not all(callable(fn) for fn in (inspect_ownership, execute, observe_outcome))):
             raise ConfigurationError("invalid isolated reversal runtime configuration")
         self._client, self._heartbeat, self._journal = client, heartbeat, journal
         self._credential, self._timing = credential, timing
         self._inspect_ownership, self._execute, self._observe_outcome = inspect_ownership, execute, observe_outcome
         self._observer_trust, self._observer_key_id, self._enabled = observer_trust, observer_key_id, enabled
+        self._accepted_actions = accepted_actions
 
     async def _wait_window(self, binding):
         bounds = self._timing.bounds()
@@ -134,6 +140,8 @@ class ManagedReversalRuntime:
         if delivery is None:
             return False
         offer, wire = delivery
+        if offer.action.action_type not in self._accepted_actions:
+            raise ProtocolError("reversal offer has no configured native handler")
         await self._wait_window(offer)
         ownership_wire = await self._inspect_ownership(offer)
         checked_at = verify_reversal_ownership(ownership_wire, self._observer_trust, binding=offer,

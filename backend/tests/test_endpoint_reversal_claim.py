@@ -113,7 +113,7 @@ def test_reversal_offer_is_read_only_and_cannot_authorize_execution(reversal):
 
 
 @pytest.mark.parametrize("failure", [None, "lost_completion", "forged_completion", "observer_failed", "journal_upgrade",
-                                     "forged_ownership", "stale_ownership"])
+                                     "forged_ownership", "stale_ownership", "unconfigured_action"])
 def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal, monkeypatch, failure):
     import asyncio
     import json
@@ -189,8 +189,10 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
     checked_at = saved.at - timedelta(seconds=1) if failure == "stale_ownership" else saved.at
     signer = saved.signing.key if failure == "forged_ownership" else observer
     ownership = sign_reversal_ownership(binding, checked_at, signer)
+    inspect = AsyncMock(return_value=ownership)
     runtime = ManagedReversalRuntime(actor, heartbeat, journal, credential, timing, enabled=True,
-        inspect_ownership=AsyncMock(return_value=ownership), execute=native,
+        accepted_actions=frozenset({ActionType.UNLOCK_USER if failure == "unconfigured_action" else ActionType.UNBLOCK_IP}),
+        inspect_ownership=inspect, execute=native,
         observe_outcome=observer_call, observer_trust=observer_trust, observer_key_id=observer.key_id)
 
     async def run():
@@ -199,9 +201,11 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
     asyncio.run(run())
     heartbeat.run.assert_awaited_once()
     assert saved.reopen().get(binding.original_action_id) == before
-    if failure in {"journal_upgrade", "forged_ownership", "stale_ownership"}:
+    if failure in {"journal_upgrade", "forged_ownership", "stale_ownership", "unconfigured_action"}:
         native.assert_not_awaited()
         assert seen == ([] if failure == "journal_upgrade" else [POLL])
+        if failure == "unconfigured_action":
+            inspect.assert_not_awaited()
         return
     native.assert_awaited_once()
     observer_call.assert_awaited_once()
