@@ -1,0 +1,70 @@
+"""Managed Linux lab attachment to the existing separately observed scan path."""
+
+import asyncio
+import os
+from pathlib import Path
+import sys
+
+
+def main() -> int:
+    if sys.platform != "linux" or not sys.flags.isolated or not sys.dont_write_bytecode or len(sys.argv) != 2:
+        return 2
+    role = sys.argv[1]
+    if role not in {"agent", "observer"}:
+        return 2
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import pwd
+
+    from app.endpoint_agent.__main__ import _configuration, _load_credential, _run
+    from app.endpoint_agent.client import AgentClient
+    from app.endpoint_agent.config import AgentError
+    from app.endpoint_agent.journal import ExecutionJournal
+    from app.endpoint_agent.lab_scan_observer import PILOT_CREDENTIAL, PILOT_DEVICE, serve_once
+    from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN, LabScanRuntime
+    from app.endpoint_agent.managed_scan import ManagedObserverRuntime, ManagedScanRuntime
+    from app.endpoint_agent.native_scan import ClamAVScan, ScanUnavailable
+    from app.endpoint_agent.runtime import AgentRuntime
+    from app.endpoint_agent.transport import HttpsTransport
+    from app.response.action_protocol import _parse_uuid
+    from app.response.lab_scan_receipt import PILOT_FIXTURE
+
+    try:
+        config = _configuration(os.environ)
+        if config.server_url != LAB_ORIGIN or config.device_id != PILOT_DEVICE:
+            raise ValueError
+        enabled = os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") == "1"
+        agent_uid = pwd.getpwnam("intelsoc-response").pw_uid
+        if role == "agent" and os.geteuid() == agent_uid and agent_uid > 0 and not enabled:
+            _, credential = _load_credential(config)
+            asyncio.run(_run(AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)))
+            return 0
+        observer_uid = pwd.getpwnam("intelsoc-scan-observer").pw_uid
+        if not enabled or min(agent_uid, observer_uid) <= 0 or agent_uid == observer_uid:
+            raise ValueError
+        action = _parse_uuid(os.environ["INTELSOC_RESPONSE_PILOT_ACTION"])
+        if role == "observer" and os.geteuid() == observer_uid:
+            def observe(stop):
+                serve_once(action, agent_uid, config.trusted_keys, Path("/var/lib/intelsoc-scan-observer"), stop=stop)
+
+            asyncio.run(_run(ManagedObserverRuntime(observe)))
+            return 0
+        if role != "agent" or os.geteuid() != agent_uid:
+            raise ValueError
+        store, credential = _load_credential(config)
+        if credential is None or credential.identifier != PILOT_CREDENTIAL:
+            raise ValueError
+        instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
+        journal = ExecutionJournal.reopen("/var/lib/intelsoc-response/journal/scan.sqlite3", config, store,
+                                          expected_instance_id=instance)
+        adapter = ClamAVScan("/usr/bin/clamscan", PILOT_FIXTURE, "/var/lib/intelsoc-clamav")
+        pilot = LabScanRuntime(config, journal, adapter, observer_uid=observer_uid, approved_action=action)
+        heartbeat = AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)
+        asyncio.run(_run(ManagedScanRuntime(pilot, heartbeat, credential, enabled=True)))
+        return 0
+    except (AgentError, OSError, ScanUnavailable, ValueError, KeyError):
+        print("Linux managed scan pilot stopped", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

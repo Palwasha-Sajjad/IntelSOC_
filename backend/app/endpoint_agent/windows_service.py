@@ -12,6 +12,8 @@ from .windows_vault import _api
 
 
 SERVICE_NAME = "IntelSOC-ResponseHeartbeat"
+MANAGED_SCAN_SERVICE_NAME = "IntelSOC-ResponseManagedPilot"
+DEFENDER_OBSERVER_SERVICE_NAME = "IntelSOC-DefenderPilotObserver"
 SERVICE_ACCOUNT = "intelsoc-response"
 _STOPPED, _START_PENDING, _STOP_PENDING, _RUNNING = 1, 2, 3, 4
 _STOP, _INTERROGATE, _SHUTDOWN = 1, 4, 5
@@ -100,10 +102,13 @@ class _HeartbeatService:
         return result
 
 
-def run_windows_service(make_runtime) -> int:
+def run_windows_service(make_runtime, *, service_name=SERVICE_NAME, observer_identity=None) -> int:
     """Enter the SCM dispatcher. Console invocations never send a heartbeat."""
-    if sys.platform != "win32":
+    observer = service_name == DEFENDER_OBSERVER_SERVICE_NAME
+    if (sys.platform != "win32" or service_name not in {SERVICE_NAME, MANAGED_SCAN_SERVICE_NAME, DEFENDER_OBSERVER_SERVICE_NAME}
+            or (not callable(observer_identity) if observer else observer_identity is not None)):
         raise ConfigurationError("Windows heartbeat service requires Windows")
+    stop_hint = 150_000 if service_name != SERVICE_NAME else _STOP_TIMEOUT_MS
 
     advapi = c.WinDLL("advapi32", use_last_error=True)
     main_type = c.WINFUNCTYPE(None, w.DWORD, c.POINTER(w.LPWSTR))
@@ -124,15 +129,19 @@ def run_windows_service(make_runtime) -> int:
 
         def publish(state, exit_code):
             pending = state in {_START_PENDING, _STOP_PENDING}
+            wait_hint = stop_hint if state == _STOP_PENDING else _STOP_TIMEOUT_MS
             status = _Status(
                 0x10, state, 0x05 if state == _RUNNING else 0, 1066 if exit_code else 0,
-                exit_code, int(pending), _STOP_TIMEOUT_MS if pending else 0,
+                exit_code, int(pending), wait_hint if pending else 0,
             )
             if not set_status(handle, c.byref(status)):
                 raise OSError("SCM status update failed")
 
         def prepare():
-            _validate_identity()
+            if observer:
+                observer_identity()
+            else:
+                _validate_identity()
             return make_runtime()
 
         service = _HeartbeatService(prepare, publish)
@@ -149,14 +158,14 @@ def run_windows_service(make_runtime) -> int:
             return 0
 
         try:
-            handle = register(SERVICE_NAME, handle_control, None)
+            handle = register(service_name, handle_control, None)
             if not handle:
                 raise OSError("SCM control registration failed")
             result = service.serve()
         except (OSError, ValueError):
             log.error("Windows heartbeat service could not report its status")
 
-    table = (_TableEntry * 2)(_TableEntry(SERVICE_NAME, service_main), _TableEntry())
+    table = (_TableEntry * 2)(_TableEntry(service_name, service_main), _TableEntry())
     if not dispatch(table):
         raise ConfigurationError("Windows heartbeat service must be started by Service Control Manager")
     return result

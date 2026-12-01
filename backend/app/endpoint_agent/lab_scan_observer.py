@@ -270,7 +270,8 @@ def initialize_observer(private_dir: Path, agent_uid: int) -> tuple[str, str]:
         os.close(directory)
 
 
-def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, private_dir: Path, *, ready=print) -> None:
+def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, private_dir: Path, *, ready=print,
+               stop=None) -> None:
     """Serve a single approved action. Read the observer-only 32-byte Ed25519 seed."""
     if type(action_id) is not UUID or not action_id.int or type(trust) is not TrustedActionKeys:
         raise ScanUnavailable("invalid pilot observer configuration")
@@ -286,8 +287,15 @@ def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, privat
             ready("Independent pilot observer ready")
             cutoff = monotonic() + 120
             while (remaining := cutoff - monotonic()) > 0:
-                listener.settimeout(remaining)
-                connection, _ = listener.accept()
+                if stop is not None and stop.is_set():
+                    return
+                listener.settimeout(min(remaining, 0.25) if stop is not None else remaining)
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    if stop is None:
+                        raise
+                    continue
                 with connection:
                     if _peer_uid(connection) != agent_uid:
                         continue
@@ -295,6 +303,8 @@ def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, privat
                         wire = _receive(connection, MAX_ENVELOPE_BYTES, 2)
                     if not wire:
                         continue  # Authenticated local readiness probe, with no action data.
+                    if stop is not None and stop.is_set():
+                        return
                     receipt = _observe(wire, action_id, trust, key, directory)
                     with _observer_stage("receipt_ipc"):
                         connection.settimeout(2)

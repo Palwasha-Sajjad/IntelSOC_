@@ -1,0 +1,22 @@
+[Unit]
+Description=IntelSOC independent Linux scan pilot observer
+
+[Service]
+Type=exec
+User=intelsoc-scan-observer
+Group=intelsoc-scan-observer
+WorkingDirectory=/opt/intelsoc-response-managed
+EnvironmentFile=/etc/intelsoc-response/managed-scan.conf
+ExecStart=/opt/intelsoc-response/venv/bin/python -I -B /opt/intelsoc-response-managed/launch-managed-linux.py observer
+Restart=no
+KillMode=mixed
+TimeoutStopSec=150s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+InaccessiblePaths=/var/lib/intelsoc-response
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/intelsoc-scan-observer

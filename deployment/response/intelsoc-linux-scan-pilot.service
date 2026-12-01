@@ -1,0 +1,24 @@
+[Unit]
+Description=IntelSOC managed Linux scan pilot agent
+Wants=network-online.target
+After=network-online.target
+Conflicts=intelsoc-response-heartbeat.service
+
+[Service]
+Type=exec
+User=intelsoc-response
+Group=intelsoc-response
+WorkingDirectory=/opt/intelsoc-response-managed
+EnvironmentFile=/etc/intelsoc-response/heartbeat.conf
+EnvironmentFile=/etc/intelsoc-response/managed-scan.conf
+ExecStart=/opt/intelsoc-response/venv/bin/python -I -B /opt/intelsoc-response-managed/launch-managed-linux.py agent
+Restart=no
+KillMode=mixed
+TimeoutStopSec=150s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/intelsoc-response/journal

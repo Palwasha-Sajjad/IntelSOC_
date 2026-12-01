@@ -173,7 +173,8 @@ class DefenderObserverPipe:
         return receipt
 
 
-def serve_defender_observer(action_id, observer_sid, agent_sid, observe, *, wait_seconds=90, timing_challenge=None):
+def serve_defender_observer(action_id, observer_sid, agent_sid, observe, *, wait_seconds=90, timing_challenge=None,
+                            stop=None):
     """Run one independent observation, with bounded ready-only connections."""
     import _winapi
     from multiprocessing.connection import PipeConnection
@@ -184,19 +185,34 @@ def serve_defender_observer(action_id, observer_sid, agent_sid, observe, *, wait
     handle = _create_pipe(_address(action_id), observer_sid, agent_sid)
     deadline = monotonic() + wait_seconds
     with PipeConnection(handle) as channel:
-        for _ in range(8):
+        connections = 0
+        while stop is not None or connections < 8:
+            if stop is not None and stop.is_set():
+                return
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             operation = _winapi.ConnectNamedPipe(handle, overlapped=True)
-            if _winapi.WaitForSingleObject(operation.event, int(1000 * remaining)) != _winapi.WAIT_OBJECT_0:
+            while remaining > 0:
+                if stop is not None and stop.is_set():
+                    break
+                interval = min(remaining, 0.25) if stop is not None else remaining
+                if _winapi.WaitForSingleObject(operation.event, int(1000 * interval)) == _winapi.WAIT_OBJECT_0:
+                    break
+                remaining = deadline - monotonic()
+            if remaining <= 0 or (stop is not None and stop.is_set()):
                 operation.cancel()
                 operation.GetOverlappedResult(True)
+                if stop is not None and stop.is_set():
+                    return
                 break
+            connections += 1
             if operation.GetOverlappedResult(True)[1] or not channel.poll(3):
                 raise ScanUnavailable("Windows observer request unavailable")
             size_limit = MAX_ENVELOPE_BYTES + MAX_TIMED_ACK_BYTES + 1 if timing_challenge is not None else MAX_ENVELOPE_BYTES
             message = channel.recv_bytes(size_limit)
+            if stop is not None and stop.is_set():
+                return
             probe = message in {_PROBE, _TIMED_PROBE, _TIMING}
             if message in {_TIMED_PROBE, _TIMING} and timing_challenge is None:
                 raise ScanUnavailable("Windows observer timing is unavailable")

@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 
 
 class ScanStep(StrEnum):
+    STOPPED = "stopped"
     NO_DELIVERY = "no_delivery"
     DUPLICATE = "duplicate"
     UNSUPPORTED = "unsupported"
@@ -224,9 +225,11 @@ class LabScanRuntime:
     def _probe_ok(self) -> None:
         log.warning("pilot_scan stage=%s status=ok http_status=%s", self._stage, self._http_status)
 
-    async def run_once(self, credential: AgentCredential, *, probe: bool = False) -> ScanStep:
+    async def run_once(self, credential: AgentCredential, *, probe: bool = False, stop=None) -> ScanStep:
         if probe and self._approved_action is None:
             raise ConfigurationError("delivery probe requires the independently observed pilot")
+        if stop is not None and stop.is_set():
+            return ScanStep.STOPPED
         if self._lock.locked():
             return ScanStep.BUSY
         async with self._lock:
@@ -251,13 +254,13 @@ class LabScanRuntime:
                     self._probe_ok()
                 self._set_stage("heartbeat_transport")
                 heartbeat = AgentClient(self._client.config, _PilotHeartbeatTransport(self._client.config, self._observed_status))
-                return await self._run_with_capability(heartbeat, credential, probe=probe)
+                return await self._run_with_capability(heartbeat, credential, probe=probe, stop=stop)
             except _FAILURES as error:
                 # An interrupted acknowledgement or report can already have committed.
                 self._failed(error)
                 return ScanStep.RECONCILIATION_REQUIRED
 
-    async def _run_with_capability(self, heartbeat: AgentClient, credential: AgentCredential, *, probe: bool) -> ScanStep:
+    async def _run_with_capability(self, heartbeat: AgentClient, credential: AgentCredential, *, probe: bool, stop=None) -> ScanStep:
         self._set_stage("heartbeat")
         before = _now()
         start = monotonic()
@@ -278,11 +281,15 @@ class LabScanRuntime:
             start_delay = report_delay = 0
         if probe:
             self._probe_ok()
+        if stop is not None and stop.is_set():
+            return ScanStep.STOPPED
         result = ScanStep.RECONCILIATION_REQUIRED
         try:
             self._set_stage("capability_advertisement")
             await self._advertise(heartbeat, credential)
-            if probe:
+            if stop is not None and stop.is_set():
+                result = ScanStep.STOPPED
+            elif probe:
                 self._probe_ok()
                 self._set_stage("poll_route_probe")
                 await self._client.probe_poll_route(credential)

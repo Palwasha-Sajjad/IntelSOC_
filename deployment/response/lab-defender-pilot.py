@@ -46,7 +46,8 @@ def main() -> int:
     from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE, _SID
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("mode", choices=("observer-pin", "observer", "initialize-journal", "timing-check", "scan"))
+    parser.add_argument("mode", choices=("observer-pin", "observer", "initialize-journal", "timing-check", "scan",
+                                        "managed-scan-service", "managed-observer-service"))
     parser.add_argument("--observer-sid")
     parser.add_argument("--agent-sid")
     parser.add_argument("--defender")
@@ -57,16 +58,16 @@ def main() -> int:
     parser.add_argument("--authenticated-timing", action="store_true")
     args = parser.parse_args()
     if args.observer_wait_seconds is not None and (
-        args.mode != "observer" or not 1 <= args.observer_wait_seconds <= 600
+        args.mode not in {"observer", "managed-observer-service"} or not 1 <= args.observer_wait_seconds <= 600
     ):
         parser.error("--observer-wait-seconds is for observer mode and must be between 1 and 600")
-    if args.authenticated_timing and args.mode not in {"observer", "scan"}:
+    if args.authenticated_timing and args.mode not in {"observer", "scan", "managed-scan-service", "managed-observer-service"}:
         parser.error("--authenticated-timing requires coordinated observer and scan modes")
     stage = "local identity"
     try:
         system = _system_directory()
         active_sid = _process_sid(system)
-        is_observer = args.mode in {"observer", "observer-pin"}
+        is_observer = args.mode in {"observer", "observer-pin", "managed-observer-service"}
         if args.mode != "timing-check" and (
             not _SID.fullmatch(args.observer_sid or "") or not _SID.fullmatch(args.agent_sid or "")
             or args.observer_sid == args.agent_sid or not args.defender
@@ -117,7 +118,7 @@ def main() -> int:
         config = _configuration(os.environ)
         if config.server_url != LAB_ORIGIN or config.device_id != WINDOWS_PILOT_DEVICE:
             raise ValueError
-        if args.mode == "observer":
+        if args.mode in {"observer", "managed-observer-service"}:
             stage = "observer handoff"
             if not args.action or not args.credential_id:
                 raise ValueError
@@ -129,9 +130,26 @@ def main() -> int:
                                              agent_sid=args.agent_sid, adapter=adapter, fixture_sha256=FIXTURE_SHA256,
                                              claim_once=lambda action: claim_once(directory, action), timing=timing)
 
-            serve_defender_observer(args.action, args.observer_sid, args.agent_sid, observe,
-                                    wait_seconds=args.observer_wait_seconds or 90,
-                                    timing_challenge=timing.begin if timing is not None else None)
+            def serve(stop=None):
+                serve_defender_observer(args.action, args.observer_sid, args.agent_sid, observe,
+                                        wait_seconds=args.observer_wait_seconds or 90,
+                                        timing_challenge=timing.begin if timing is not None else None, stop=stop)
+
+            if args.mode == "managed-observer-service":
+                from app.endpoint_agent.managed_scan import ManagedObserverRuntime
+                from app.endpoint_agent.windows_service import DEFENDER_OBSERVER_SERVICE_NAME, run_windows_service
+
+                if timing is None or os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") != "1":
+                    raise ValueError
+
+                def require_observer_identity():
+                    if _process_sid(system) != args.observer_sid:
+                        raise ValueError
+
+                return run_windows_service(lambda: ManagedObserverRuntime(serve),
+                                           service_name=DEFENDER_OBSERVER_SERVICE_NAME,
+                                           observer_identity=require_observer_identity)
+            serve()
             return 0
 
         stage = "existing agent credential and journal"
@@ -159,6 +177,18 @@ def main() -> int:
         runtime = LabScanRuntime(config, journal, adapter, approved_action=args.action,
                                  defender_observer=DefenderObserverPipe(args.action, args.observer_sid),
                                  defender_credential_id=credential.identifier, timing=timing)
+        if args.mode == "managed-scan-service":
+            stage = "managed pilot service"
+            from app.endpoint_agent.managed_scan import ManagedScanRuntime
+            from app.endpoint_agent.runtime import AgentRuntime
+            from app.endpoint_agent.windows_service import MANAGED_SCAN_SERVICE_NAME, run_windows_service
+
+            if timing is None or config.request_timeout > 10:
+                raise ValueError
+            heartbeat = AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)
+            managed = ManagedScanRuntime(runtime, heartbeat, credential,
+                                         enabled=os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") == "1")
+            return run_windows_service(lambda: managed, service_name=MANAGED_SCAN_SERVICE_NAME)
         result = run(runtime.run_once(credential))
         print(result)
         return 0 if result is ScanStep.VERIFIED_REPORTED else 2

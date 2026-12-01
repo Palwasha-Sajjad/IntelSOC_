@@ -126,6 +126,22 @@ environment file. Use a separate disposable database for initial service
 acceptance and verify start, stop, restart and expired-lease behavior before
 using a managed worker on a live response database.
 
+## Managed Linux scan pilot
+
+The separate `intelsoc-linux-scan-pilot.service` and
+`intelsoc-linux-scan-observer.service` use the same protected launcher. The
+agent runs under `intelsoc-response`; the local observation runs under
+`intelsoc-scan-observer` and cannot access the agent's credential files.
+Provision the existing pinned lab configuration for both roles. Keep the
+observer's configuration free of credential values and writable only by
+administrators. The agent uses its existing journal and does not change
+the original independent ClamAV receipt or timing contracts.
+
+Both services require isolated-host provisioning and native lifecycle
+acceptance. Leave `INTELSOC_RESPONSE_MANAGED_SCAN_PILOT` unset for heartbeat
+only. Polling remains limited to the configured approved pilot action.
+The managed and existing heartbeat services must not run concurrently.
+
 ## Production clock-health requirements
 
 The isolated launchers also accept `--execution-preflight`. Run it as the
@@ -180,6 +196,26 @@ active monotonic counters. Clock comparisons detect suspend and clock steps
 above the sampling thresholds. Every process restart starts without an anchor.
 
 ### Coordinated Windows Defender timing pilot
+
+The Windows pilot launcher includes an opt-in `managed-scan-service` mode
+for the separate `IntelSOC-ResponseManagedPilot` SCM identity. The existing
+heartbeat service stays the default. Managed polling requires authenticated
+timing and `INTELSOC_RESPONSE_MANAGED_SCAN_PILOT=1` in administrator-managed
+service configuration. The pilot still requires its pinned action and
+independent observer. On restart, unresolved journal work suspends polling.
+While running, empty polls can repeat. An uncertain or completed delivery
+ends polling and leaves capability-free heartbeats running. A stop request
+prevents another poll and allows a previously started operation to finish
+under its existing signed expiry and lease.
+
+The `managed-observer-service` mode uses a separate
+`IntelSOC-DefenderPilotObserver` SCM identity. It loads the existing
+observer key under the pinned observer SID and serves the existing
+SID-restricted handoff. Stop requests close an idle listener and drain
+an observation already in progress. Both managed modes remain scoped to
+one configured action. Install them only in an isolated acceptance
+environment. Live SCM acceptance is pending. Leave the opt-in unset for
+ordinary heartbeat deployment.
 
 The legacy clock gate and Linux receipts retain their existing behavior. For
 one scoped Windows lab action, the backend can opt into
