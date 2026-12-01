@@ -28,41 +28,50 @@ def main() -> int:
     from app.response.action_protocol import _parse_uuid
     from app.response.lab_scan_receipt import PILOT_FIXTURE
 
+    stage = "configuration"
     try:
         config = _configuration(os.environ)
         if config.server_url != LAB_ORIGIN or config.device_id != PILOT_DEVICE:
             raise ValueError
         enabled = os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") == "1"
+        stage = "service_identity"
         agent_uid = pwd.getpwnam("intelsoc-response").pw_uid
         if role == "agent" and os.geteuid() == agent_uid and agent_uid > 0 and not enabled:
+            stage = "heartbeat_credentials"
             _, credential = _load_credential(config)
             asyncio.run(_run(AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)))
             return 0
         observer_uid = pwd.getpwnam("intelsoc-scan-observer").pw_uid
         if not enabled or min(agent_uid, observer_uid) <= 0 or agent_uid == observer_uid:
             raise ValueError
+        stage = "pilot_scope"
         action = _parse_uuid(os.environ["INTELSOC_RESPONSE_PILOT_ACTION"])
         if role == "observer" and os.geteuid() == observer_uid:
             def observe(stop):
                 serve_once(action, agent_uid, config.trusted_keys, Path("/var/lib/intelsoc-scan-observer"), stop=stop)
 
+            stage = "independent_observer"
             asyncio.run(_run(ManagedObserverRuntime(observe)))
             return 0
         if role != "agent" or os.geteuid() != agent_uid:
             raise ValueError
+        stage = "execution_credentials"
         store, credential = _load_credential(config)
         if credential is None or credential.identifier != PILOT_CREDENTIAL:
             raise ValueError
+        stage = "durable_journal"
         instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
         journal = ExecutionJournal.reopen("/var/lib/intelsoc-response/journal/scan.sqlite3", config, store,
                                           expected_instance_id=instance)
+        stage = "managed_execution"
         adapter = ClamAVScan("/usr/bin/clamscan", PILOT_FIXTURE, "/var/lib/intelsoc-clamav")
         pilot = LabScanRuntime(config, journal, adapter, observer_uid=observer_uid, approved_action=action)
         heartbeat = AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)
         asyncio.run(_run(ManagedScanRuntime(pilot, heartbeat, credential, enabled=True)))
         return 0
-    except (AgentError, OSError, ScanUnavailable, ValueError, KeyError):
-        print("Linux managed scan pilot stopped", file=sys.stderr)
+    except (AgentError, OSError, ScanUnavailable, ValueError, KeyError) as error:
+        reason = "runtime_dependency_unavailable" if isinstance(error, (OSError, ScanUnavailable)) else "precondition_rejected"
+        print(f"Linux managed scan pilot stopped stage={stage} reason={reason}", file=sys.stderr)
         return 2
 
 

@@ -97,3 +97,68 @@ def test_managed_observer_stop_drains_the_independent_listener():
 
     run(drive())
     assert drained.is_set()
+
+
+def test_disabled_windows_managed_service_loads_credentials_inside_scm_without_defender(persisted, monkeypatch, tmp_path):
+    from pathlib import Path
+    import runpy
+    from unittest.mock import Mock
+
+    from app.endpoint_agent import __main__ as cli, client, native_scan, runtime, transport, windows_service
+    from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN
+    from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
+
+    launcher = Path(__file__).resolve().parents[2] / "deployment/response/lab-defender-pilot.py"
+    main = runpy.run_path(str(launcher))["main"]
+    (tmp_path / "dependencies").mkdir()
+    executable = str(tmp_path / "python.exe")
+    monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / launcher.name))
+    monkeypatch.setitem(main.__globals__, "sys", SimpleNamespace(
+        platform="win32", flags=SimpleNamespace(isolated=True, no_site=True), dont_write_bytecode=True,
+        executable=executable, _base_executable=executable, path=[], argv=[launcher.name, "managed-scan-service"],
+    ))
+    monkeypatch.delenv("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT", raising=False)
+    config = SimpleNamespace(server_url=LAB_ORIGIN, device_id=WINDOWS_PILOT_DEVICE)
+    monkeypatch.setattr(cli, "_configuration", Mock(return_value=config))
+    load = Mock(return_value=(None, persisted.credentials.current))
+    monkeypatch.setattr(cli, "_load_credential", load)
+    scanner = Mock(side_effect=AssertionError("scanner unavailable in heartbeat-only acceptance"))
+    monkeypatch.setattr(native_scan, "DefenderScan", scanner)
+    monkeypatch.setattr(transport, "HttpsTransport", Mock())
+    monkeypatch.setattr(client, "AgentClient", Mock())
+    agent_runtime = object()
+    monkeypatch.setattr(runtime, "AgentRuntime", Mock(return_value=agent_runtime))
+
+    def dispatch(factory, *, service_name):
+        assert service_name == windows_service.MANAGED_SCAN_SERVICE_NAME
+        load.assert_not_called()
+        assert factory() is agent_runtime
+        return 0
+
+    monkeypatch.setattr(windows_service, "run_windows_service", dispatch)
+    assert main() == 0
+    load.assert_called_once_with(config)
+    scanner.assert_not_called()
+
+
+def test_systemd_pilot_restart_budget_preserves_separate_sandboxed_identities():
+    from configparser import ConfigParser
+    from pathlib import Path
+
+    package = Path(__file__).resolve().parents[2] / "deployment/response"
+    units = ("intelsoc-linux-scan-pilot.service", "intelsoc-linux-scan-observer.service")
+    for unit, identity, role in zip(units, ("intelsoc-response", "intelsoc-scan-observer"), ("agent", "observer"), strict=True):
+        parsed = ConfigParser(strict=False, interpolation=None)
+        assert parsed.read(package / unit)
+        assert parsed["Unit"]["StartLimitIntervalSec"] == "120s"
+        assert parsed["Unit"]["StartLimitBurst"] == "3"
+        service = parsed["Service"]
+        assert service["User"] == service["Group"] == identity
+        assert service["Restart"] == "on-abnormal" and service["RestartSec"] == "5s"
+        assert service["KillMode"] == "mixed" and service["TimeoutStopSec"] == "150s"
+        assert service["ExecStart"].endswith(f"/launch-managed-linux.py {role}")
+        assert service["NoNewPrivileges"] == "yes" and service["ProtectSystem"] == "strict"
+        assert service["CapabilityBoundingSet"] == ""
+        if role == "observer":
+            assert service["InaccessiblePaths"] == "/var/lib/intelsoc-response"
+            assert service["RestrictAddressFamilies"] == "AF_UNIX"

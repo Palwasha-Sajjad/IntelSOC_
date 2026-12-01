@@ -34,6 +34,7 @@ def main() -> int:
 
     from app.endpoint_agent.__main__ import _configuration, _load_credential
     from app.endpoint_agent.client import AgentClient
+    from app.endpoint_agent.config import AgentError
     from app.endpoint_agent.journal import ExecutionJournal
     from app.endpoint_agent.lab_defender_observer import _fixture_digest, _latest_record_id, _process_sid, _system_directory
     from app.endpoint_agent.lab_defender_observer import DefenderObservationError, DefenderObserverTiming, observe_defender_scan
@@ -56,7 +57,7 @@ def main() -> int:
     parser.add_argument("--journal-instance", type=UUID)
     parser.add_argument("--observer-wait-seconds", type=int)
     parser.add_argument("--authenticated-timing", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(sys.argv[1:])
     if args.observer_wait_seconds is not None and (
         args.mode not in {"observer", "managed-observer-service"} or not 1 <= args.observer_wait_seconds <= 600
     ):
@@ -65,6 +66,21 @@ def main() -> int:
         parser.error("--authenticated-timing requires coordinated observer and scan modes")
     stage = "local identity"
     try:
+        if args.mode == "managed-scan-service" and os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") != "1":
+            from app.endpoint_agent.runtime import AgentRuntime
+            from app.endpoint_agent.windows_service import MANAGED_SCAN_SERVICE_NAME, run_windows_service
+
+            stage = "disabled managed service configuration"
+            config = _configuration(os.environ)
+            if config.server_url != LAB_ORIGIN or config.device_id != WINDOWS_PILOT_DEVICE:
+                raise ValueError
+
+            def heartbeat():
+                _, credential = _load_credential(config)
+                return AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)
+
+            return run_windows_service(heartbeat, service_name=MANAGED_SCAN_SERVICE_NAME)
+
         system = _system_directory()
         active_sid = _process_sid(system)
         is_observer = args.mode in {"observer", "observer-pin", "managed-observer-service"}
@@ -199,8 +215,9 @@ def main() -> int:
     except DefenderPipeError as error:
         print(f"defender_observer stage=pipe reason={error.code}", file=sys.stderr)
         return 2
-    except Exception:
-        print("Windows Defender pilot stopped at " + stage, file=sys.stderr)
+    except (AgentError, OSError, TypeError, ValueError) as error:
+        category = "runtime_dependency_unavailable" if isinstance(error, OSError) else "precondition_rejected"
+        print(f"Windows Defender pilot stopped stage={stage} reason={category}", file=sys.stderr)
         return 2
 
 

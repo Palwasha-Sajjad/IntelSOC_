@@ -199,7 +199,9 @@ above the sampling thresholds. Every process restart starts without an anchor.
 
 The Windows pilot launcher includes an opt-in `managed-scan-service` mode
 for the separate `IntelSOC-ResponseManagedPilot` SCM identity. The existing
-heartbeat service stays the default. Managed polling requires authenticated
+heartbeat service stays the default. With execution disabled, the managed SCM
+mode loads the enrolled credential inside the service and starts heartbeat
+without opening the Defender journal or requiring an observer. Managed polling requires authenticated
 timing and `INTELSOC_RESPONSE_MANAGED_SCAN_PILOT=1` in administrator-managed
 service configuration. The pilot still requires its pinned action and
 independent observer. On restart, unresolved journal work suspends polling.
@@ -216,6 +218,13 @@ an observation already in progress. Both managed modes remain scoped to
 one configured action. Install them only in an isolated acceptance
 environment. Live SCM acceptance is pending. Leave the opt-in unset for
 ordinary heartbeat deployment.
+
+The Linux scan pilot and observer units allow up to three starts per 120
+seconds with a five-second delay after an abnormal termination. A deliberate
+stop or an ordinary exit does not restart the pilot. The agent still checks
+its journal before polling and the independent observer retains its durable
+claim. Native systemd and SCM acceptance must confirm those behaviors with
+execution disabled on disposable hosts before deploying enabled packages.
 
 The legacy clock gate and Linux receipts retain their existing behavior. For
 one scoped Windows lab action, the backend can opt into
