@@ -18,6 +18,7 @@ from app.response.action_protocol import (
     _unique_object, _validate_authorization, _validate_header, _wire_time, _wire_uuid, verify_action_envelope,
 )
 from app.response.domain import ActionSpec, ActionType, AuthorizationMode, ProtectedTargets
+from app.response.reversal_protocol import ReversalBinding, verify_reversal_binding
 from app.response.scan_recovery_protocol import verify_scan_release
 
 from .config import (
@@ -30,6 +31,7 @@ from .timing import TimeBounds
 _BUSY_MS = 250
 _APPLICATION_ID = 0x49534F43
 _SCHEMA_VERSION = 2
+_REVERSAL_SCHEMA_VERSION = 3
 _MAX_HISTORY_BYTES = 2048
 _SCHEMA = (
     """CREATE TABLE journal_identity (
@@ -49,6 +51,14 @@ _SCHEMA = (
         history BLOB NOT NULL CHECK (length(history) BETWEEN 1 AND 2048)
     ) STRICT""",
 )
+_REVERSAL_SCHEMA = """CREATE TABLE reversal_claims (
+    action_id TEXT PRIMARY KEY NOT NULL,
+    attempt_id TEXT UNIQUE NOT NULL,
+    original_action_id TEXT UNIQUE NOT NULL,
+    digest TEXT UNIQUE NOT NULL,
+    envelope BLOB NOT NULL CHECK (length(envelope) BETWEEN 1 AND 4096),
+    claimed_at TEXT NOT NULL
+) STRICT"""
 
 
 class JournalError(AgentError):
@@ -328,11 +338,13 @@ class ExecutionJournal:
             raise JournalError("execution journal unavailable or inconsistent") from None
 
     def _check_identity(self, db):
+        version, = db.execute("PRAGMA user_version").fetchone()
         if (db.execute("PRAGMA application_id").fetchone() != (_APPLICATION_ID,)
-                or db.execute("PRAGMA user_version").fetchone() != (_SCHEMA_VERSION,)):
+                or version not in {_SCHEMA_VERSION, _REVERSAL_SCHEMA_VERSION}):
             raise JournalError("unsupported execution journal schema")
         actual = {sql for (sql,) in db.execute("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
-        if actual != set(_SCHEMA):
+        expected = _SCHEMA + (_REVERSAL_SCHEMA,) if version == _REVERSAL_SCHEMA_VERSION else _SCHEMA
+        if actual != set(expected):
             raise JournalError("unexpected execution journal schema")
         if db.execute("SELECT singleton, device, origin, instance FROM journal_identity").fetchall() != [(1, *self._identity)]:
             raise JournalError("execution journal identity mismatch")
@@ -423,8 +435,81 @@ class ExecutionJournal:
         """Report the local barrier without transitioning any attempt."""
         placeholders = ",".join("?" for _ in _UNRESOLVED)
         with self._transaction(read_only=True) as db:
+            if self._has_reversal_claim(db):
+                return True
             return db.execute(f"SELECT 1 FROM receipts WHERE state IN ({placeholders}) LIMIT 1",
                               _UNRESOLVED).fetchone() is not None
+
+    @staticmethod
+    def _has_reversal_claim(db) -> bool:
+        return (db.execute("PRAGMA user_version").fetchone() == (_REVERSAL_SCHEMA_VERSION,)
+                and db.execute("SELECT 1 FROM reversal_claims LIMIT 1").fetchone() is not None)
+
+    def enable_reversal_claims(self) -> None:
+        """Explicit, non-destructive extension of an existing journal. Normal startup never upgrades it."""
+        with self._transaction() as db:
+            if db.execute("PRAGMA user_version").fetchone() == (_SCHEMA_VERSION,):
+                db.execute(_REVERSAL_SCHEMA)
+                db.execute(f"PRAGMA user_version = {_REVERSAL_SCHEMA_VERSION}")
+            self._check_identity(db)
+
+    def _verify_reversal_claim(self, wire, binding, effect_digest) -> datetime:
+        credential = self._current_credential()
+        if (self._timing is None or binding.journal_id != self.instance_id
+                or binding.action.device_id != self._config.device_id or binding.credential_id != credential.identifier
+                or binding.owned_effect_digest != effect_digest):
+            raise JournalAuthorizationError("reversal identity, timing or ownership is unavailable")
+        bounds = self._authenticated_bounds()
+        try:
+            verify_reversal_binding(wire, self._config.trusted_keys, expected=binding,
+                                    earliest_at=bounds.earliest, latest_at=bounds.latest)
+            validate_action_platform(binding.action, detect_platform())
+        except ValueError:
+            raise JournalAuthorizationError("reversal authorization is not eligible") from None
+        return bounds.latest
+
+    def claim_reversal(self, wire: bytes, binding: ReversalBinding, *, observed_effect_digest: str) -> ClaimedInstruction | None:
+        """Commit exactly one authorized reversal of the independently observed original mitigation."""
+        if (type(binding) is not ReversalBinding or type(binding.action) is not ActionSpec
+                or not _is_digest(observed_effect_digest) or type(wire) is not bytes):
+            raise JournalAuthorizationError("invalid reversal claim")
+        with self._transaction() as db:
+            if db.execute("PRAGMA user_version").fetchone() != (_REVERSAL_SCHEMA_VERSION,):
+                raise JournalConflict("reversal claims are disabled for this journal")
+            at = self._verify_reversal_claim(wire, binding, observed_effect_digest)
+            action_id, attempt_id, original_id = map(str, (binding.reversal_action_id, binding.reversal_attempt_id,
+                                                         binding.original_action_id))
+            digest = sha256(wire).hexdigest()
+            matches = db.execute("SELECT action_id, attempt_id, original_action_id, digest, envelope FROM reversal_claims "
+                                 "WHERE action_id=? OR attempt_id=? OR original_action_id=? OR digest=?",
+                                 (action_id, attempt_id, original_id, digest)).fetchall()
+            if matches == [(action_id, attempt_id, original_id, digest, wire)]:
+                return None
+            if matches or self._has_reversal_claim(db):
+                raise JournalConflict("another reversal is already claimed or unresolved")
+            before = db.execute("SELECT * FROM receipts WHERE action_id=?", (original_id,)).fetchone()
+            original = self._entry(before) if before is not None else None
+            if original is None or original.state is not _STATE.REPORTED:
+                raise JournalConflict("reversal requires an original reported mitigation")
+            try:
+                trusted_original = verify_action_envelope(
+                    original._wire, trusted_keys=self._config.trusted_keys, expected_device_id=self._config.device_id,
+                    expected_credential_id=original.authorization.credential_id, now=original.received_at,
+                    protected_targets=ProtectedTargets(),
+                )
+                binding.match_original(trusted_original, original._wire, observed_effect_digest)
+            except ValueError:
+                raise JournalAuthorizationError("original mitigation authorization does not match") from None
+            for row in db.execute("SELECT * FROM receipts WHERE action_id != ?", (original_id,)):
+                other = self._entry(row)
+                if (other.state in _UNRESOLVED or other.authorization.action_id == binding.reversal_action_id
+                        or other.authorization.attempt_id == binding.reversal_attempt_id):
+                    raise JournalConflict("reversal conflicts with other journal work")
+            db.execute("INSERT INTO reversal_claims VALUES (?, ?, ?, ?, ?, ?)",
+                       (action_id, attempt_id, original_id, digest, wire, _wire_time(at)))
+        if self._verify_reversal_claim(wire, binding, observed_effect_digest) < at:
+            raise JournalAuthorizationError("reversal timing changed after the durable claim")
+        return ClaimedInstruction(binding.reversal_action_id, binding.reversal_attempt_id, digest, binding.action)
 
     def _change(self, action_id, attempt_id, state, code=None, *, expected_digest=None) -> JournalEntry | None:
         with self._transaction() as db:
@@ -543,6 +628,8 @@ class ExecutionJournal:
             if at >= authorization.expires_at:
                 raise JournalConflict("execution journal authorization is no longer eligible")
             if state in {_STATE.ACK_PENDING, _STATE.EXECUTING}:
+                if self._has_reversal_claim(db):
+                    raise JournalConflict("another reversal remains unresolved")
                 released = self._released_predecessor(db, authorization, at)
                 others = db.execute("SELECT * FROM receipts WHERE action_id != ?", (str(authorization.action_id),))
                 for row in others:
