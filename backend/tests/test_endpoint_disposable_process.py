@@ -1,0 +1,49 @@
+"""Opt-in native check using one inert process created by the test itself."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import os
+
+import pytest
+
+from app.endpoint_agent.journal import JournalState, LocalObservation
+from app.endpoint_agent.native_process import DisposableProcess, run_journal_process
+from app.response.domain import ActionType, AuthorizationMode, validate_action
+from app.response.execution import OutcomeBinding
+from app.response.execution_persistence import AttemptIdentity, OutcomeCode
+from app.response.process_verification import ProcessExitObservation, verify_process_exit
+from test_endpoint_journal import persisted, profile, credential, setup, signing
+from uuid import uuid4
+
+
+@pytest.mark.skipif(os.getenv("INTELSOC_DISPOSABLE_PROCESS_TEST") != "1", reason="native child requires explicit opt-in")
+def test_signed_native_disposable_process_exits_once(persisted):
+    saved = persisted
+    with DisposableProcess() as target:
+        saved.at = datetime.now(timezone.utc)
+        spec = validate_action(saved.config.device_id, ActionType.KILL_PROCESS, AuthorizationMode.MANUAL,
+            {"pid": target.pid, "started_at": target.started_at.isoformat(), "executable": target.executable})
+        action = replace(saved.signing.action, action_type=spec.action_type, target_key=spec.target_key,
+                         parameters=spec.parameters.model_dump(), created_at=saved.at, updated_at=saved.at,
+                         execution_deadline=saved.at + timedelta(minutes=1))
+        issued = saved.at
+        expires = issued + timedelta(seconds=30)
+        wire = saved.wire(candidate=action, now=issued, expires_at=expires)
+        digest = sha256(wire).hexdigest()
+        assert saved.journal.receive(wire)
+        assert saved.journal.begin_acknowledgement(*saved.ids)
+        assert saved.journal.confirm_acknowledgement(*saved.ids)
+        assert run_journal_process(saved.journal, *saved.ids, expected_digest="f" * 64, target=target) is None
+        assert saved.journal.get(action.action_id).state is JournalState.ACKNOWLEDGED
+        assert target._process.poll() is None
+        assert run_journal_process(saved.journal, *saved.ids, expected_digest=digest, target=target) is LocalObservation.EFFECT_UNVERIFIED
+        exited = target.observe_exit(timeout=2)
+        assert target._process.poll() is not None
+        assert saved.reopen().get(action.action_id).state is JournalState.OUTCOME_RECORDED
+        assert run_journal_process(saved.journal, *saved.ids, expected_digest=digest, target=target) is None
+        scope = AttemptIdentity(*saved.ids, saved.config.device_id, saved.credentials.current.identifier, uuid4())
+        binding = OutcomeBinding(scope, OutcomeCode.POSTCONDITION_VERIFIED, digest, issued, expires, issued)
+        observed = ProcessExitObservation(scope.attempt_id, digest, target.pid, target.started_at, target.executable, exited)
+        assert verify_process_exit(binding, wire, observed, trust=saved.config.trusted_keys,
+                                   now=datetime.now(timezone.utc)) is OutcomeCode.POSTCONDITION_VERIFIED
