@@ -18,6 +18,8 @@ from app.response.action_protocol import (
     _unique_object, _validate_authorization, _validate_header, _wire_time, _wire_uuid, verify_action_envelope,
 )
 from app.response.domain import ActionSpec, ActionType, AuthorizationMode, ProtectedTargets
+from app.response.ip_block_receipt import MAX_IP_BLOCK_RECEIPT
+from app.response.primary_completion import MAX_PRIMARY_COMPLETION, verify_primary_completion
 from app.response.reversal_protocol import (
     ReversalBinding, ReversalObservation, read_reversal_authorization, verify_reversal_binding, verify_reversal_completion,
     verify_reversal_observation,
@@ -36,6 +38,7 @@ _APPLICATION_ID = 0x49534F43
 _SCHEMA_VERSION = 2
 _REVERSAL_SCHEMA_VERSION = 3
 _REVERSAL_COMPLETION_VERSION = 4
+_PRIMARY_COMPLETION_VERSION = 5
 _MAX_HISTORY_BYTES = 2048
 _SCHEMA = (
     """CREATE TABLE journal_identity (
@@ -72,6 +75,16 @@ _REVERSAL_COMPLETION_SCHEMA = (
     """CREATE TABLE reversal_completions (
         attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES reversal_observations(attempt_id),
         completion BLOB NOT NULL CHECK (length(completion) BETWEEN 1 AND 2000)
+    ) STRICT""",
+)
+_PRIMARY_COMPLETION_SCHEMA = (
+    f"""CREATE TABLE primary_observations (
+        attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES receipts(attempt_id),
+        receipt BLOB NOT NULL CHECK (length(receipt) BETWEEN 1 AND {MAX_IP_BLOCK_RECEIPT})
+    ) STRICT""",
+    f"""CREATE TABLE primary_completions (
+        attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES primary_observations(attempt_id),
+        completion BLOB NOT NULL CHECK (length(completion) BETWEEN 1 AND {MAX_PRIMARY_COMPLETION})
     ) STRICT""",
 )
 
@@ -356,14 +369,17 @@ class ExecutionJournal:
     def _check_identity(self, db):
         version, = db.execute("PRAGMA user_version").fetchone()
         if (db.execute("PRAGMA application_id").fetchone() != (_APPLICATION_ID,)
-                or version not in {_SCHEMA_VERSION, _REVERSAL_SCHEMA_VERSION, _REVERSAL_COMPLETION_VERSION}):
+                or version not in {_SCHEMA_VERSION, _REVERSAL_SCHEMA_VERSION, _REVERSAL_COMPLETION_VERSION,
+                                   _PRIMARY_COMPLETION_VERSION}):
             raise JournalError("unsupported execution journal schema")
         actual = {sql for (sql,) in db.execute("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")}
         expected = _SCHEMA
         if version >= _REVERSAL_SCHEMA_VERSION:
             expected += (_REVERSAL_SCHEMA,)
-        if version == _REVERSAL_COMPLETION_VERSION:
+        if version >= _REVERSAL_COMPLETION_VERSION:
             expected += _REVERSAL_COMPLETION_SCHEMA
+        if version >= _PRIMARY_COMPLETION_VERSION:
+            expected += _PRIMARY_COMPLETION_SCHEMA
         if actual != set(expected):
             raise JournalError("unexpected execution journal schema")
         if db.execute("SELECT singleton, device, origin, instance FROM journal_identity").fetchall() != [(1, *self._identity)]:
@@ -457,8 +473,105 @@ class ExecutionJournal:
         with self._transaction(read_only=True) as db:
             if self._has_reversal_claim(db):
                 return True
-            return db.execute(f"SELECT 1 FROM receipts WHERE state IN ({placeholders}) LIMIT 1",
-                              _UNRESOLVED).fetchone() is not None
+            rows = db.execute(f"SELECT * FROM receipts WHERE state IN ({placeholders})", _UNRESOLVED)
+            return any(self._primary_unresolved(db, self._entry(row)) for row in rows)
+
+    def primary_completion_enabled(self) -> bool:
+        with self._transaction(read_only=True) as db:
+            return db.execute("PRAGMA user_version").fetchone() == (_PRIMARY_COMPLETION_VERSION,)
+
+    def enable_primary_completion(self) -> None:
+        """Explicit additive upgrade, including completion support for reversals."""
+        with self._transaction() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version < _REVERSAL_SCHEMA_VERSION:
+                db.execute(_REVERSAL_SCHEMA)
+            if version < _REVERSAL_COMPLETION_VERSION:
+                for statement in _REVERSAL_COMPLETION_SCHEMA:
+                    db.execute(statement)
+            if version < _PRIMARY_COMPLETION_VERSION:
+                for statement in _PRIMARY_COMPLETION_SCHEMA:
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version = {_PRIMARY_COMPLETION_VERSION}")
+            self._check_identity(db)
+
+    def _check_primary_completion(self, entry, receipt, completion):
+        try:
+            if (entry.authorization.action.action_type is not ActionType.BLOCK_IP or type(receipt) is not bytes
+                    or not 0 < len(receipt) <= MAX_IP_BLOCK_RECEIPT):
+                raise ValueError
+            verify_primary_completion(completion, self._config.trusted_keys, authorization=entry.authorization,
+                                      authorization_digest=entry.digest, receipt_digest=sha256(receipt).hexdigest())
+        except ValueError:
+            raise JournalAuthorizationError("primary completion does not match the durable receipt") from None
+
+    def _primary_unresolved(self, db, entry):
+        if entry.state not in _UNRESOLVED:
+            return False
+        if (entry.state is not _STATE.REPORTED
+                or db.execute("PRAGMA user_version").fetchone() != (_PRIMARY_COMPLETION_VERSION,)):
+            return True
+        row = db.execute("""SELECT observation.receipt, result.completion
+            FROM primary_completions result JOIN primary_observations observation USING (attempt_id)
+            WHERE attempt_id=?""", (str(entry.authorization.attempt_id),)).fetchone()
+        if row is None:
+            return True
+        self._check_primary_completion(entry, *row)
+        return False
+
+    def record_primary_observation(self, action_id: UUID, attempt_id: UUID, receipt: bytes) -> None:
+        if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_IP_BLOCK_RECEIPT or not receipt.isascii():
+            raise JournalAuthorizationError("invalid primary observation size or encoding")
+        with self._transaction() as db:
+            if db.execute("PRAGMA user_version").fetchone() != (_PRIMARY_COMPLETION_VERSION,):
+                raise JournalConflict("primary observation requires an explicitly upgraded journal")
+            row = db.execute("SELECT * FROM receipts WHERE action_id=? AND attempt_id=?",
+                             (_wire_uuid(action_id), _wire_uuid(attempt_id))).fetchone()
+            entry = self._entry(row) if row is not None else None
+            if (entry is None or entry.state is not _STATE.EXECUTING
+                    or entry.authorization.action.action_type is not ActionType.BLOCK_IP):
+                raise JournalConflict("primary observation requires an exact executing primary claim")
+            self._advance(db, entry, _STATE.OUTCOME_RECORDED, self._checked_now(), LocalObservation.EFFECT_UNVERIFIED)
+            db.execute("INSERT INTO primary_observations VALUES (?, ?)", (str(attempt_id), receipt))
+
+    def pending_primary_confirmation(self) -> tuple[UUID, UUID, bytes] | None:
+        """Read durable evidence only. The backend must already have committed it."""
+        with self._transaction(read_only=True) as db:
+            if db.execute("PRAGMA user_version").fetchone() != (_PRIMARY_COMPLETION_VERSION,):
+                raise JournalConflict("primary confirmation requires an explicitly upgraded journal")
+            rows = db.execute("""SELECT saved.action_id, saved.attempt_id, observation.receipt
+                FROM primary_observations observation JOIN receipts saved USING (attempt_id)
+                LEFT JOIN primary_completions result USING (attempt_id)
+                WHERE result.attempt_id IS NULL AND saved.state='OUTCOME_RECORDED' LIMIT 2""").fetchall()
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise JournalConflict("multiple unresolved primary observations")
+            action, attempt, receipt = rows[0]
+            return _parse_uuid(action), _parse_uuid(attempt), receipt
+
+    def mark_primary_completed(self, action_id: UUID, attempt_id: UUID, completion: bytes) -> bool:
+        with self._transaction() as db:
+            if db.execute("PRAGMA user_version").fetchone() != (_PRIMARY_COMPLETION_VERSION,):
+                raise JournalConflict("primary confirmation requires an explicitly upgraded journal")
+            row = db.execute("SELECT * FROM receipts WHERE action_id=? AND attempt_id=?",
+                             (_wire_uuid(action_id), _wire_uuid(attempt_id))).fetchone()
+            proof = db.execute("""SELECT observation.receipt, result.completion FROM primary_observations observation
+                LEFT JOIN primary_completions result USING (attempt_id) WHERE attempt_id=?""", (str(attempt_id),)).fetchone()
+            if row is None or proof is None:
+                raise JournalConflict("primary completion requires a durable independent observation")
+            entry = self._entry(row)
+            receipt, existing = proof
+            self._check_primary_completion(entry, receipt, completion)
+            if existing is not None:
+                if existing == completion and entry.state is _STATE.REPORTED:
+                    return False
+                raise JournalConflict("conflicting primary completion")
+            if entry.state is not _STATE.OUTCOME_RECORDED:
+                raise JournalConflict("primary observation is not pending confirmation")
+            self._advance(db, entry, _STATE.REPORTED, self._checked_now())
+            db.execute("INSERT INTO primary_completions VALUES (?, ?)", (str(attempt_id), completion))
+        return True
 
     def _has_reversal_claim(self, db) -> bool:
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -494,7 +607,7 @@ class ExecutionJournal:
             raise JournalAuthorizationError("invalid reversal observation identity or size")
         attempt = str(attempt_id)
         with self._transaction() as db:
-            if db.execute("PRAGMA user_version").fetchone() != (_REVERSAL_COMPLETION_VERSION,):
+            if db.execute("PRAGMA user_version").fetchone()[0] < _REVERSAL_COMPLETION_VERSION:
                 raise JournalConflict("reversal observation requires an explicitly upgraded journal")
             row = db.execute("""SELECT claim.digest, claim.envelope, observation.receipt
                 FROM reversal_claims claim LEFT JOIN reversal_observations observation USING (attempt_id)
@@ -523,7 +636,7 @@ class ExecutionJournal:
                                       observer_key_id: str) -> tuple[ReversalBinding, bytes, ReversalObservation] | None:
         """Read one pending signed result without granting execution eligibility."""
         with self._transaction(read_only=True) as db:
-            if db.execute("PRAGMA user_version").fetchone() != (_REVERSAL_COMPLETION_VERSION,):
+            if db.execute("PRAGMA user_version").fetchone()[0] < _REVERSAL_COMPLETION_VERSION:
                 raise JournalConflict("reversal confirmation requires an explicitly upgraded journal")
             rows = db.execute("""SELECT claim.attempt_id, claim.digest, claim.envelope, observation.receipt
                 FROM reversal_claims claim LEFT JOIN reversal_observations observation USING (attempt_id)
@@ -552,7 +665,7 @@ class ExecutionJournal:
         if type(attempt_id) is not UUID:
             raise JournalAuthorizationError("invalid reversal completion identity")
         with self._transaction() as db:
-            if db.execute("PRAGMA user_version").fetchone() != (_REVERSAL_COMPLETION_VERSION,):
+            if db.execute("PRAGMA user_version").fetchone()[0] < _REVERSAL_COMPLETION_VERSION:
                 raise JournalConflict("reversal completion requires an explicitly upgraded journal")
             row = db.execute("""SELECT claim.digest, claim.envelope, observation.receipt, result.completion
                 FROM reversal_claims claim JOIN reversal_observations observation USING (attempt_id)
@@ -572,7 +685,7 @@ class ExecutionJournal:
 
     def reversal_completion_enabled(self) -> bool:
         with self._transaction(read_only=True) as db:
-            return db.execute("PRAGMA user_version").fetchone() == (_REVERSAL_COMPLETION_VERSION,)
+            return db.execute("PRAGMA user_version").fetchone()[0] >= _REVERSAL_COMPLETION_VERSION
 
     def enable_reversal_completion(self) -> None:
         """Explicitly add signed completion history and preserve all prior claims."""
@@ -668,7 +781,7 @@ class ExecutionJournal:
             raise JournalAuthorizationError("original mitigation authorization does not match") from None
         for row in db.execute("SELECT * FROM receipts WHERE action_id != ?", (original_id,)):
             other = self._entry(row)
-            if (other.state in _UNRESOLVED or other.authorization.action_id == binding.reversal_action_id
+            if (self._primary_unresolved(db, other) or other.authorization.action_id == binding.reversal_action_id
                     or other.authorization.attempt_id == binding.reversal_attempt_id):
                 raise JournalConflict("reversal conflicts with other journal work")
 
@@ -795,7 +908,7 @@ class ExecutionJournal:
                 others = db.execute("SELECT * FROM receipts WHERE action_id != ?", (str(authorization.action_id),))
                 for row in others:
                     older = self._entry(row)
-                    if older.state in _UNRESOLVED and older.authorization.action_id != released:
+                    if self._primary_unresolved(db, older) and older.authorization.action_id != released:
                         raise JournalConflict("another execution journal action is unresolved")
             _, at = self._verify_claim(entry, at)
 

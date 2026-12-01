@@ -45,10 +45,15 @@ class NativeIPMitigation:
 class NativeIPLedger:
     """Use a pre-provisioned local directory writable only by the actuator identity."""
 
-    def __init__(self, path: Path, *, device: UUID, journal: UUID, initialize: bool = False):
+    def __init__(self, path: Path, *, device: UUID, journal: UUID, initialize: bool = False,
+                 protected: bool = False):
         try:
+            if type(protected) is not bool:
+                raise ValueError
+            self._protected = protected
             self.path = _journal_path(path)
             self._identity = _wire_uuid(device), _wire_uuid(journal)
+            self._check_permissions(directory_only=True)
             if initialize:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 os.close(fd)
@@ -69,6 +74,21 @@ class NativeIPLedger:
         except (OSError, TypeError, ValueError):
             raise NativeIPLedgerError("native IP claim store is unavailable") from None
 
+    def _check_permissions(self, *, directory_only=False):
+        if not self._protected or os.name != "nt":
+            return
+        from .protected_storage import verify_windows_private_storage
+
+        verify_windows_private_storage(self.path.parent, directory=True)
+        if not directory_only:
+            verify_windows_private_storage(self.path)
+
+    def check_managed_storage(self) -> None:
+        if not self._protected:
+            raise NativeIPLedgerError("managed native IP storage must be explicitly protected")
+        with self._transaction():
+            pass
+
     @contextmanager
     def _transaction(self, *, initializing: bool = False):
         try:
@@ -76,6 +96,7 @@ class NativeIPLedger:
             _sidecars(self.path, initializing=initializing)
             if _check_file(self.path) != self._file:
                 raise ValueError
+            self._check_permissions()
             db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=0.25, isolation_level=None)
             try:
                 db.execute("PRAGMA trusted_schema=OFF")

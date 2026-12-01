@@ -101,15 +101,20 @@ def _create_pipe(address, observer_sid, agent_sid):
 
 @contextmanager
 def _client(action_id, observer_sid):
+    with _local_pipe_client(_address(action_id), observer_sid) as channel:
+        yield channel
+
+
+@contextmanager
+def _local_pipe_client(address, observer_sid, *, flags=0):
     import _winapi
     from multiprocessing.connection import PipeConnection
 
-    address = _address(action_id)
     cutoff = monotonic() + 2
     while True:
         try:
             handle = _winapi.CreateFile(address, _AGENT_ACCESS, 0, 0, _winapi.OPEN_EXISTING,
-                                        _winapi.FILE_FLAG_OVERLAPPED, 0)
+                                        _winapi.FILE_FLAG_OVERLAPPED | flags, 0)
             break
         except OSError as error:
             if error.winerror != _winapi.ERROR_PIPE_BUSY or monotonic() >= cutoff:

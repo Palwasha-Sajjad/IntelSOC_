@@ -142,6 +142,11 @@ acceptance. Leave `INTELSOC_RESPONSE_MANAGED_SCAN_PILOT` unset for heartbeat
 only. Polling remains limited to the configured approved pilot action.
 The managed and existing heartbeat services must not run concurrently.
 
+The Common Response Agent packages have separate execution-disabled service
+entrypoints for Windows SCM and Linux systemd. See
+[Common Response Agent acceptance](../../docs/COMMON_RESPONSE_AGENT_ACCEPTANCE.md)
+for setup, lifecycle checks, and the remaining protected peer requirements.
+
 ## Production clock-health requirements
 
 The isolated launchers also accept `--execution-preflight`. Run it as the

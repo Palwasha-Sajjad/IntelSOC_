@@ -450,6 +450,7 @@ class ResponseRepository:
         self, action: ResponseAction, actor: Actor, actor_id: UUID | None, event: str,
         previous: ExecutionState | None, now: datetime, *, reason: str | None = None,
         policy_revision: int | None = None, attempt_id: UUID | None = None, audit_id: UUID | None = None,
+        primary_completion: str | None = None,
     ) -> None:
         metadata = {}
         if attempt_id is not None:
@@ -458,6 +459,8 @@ class ResponseRepository:
             metadata["reason"] = reason
         if policy_revision is not None:
             metadata["policy_revision"] = policy_revision
+        if primary_completion is not None:
+            metadata["primary_completion"] = primary_completion
         self.cursor.execute(
             """
             INSERT INTO public.response_audit_logs

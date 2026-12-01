@@ -4268,6 +4268,7 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
     from app.response.domain import ActionType, AuthorizationMode, validate_action
     from app.response.execution_persistence import OutcomeCode
     from app.response.ip_block_receipt import sign_ip_block_receipt
+    from app.response.primary_completion import PRIMARY_COMPLETION_HEADER, verify_primary_completion
     from app.response.reversal_exchange import ReversalExchangeService
     from app.response.reversal_protocol import (
         ReversalBinding, _OBSERVATION_DOMAIN, read_reversal_authorization, require_linked_reversal_grant,
@@ -4302,9 +4303,23 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
         parse_signed_acknowledgement(permit, w.trusted_keys)
     evidence = sign_ip_block_receipt(ack, ack.sampled_at, "a"*64, observer).decode("ascii")
     block_report = {"attempt_id": str(identity.attempt_id), "outcome": "postcondition_verified", "ip_block_receipt": evidence}
-    for _ in range(2):
-        outcome = w.client.post(endpoint+"/result", json=block_report, headers=w.headers)
+    block_recovery = block_report | {"ip_block_confirmation_only": True}
+    assert w.client.post(endpoint+"/result", json=block_recovery, headers=w.headers).status_code == 409
+    primary_confirmations = []
+    for submission in (block_report, block_recovery):
+        outcome = w.client.post(endpoint+"/result", json=submission, headers=w.headers)
         assert outcome.status_code == 200 and outcome.json()["state"] == "SUCCEEDED"
+        primary_confirmations.append(outcome.headers[PRIMARY_COMPLETION_HEADER].encode("ascii"))
+    assert primary_confirmations[0] == primary_confirmations[1]
+    from types import SimpleNamespace
+    verify_primary_completion(primary_confirmations[0], w.trusted_keys,
+        authorization=SimpleNamespace(action_id=identity.action_id, attempt_id=identity.attempt_id,
+            credential_id=identity.credential_id, action=SimpleNamespace(device_id=identity.device_id)),
+        authorization_digest=sha256(original_wire).hexdigest(), receipt_digest=sha256(evidence.encode("ascii")).hexdigest())
+    assert w.client.post(endpoint+"/result", json=block_recovery | {"ip_block_receipt": evidence + " "},
+                         headers=w.headers).status_code == 409
+    _, primary_audit = action_events(w.connect, identity.action_id)
+    assert primary_audit.count("execution_ip_block_verified") == primary_audit.count("execution_outcome") == 1
     ownership_signer = w.signing_key
 
     def db_time():

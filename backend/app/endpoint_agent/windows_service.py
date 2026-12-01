@@ -12,6 +12,7 @@ from .windows_vault import _api
 
 
 SERVICE_NAME = "IntelSOC-ResponseHeartbeat"
+COMMON_SERVICE_NAME = "IntelSOC-ResponseAgent"
 MANAGED_SCAN_SERVICE_NAME = "IntelSOC-ResponseManagedPilot"
 DEFENDER_OBSERVER_SERVICE_NAME = "IntelSOC-DefenderPilotObserver"
 SERVICE_ACCOUNT = "intelsoc-response"
@@ -105,10 +106,11 @@ class _HeartbeatService:
 def run_windows_service(make_runtime, *, service_name=SERVICE_NAME, observer_identity=None) -> int:
     """Enter the SCM dispatcher. Console invocations never send a heartbeat."""
     observer = service_name == DEFENDER_OBSERVER_SERVICE_NAME
-    if (sys.platform != "win32" or service_name not in {SERVICE_NAME, MANAGED_SCAN_SERVICE_NAME, DEFENDER_OBSERVER_SERVICE_NAME}
+    if (sys.platform != "win32"
+            or service_name not in {SERVICE_NAME, COMMON_SERVICE_NAME, MANAGED_SCAN_SERVICE_NAME, DEFENDER_OBSERVER_SERVICE_NAME}
             or (not callable(observer_identity) if observer else observer_identity is not None)):
         raise ConfigurationError("Windows heartbeat service requires Windows")
-    stop_hint = 150_000 if service_name != SERVICE_NAME else _STOP_TIMEOUT_MS
+    stop_hint = 150_000 if service_name in {MANAGED_SCAN_SERVICE_NAME, DEFENDER_OBSERVER_SERVICE_NAME} else _STOP_TIMEOUT_MS
 
     advapi = c.WinDLL("advapi32", use_last_error=True)
     main_type = c.WINFUNCTYPE(None, w.DWORD, c.POINTER(w.LPWSTR))

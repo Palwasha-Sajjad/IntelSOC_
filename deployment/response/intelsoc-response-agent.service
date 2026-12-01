@@ -1,0 +1,30 @@
+[Unit]
+Description=IntelSOC Common Response Agent (execution disabled)
+Wants=network-online.target
+After=network-online.target
+Conflicts=intelsoc-response-heartbeat.service intelsoc-linux-scan-pilot.service
+StartLimitIntervalSec=120s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=intelsoc-response
+Group=intelsoc-response
+WorkingDirectory=/opt/intelsoc-response/common-agent
+EnvironmentFile=/etc/intelsoc-response/heartbeat.conf
+EnvironmentFile=/etc/intelsoc-response/managed-journal.conf
+ExecStart=/opt/intelsoc-response/venv/bin/python -I -B /opt/intelsoc-response/common-agent/launch.py --managed-heartbeat
+Restart=on-failure
+RestartSec=10s
+KillSignal=SIGTERM
+TimeoutStopSec=35s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

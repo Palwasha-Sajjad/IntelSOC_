@@ -115,9 +115,11 @@ def test_protected_claims_for_expiry_and_reversal_are_mutually_exclusive(reversa
     assert not ledger.consume(scope.reversal_attempt_id)
 
 
-@pytest.mark.parametrize("mode", ["enabled", "delayed_window", "disabled", "no_readiness", "lost_result"])
+@pytest.mark.parametrize("mode", ["enabled", "delayed_window", "disabled", "no_readiness", "lost_result",
+                                  "uncommitted", "separate_schedules"])
 def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypatch, mode):
     from asyncio import Event, run
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from app.endpoint_agent.client import AgentClient
@@ -129,6 +131,7 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
     from app.response.action_protocol import _canonical_json
     from app.response.defender_timing import IP_BLOCK_ACK_HEADER
     from app.response.domain import ActionType, AuthorizationMode, validate_action
+    from app.response.primary_completion import PRIMARY_COMPLETION_HEADER, sign_primary_completion
     from test_response_execution import ephemeral_dispatch_key
 
     saved = persisted
@@ -159,7 +162,23 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
     wait = AsyncMock(side_effect=advance)
     monkeypatch.setattr("app.endpoint_agent.ip_block_runtime.sleep", wait)
     journal = saved.reopen(timing=timing.bounds)
+    journal.enable_primary_completion()
     seen = []
+    stop = Event()
+    executions = []
+    ticks = [0.0]
+
+    async def stop_after_step(waiter, *, timeout):
+        if mode == "separate_schedules" and not ticks[0]:
+            ticks[0] += saved.config.poll_interval + 1
+            waiter.close()
+            raise TimeoutError
+        stop.set()
+        await waiter
+
+    monkeypatch.setattr("app.endpoint_agent.ip_block_runtime.wait_for", stop_after_step)
+    if mode == "separate_schedules":
+        monkeypatch.setattr("app.endpoint_agent.ip_block_runtime.get_running_loop", lambda: SimpleNamespace(time=lambda: ticks[0]))
 
     class Transport:
         async def post(self, path, body, *, bearer, response_limit):
@@ -167,7 +186,7 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
             seen.append(path.rsplit("/", 1)[-1])
             media = (("Content-Type", "application/json"),)
             if path == POLL:
-                return AgentReply(200, media, wire)
+                return AgentReply(200, media, wire) if not executions else AgentReply(204, (), b"")
             payload = json.loads(body)
             assert payload["attempt_id"] == str(primary.attempt_id)
             if path.endswith("/ack"):
@@ -177,13 +196,22 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
                     "attempt_id": str(primary.attempt_id), "state": "EXECUTING",
                 }))
             assert "ip_block_receipt" in payload
-            return AgentReply(503 if mode == "lost_result" else 200, media, _canonical_json({
+            assert journal.get(primary.action_id).state is JournalState.OUTCOME_RECORDED
+            recovering = payload.get("ip_block_confirmation_only", False)
+            if mode in {"lost_result", "uncommitted"} and not recovering:
+                return AgentReply(503, media, b"{}")
+            if mode == "uncommitted" and recovering:
+                return AgentReply(409, media, b"{}")
+            completion = sign_primary_completion(ack, ack.authorization_digest,
+                sha256(payload["ip_block_receipt"].encode("ascii")).hexdigest(), saved.signing.key)
+            return AgentReply(200, (*media, (PRIMARY_COMPLETION_HEADER, completion.decode("ascii"))), _canonical_json({
                 "attempt_id": str(primary.attempt_id), "state": "SUCCEEDED", "outcome_verified": True,
             }))
 
     async def execute(claim, instruction, proof):
         assert (claim.action_id, instruction, proof) == (primary.action_id, wire, permit)
         assert journal.get(primary.action_id).state is JournalState.EXECUTING
+        executions.append(claim.action_id)
 
     async def observe(instruction, proof):
         rows = _wire(_windows_rules(pair))
@@ -201,19 +229,82 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
     runtime = ManagedIPRuntime(client, heartbeat, journal, credential, timing,
         enabled=mode != "disabled", preflight=AsyncMock(return_value=mode != "no_readiness"),
         begin=AsyncMock(return_value=nonce), execute=execute, observe=observe)
-    run(runtime.run(Event()))
-    heartbeat.run.assert_awaited_once()
+    run(runtime.run(stop))
     if mode in {"disabled", "no_readiness"}:
         assert not seen and journal.get(primary.action_id) is None
-        client._heartbeat_report.assert_not_awaited()
+        assert client._heartbeat_report.await_count == (mode == "no_readiness")
+        return
+    if mode == "separate_schedules":
+        assert seen == ["poll", "ack", "result", "poll"]
+        assert client._heartbeat_report.await_count == 2  # One advertisement and shutdown withdrawal.
+        assert executions == [primary.action_id]
         return
     assert seen == ["poll", "ack", "result"]
     assert wait.await_count == (1 if mode == "delayed_window" else 0)
     assert [entry.kwargs["capabilities"] for entry in client._heartbeat_report.await_args_list] == [("block_ip",), ()]
-    status = JournalState.OUTCOME_RECORDED if mode == "lost_result" else JournalState.REPORTED
+    uncertain = mode in {"lost_result", "uncommitted"}
+    status = JournalState.OUTCOME_RECORDED if uncertain else JournalState.REPORTED
     assert journal.get(primary.action_id).state is status
-    run(runtime.run(Event()))
-    assert seen == ["poll", "ack", "result"]
+    assert journal.has_unresolved_work() is uncertain
+    stop.clear()
+    run(runtime.run(stop))
+    assert seen == ["poll", "ack", "result", "result" if uncertain else "poll"]
+    assert executions == [primary.action_id]
+    assert journal.get(primary.action_id).state is (JournalState.OUTCOME_RECORDED if mode == "uncommitted" else JournalState.REPORTED)
+    assert journal.has_unresolved_work() is (mode == "uncommitted")
+
+
+def test_primary_completion_preserves_other_unknown_and_rejects_mismatches(persisted):
+    from types import SimpleNamespace
+
+    from app.endpoint_agent.journal import JournalAuthorizationError, JournalConflict, JournalState
+    from app.response.domain import ActionType, AuthorizationMode, validate_action
+    from app.response.primary_completion import sign_primary_completion
+
+    saved = persisted
+    spec = validate_action(saved.config.device_id, ActionType.BLOCK_IP, AuthorizationMode.MANUAL,
+                           {"ip": "10.8.0.21"}, duration_seconds=60)
+    wire = saved.wire(candidate=replace(saved.signing.action, action_type=spec.action_type,
+        parameters=spec.parameters.model_dump(), target_key=spec.target_key, mitigation_duration_seconds=60))
+    journal = saved.journal
+    journal.enable_primary_completion()
+    journal.enable_primary_completion()
+    assert journal.reversal_completion_enabled()
+    assert journal.receive(wire)
+    action, attempt = saved.ids
+    assert journal.begin_acknowledgement(action, attempt)
+    assert journal.confirm_acknowledgement(action, attempt)
+    assert journal.claim_execution(action, attempt)
+    receipt = b"synthetic independent evidence"
+    journal.record_primary_observation(action, attempt, receipt)
+    assert journal.pending_primary_confirmation() == (action, attempt, receipt)
+    scope = SimpleNamespace(action_id=action, attempt_id=attempt, device_id=saved.config.device_id,
+                            credential_id=saved.credentials.current.identifier)
+    authorization_digest, receipt_digest = sha256(wire).hexdigest(), sha256(receipt).hexdigest()
+    with pytest.raises(JournalAuthorizationError):
+        journal.mark_primary_completed(action, attempt,
+            sign_primary_completion(scope, authorization_digest, "0" * 64, saved.signing.key))
+    with pytest.raises(JournalAuthorizationError):
+        journal.mark_primary_completed(action, attempt, b"forged")
+    assert journal.has_unresolved_work()
+    completion = sign_primary_completion(scope, authorization_digest, receipt_digest, saved.signing.key)
+    reopened = saved.reopen()
+    assert reopened.mark_primary_completed(action, attempt, completion)
+    assert not reopened.mark_primary_completed(action, attempt, completion)
+    assert reopened.pending_primary_confirmation() is None
+    assert not reopened.has_unresolved_work()
+
+    other = uuid4()
+    assert reopened.receive(saved.wire(candidate=replace(saved.signing.action, action_id=other), attempt_id=uuid4()))
+    interrupted = reopened.get(other).authorization.attempt_id
+    assert reopened.begin_acknowledgement(other, interrupted)
+    assert reopened.recover() == 1
+    assert reopened.get(other).state is JournalState.RECOVERY_REQUIRED
+    assert reopened.has_unresolved_work()
+    with pytest.raises(JournalConflict):
+        reopened.mark_primary_completed(other, interrupted, completion)
+    assert reopened.get(action).state is JournalState.REPORTED
+    assert reopened.get(other).state is JournalState.RECOVERY_REQUIRED
 
 
 @pytest.mark.parametrize("platform", ["linux", "windows"])

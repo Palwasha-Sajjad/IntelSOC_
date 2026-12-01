@@ -15,10 +15,11 @@ import httpx
 import pytest
 
 from app.endpoint_agent import __main__ as cli, windows_service as win
-from app.endpoint_agent.config import ConfigurationError
+from app.endpoint_agent.config import AgentConfig, ConfigurationError
 from app.endpoint_agent.storage import BoundCredentialStore
 from app.endpoint_agent.transport import HEARTBEAT
 from test_endpoint_agent import Stream, credential, intercept_http, profile, signing, tls
+from test_endpoint_journal import persisted
 from test_endpoint_provisioning import Records, cli_setup
 from test_response_service import setup
 
@@ -47,6 +48,37 @@ def test_windows_service_mode_rejects_non_windows_before_provisioning(monkeypatc
     monkeypatch.setattr(cli, "_configuration", validate)
     assert cli.main(["--windows-service"]) == 2
     validate.assert_not_called()
+
+
+def test_managed_windows_service_uses_separate_scm_entrypoint(monkeypatch):
+    run_service = Mock(return_value=0)
+    monkeypatch.setattr(win, "run_windows_service", run_service)
+    assert cli.main(["--managed-windows-service"]) == 0
+    run_service.assert_called_once_with(cli._managed_heartbeat_runtime, service_name=win.COMMON_SERVICE_NAME)
+
+
+def test_managed_heartbeat_reuses_credentials_and_inspects_unknown_read_only(persisted, monkeypatch, caplog):
+    from app.endpoint_agent.journal import JournalState
+
+    saved = persisted
+    saved.establish(JournalState.EXECUTING)
+    assert saved.journal.recover() == 1
+    before = saved.path.read_bytes()
+    def config(values):
+        assert values["INTELSOC_RESPONSE_TIMING_HEALTH"] == "1"
+        return AgentConfig(**(saved.profile | {"timing_health": True}))
+
+    monkeypatch.setattr(cli, "_configuration", config)
+    monkeypatch.setattr(cli, "_load_credential", lambda _: (saved.credentials, saved.credentials.current))
+    monkeypatch.setattr(cli, "HttpsTransport", Mock(return_value=object()))
+    monkeypatch.setenv("INTELSOC_RESPONSE_JOURNAL_PATH", str(saved.path))
+    monkeypatch.setenv("INTELSOC_RESPONSE_JOURNAL_INSTANCE", str(saved.journal.instance_id))
+    with caplog.at_level("INFO"):
+        runtime = cli._managed_heartbeat_runtime()
+    assert runtime._credential == saved.credentials.current
+    assert runtime._timing is not None
+    assert "journal_status=reconciliation_required" in caplog.text
+    assert before == saved.path.read_bytes()
 
 
 @pytest.mark.parametrize("account,admin,ok", [

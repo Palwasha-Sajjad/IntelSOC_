@@ -114,6 +114,52 @@ class ManagedReversalRuntime:
             raise ProtocolError("authenticated reversal timing is ambiguous")
         return bounds.latest
 
+    async def process_once(self, stop, *, confirmation_only=False) -> bool:
+        """Run one shared scheduler step without emitting another heartbeat."""
+        if not self._enabled or stop.is_set():
+            return False
+        pending = self._journal.pending_reversal_confirmation(observer_trust=self._observer_trust,
+                                                               observer_key_id=self._observer_key_id)
+        if pending is not None:
+            grant, receipt, observed = pending
+            completion = await self._client.report_reversal(self._credential, grant, receipt, observed,
+                                                           confirmation_only=True)
+            self._journal.mark_reversal_completed(grant.reversal_attempt_id, completion)
+            return True
+        if confirmation_only:
+            return False
+        if self._timing.bounds() is None:
+            raise ProtocolError("authenticated reversal timing is unavailable")
+        delivery = await self._client.poll_reversal(self._credential, self._journal.instance_id)
+        if delivery is None:
+            return False
+        offer, wire = delivery
+        await self._wait_window(offer)
+        ownership_wire = await self._inspect_ownership(offer)
+        checked_at = verify_reversal_ownership(ownership_wire, self._observer_trust, binding=offer,
+                                               observer_key_id=self._observer_key_id)
+        latest = await self._wait_window(offer)
+        if not max(offer.issued_at, latest - timedelta(seconds=30)) <= checked_at <= latest:
+            raise ProtocolError("independently observed ownership is stale")
+        self._journal.check_reversal_offer(wire, offer, observed_effect_digest=offer.owned_effect_digest)
+        if stop.is_set():
+            return True
+        grant, authorization = await self._client.acknowledge_reversal(self._credential, offer, wire)
+        await self._wait_window(grant)
+        if stop.is_set():
+            return True
+        claim = self._journal.claim_reversal(authorization, grant, observed_effect_digest=offer.owned_effect_digest)
+        if claim is None:
+            raise ProtocolError("reversal claim already exists")
+        await self._execute(claim, grant, authorization)
+        receipt = await self._observe_outcome(grant, authorization)
+        await self._wait_window(grant)
+        observed = self._journal.record_reversal_observation(grant.reversal_attempt_id, receipt,
+            observer_trust=self._observer_trust, observer_key_id=self._observer_key_id)
+        completion = await self._client.report_reversal(self._credential, grant, receipt, observed)
+        self._journal.mark_reversal_completed(grant.reversal_attempt_id, completion)
+        return True
+
     async def run(self, stop):
         if self._enabled and not self._journal.reversal_completion_enabled():
             log.warning("Managed reversal paused stage=journal_readiness reason=upgrade_required")
@@ -122,56 +168,12 @@ class ManagedReversalRuntime:
         while self._enabled and not stop.is_set():
             stage = "pending_confirmation"
             try:
-                pending = self._journal.pending_reversal_confirmation(observer_trust=self._observer_trust,
-                                                                       observer_key_id=self._observer_key_id)
-                if pending is not None:
-                    grant, receipt, observed = pending
-                    completion = await self._client.report_reversal(self._credential, grant, receipt, observed,
-                                                                   confirmation_only=True)
-                    self._journal.mark_reversal_completed(grant.reversal_attempt_id, completion)
+                if await self.process_once(stop, confirmation_only=True):
                     break
                 stage = "timing_heartbeat"
                 await self._heartbeat._client.heartbeat(self._credential, timing=self._timing)
-                if self._timing.bounds() is None:
-                    raise ProtocolError("authenticated reversal timing is unavailable")
-                if stop.is_set():
-                    return
-                stage = "delivery"
-                delivery = await self._client.poll_reversal(self._credential, self._journal.instance_id)
-                if delivery is not None:
-                    offer, wire = delivery
-                    await self._wait_window(offer)
-                    stage = "ownership"
-                    ownership_wire = await self._inspect_ownership(offer)
-                    checked_at = verify_reversal_ownership(ownership_wire, self._observer_trust, binding=offer,
-                                                           observer_key_id=self._observer_key_id)
-                    latest = await self._wait_window(offer)
-                    if not max(offer.issued_at, latest - timedelta(seconds=30)) <= checked_at <= latest:
-                        raise ProtocolError("independently observed ownership is stale")
-                    self._journal.check_reversal_offer(wire, offer, observed_effect_digest=offer.owned_effect_digest)
-                    if stop.is_set():
-                        return
-                    stage = "acknowledgement"
-                    grant, authorization = await self._client.acknowledge_reversal(self._credential, offer, wire)
-                    await self._wait_window(grant)
-                    if stop.is_set():
-                        return
-                    stage = "journal_claim"
-                    claim = self._journal.claim_reversal(authorization, grant,
-                                                         observed_effect_digest=offer.owned_effect_digest)
-                    if claim is None:
-                        raise ProtocolError("reversal claim already exists")
-                    stage = "native_reversal"
-                    await self._execute(claim, grant, authorization)
-                    stage = "independent_outcome"
-                    receipt = await self._observe_outcome(grant, authorization)
-                    await self._wait_window(grant)
-                    observed = self._journal.record_reversal_observation(grant.reversal_attempt_id, receipt,
-                        observer_trust=self._observer_trust, observer_key_id=self._observer_key_id)
-                    stage = "backend_result"
-                    completion = await self._client.report_reversal(self._credential, grant, receipt, observed)
-                    stage = "journal_completion"
-                    self._journal.mark_reversal_completed(grant.reversal_attempt_id, completion)
+                stage = "reversal"
+                if await self.process_once(stop):
                     break
             except NativeIPChangeError as error:
                 log.warning("Managed reversal paused stage=%s reason=%s exit_code=%s",

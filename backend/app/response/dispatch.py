@@ -14,6 +14,7 @@ from app.response.domain import ActionType, Actor, AuthorizationMode, ExecutionS
 from app.response.execution import ResponseExecutionService, _require_agent, _require_identity
 from app.response.execution_persistence import AttemptIdentity, AttemptState, OutcomeCode, PollCursor
 from app.response.ip_block_receipt import verify_ip_block_receipt
+from app.response.primary_completion import sign_primary_completion
 from app.response.signed_actions import MAX_LIFETIME, _DispatchAuthorization, _active_dispatch, _sign_action
 from app.response.service import ResponseConflict, ResponseForbidden, ResponseNotFound, ResponseStorageError
 
@@ -85,31 +86,35 @@ class ResponseDispatchService(ResponseExecutionService):
                                           identity=identity)
         return attempt, proof
 
-    def finalize_ip_block(self, identity: AttemptIdentity, principal: AgentPrincipal, receipt: bytes):
+    def finalize_ip_block(self, identity: AttemptIdentity, principal: AgentPrincipal, receipt: bytes, *,
+                          confirmation_only: bool = False):
         _require_identity(identity)
         _require_agent(identity, principal)
         observer = self._ip_block_observers.get(identity.device_id)
         if not self.ip_block_start_enabled or observer is None:
             raise ResponseForbidden("independent IP block observer is unavailable")
-        self._require_signing_key()
         trust, observer_key = observer
-        if observer_key == self._signing_key.key_id:
-            raise ResponseForbidden("independent IP block observer is unavailable")
         with self._transaction() as (_, repo):
             action, attempt = self._lock_attempt(repo, identity)
             self._bound_device(repo, identity)
-            now = repo.now()
             if action.action_type is not ActionType.BLOCK_IP or action.authorization_mode is AuthorizationMode.AUTOMATIC:
                 raise ResponseForbidden("IP block outcome is outside the permitted scope")
             receipt_digest = sha256(receipt).hexdigest()
             if attempt.state is AttemptState.SUCCEEDED:
-                exact = repo.cursor.execute("""SELECT 1 FROM public.response_audit_logs
+                exact = repo.cursor.execute("""SELECT metadata->>'primary_completion' AS completion
+                    FROM public.response_audit_logs
                     WHERE action_id=%s AND metadata->>'attempt_id'=%s
                     AND event_type='execution_ip_block_verified' AND metadata->>'reason'=%s""",
                     (identity.action_id, str(identity.attempt_id), receipt_digest)).fetchone()
-                if exact is not None:
-                    return attempt
+                if exact is not None and exact["completion"] is not None:
+                    return attempt, exact["completion"].encode("ascii")
                 raise ResponseConflict("IP block already has independent evidence")
+            if confirmation_only:
+                raise ResponseConflict("no committed IP block confirmation")
+            self._require_signing_key()
+            if observer_key == self._signing_key.key_id:
+                raise ResponseForbidden("independent IP block observer is unavailable")
+            now = repo.now()
             self._require_live(attempt, now)
             if attempt.state is not AttemptState.EXECUTING:
                 raise ResponseConflict("IP block attempt has not started")
@@ -119,10 +124,12 @@ class ResponseDispatchService(ResponseExecutionService):
                 raise ResponseForbidden("independent IP block receipt rejected") from None
             finished = self._transition(repo, action, attempt, ExecutionState.SUCCEEDED, Actor.AGENT_GATEWAY,
                 "execution_outcome", now, verified=True, completed_at=now, outcome_code=OutcomeCode.POSTCONDITION_VERIFIED)
+            completion = sign_primary_completion(identity, attempt.authorization_digest, receipt_digest, self._signing_key)
             repo.append_audit(replace(action, execution_state=ExecutionState.SUCCEEDED), Actor.AGENT_GATEWAY, None,
                               "execution_ip_block_verified", ExecutionState.SUCCEEDED, now,
-                              attempt_id=identity.attempt_id, reason=receipt_digest)
-            return finished
+                              attempt_id=identity.attempt_id, reason=receipt_digest,
+                              primary_completion=completion.decode("ascii"))
+        return finished, completion
 
     def dispatch(self, identity: AttemptIdentity) -> bytes:
         """Return the exact v1 wire bytes only after their issuance commits."""

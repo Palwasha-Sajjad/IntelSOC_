@@ -29,6 +29,7 @@ from app.response.defender_timing import IP_BLOCK_ACK_HEADER, TIMED_ACK_HEADER
 from app.response.execution import ResponseExecutionService
 from app.response.execution_persistence import AttemptState, OutcomeCode
 from app.response.ip_block_receipt import MAX_IP_BLOCK_RECEIPT
+from app.response.primary_completion import PRIMARY_COMPLETION_HEADER
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
 from app.response.service import ResponseConflict, ResponseForbidden
 from app.services.auth_rate_limit_service import (
@@ -304,6 +305,7 @@ class OutcomeRequest(AcknowledgeRequest):
     reversal_confirmation_only: StrictBool = False
     ip_block_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_IP_BLOCK_RECEIPT,
                                                       pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
+    ip_block_confirmation_only: StrictBool = False
 
 
 class AttemptAccepted(BaseModel):
@@ -463,6 +465,8 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
 def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: Response,
                    agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if body.ip_block_confirmation_only and body.ip_block_receipt is None:
+        raise _error(422, "invalid_request", "Missing IP block receipt")
     if body.ip_block_receipt is not None:
         from app.response.dispatch import ResponseDispatchService
 
@@ -472,7 +476,9 @@ def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: R
         if type(service) is not ResponseDispatchService or not service.ip_block_start_enabled:
             raise _error(403, "response_forbidden", "Independent IP block evidence unavailable")
         identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
-        attempt = _invoke(service.finalize_ip_block, identity, agent, body.ip_block_receipt.encode("ascii"))
+        attempt, completion = _invoke(service.finalize_ip_block, identity, agent, body.ip_block_receipt.encode("ascii"),
+                                      confirmation_only=body.ip_block_confirmation_only)
+        response.headers[PRIMARY_COMPLETION_HEADER] = completion.decode("ascii")
         return OutcomeAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state, outcome_verified=True)
     if body.reversal_confirmation_only and body.reversal_receipt is None:
         raise _error(422, "invalid_request", "Missing reversal receipt")

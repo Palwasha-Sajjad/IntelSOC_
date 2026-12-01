@@ -1,0 +1,162 @@
+# Common Response Agent acceptance
+
+The Windows and Linux archives contain endpoint source, isolated launchers and
+service configuration. Reuse the approved Python interpreter, hash-verified
+dependencies, trust pins and existing account-bound credentials. The new
+service entrypoints inspect the existing journal read-only and send
+authenticated timing heartbeats with empty capabilities. They do not poll,
+start peers, upgrade the journal or invoke native actions.
+
+Run these procedures on an authorized disposable host with the pilot agent
+services already stopped. Keep telemetry running. Both packages are overlays
+and leave the previous release in place.
+
+## Windows
+
+Use elevated PowerShell on the disposable Windows host. Compare the archive
+hash against the independently delivered SHA-256 manifest before extraction.
+Stage the release at `C:\Program Files\IntelSOC-Common-Response-Agent` in an
+administrator-controlled directory. Supply the existing verified Windows
+`dependencies` directory inside that release using the heartbeat packaging
+procedure. Keep the existing journal and vault entry.
+
+Prepare the existing protected service environment values, including
+`INTELSOC_RESPONSE_JOURNAL_PATH` and `INTELSOC_RESPONSE_JOURNAL_INSTANCE`
+for the journal selected for this acceptance. The block below reads the
+existing heartbeat service's MultiString. If the old service does not contain
+the journal variables, prepare the complete MultiString separately in an
+administrator-controlled PowerShell session as `$commonEnvironmentOverride`
+using the known path and instance ID. Never put vault credentials in SCM
+environment variables.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$release = 'C:\Program Files\IntelSOC-Common-Response-Agent'
+$python = 'C:\Program Files\Python312\python.exe'
+$name = 'IntelSOC-ResponseAgent'
+foreach ($pilot in @('IntelSOC-ResponseHeartbeat','IntelSOC-ResponseManagedPilot','IntelSOC-DefenderPilotObserver')) {
+    $existing = Get-Service -Name $pilot -ErrorAction SilentlyContinue
+    if ($existing -and $existing.Status -ne 'Stopped') { throw "Stop $pilot separately before acceptance" }
+}
+if ((Get-Service -Name $name -ErrorAction SilentlyContinue) -or -not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw 'Use an unused Common Response Agent service name and the verified base Python interpreter'
+}
+foreach ($line in Get-Content -LiteralPath (Join-Path $release 'SHA256SUMS')) {
+    if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Invalid manifest entry' }
+    $expected, $relative = $Matches[1], $Matches[2]
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release $relative)).Hash -ne $expected) {
+        throw "Digest mismatch for $relative"
+    }
+}
+$source = 'HKLM:\SYSTEM\CurrentControlSet\Services\IntelSOC-ResponseHeartbeat'
+$commonEnvironment = if (Test-Path Variable:commonEnvironmentOverride) {
+    $commonEnvironmentOverride
+} else {
+    (Get-ItemProperty -LiteralPath $source -Name Environment).Environment
+}
+$required = @('URL','DEVICE_ID','CA_FILE','TRUSTED_KEYS_FILE','TRUSTED_KEYS_SHA256',
+              'TRUSTED_KEY_FINGERPRINTS','JOURNAL_PATH','JOURNAL_INSTANCE')
+$seen = @{}
+foreach ($entry in $commonEnvironment) {
+    if ($entry -notmatch '^INTELSOC_RESPONSE_([A-Z_]+)=(.+)$') { throw 'Invalid service environment entry' }
+    if ($seen.ContainsKey($Matches[1])) { throw 'Duplicate service environment entry' }
+    $seen[$Matches[1]] = $true
+}
+foreach ($key in $required) {
+    if (-not $seen.ContainsKey($key)) { throw "Missing service setting $key" }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $release 'dependencies') -PathType Container)) {
+    throw 'Install the verified endpoint dependencies before service registration'
+}
+$account = "$env:COMPUTERNAME\intelsoc-response"
+$serviceCredential = Get-Credential -UserName $account -Message 'Supply the existing dedicated SCM account'
+if (-not $serviceCredential -or $serviceCredential.UserName -ine $account) { throw 'Unexpected service identity' }
+$launcher = Join-Path $release 'launch-windows.py'
+$image = '"{0}" -I -S -B "{1}" --managed-windows-service' -f $python, $launcher
+New-Service -Name $name -BinaryPathName $image -Credential $serviceCredential -StartupType Manual | Out-Null
+New-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -PropertyType MultiString -Value ([string[]]$commonEnvironment) | Out-Null
+sc.exe failure $name reset= 120 actions= 'restart/10000/restart/10000/none/0'
+if ($LASTEXITCODE -ne 0) { throw 'SCM recovery configuration failed' }
+sc.exe failureflag $name 1
+if ($LASTEXITCODE -ne 0) { throw 'SCM failure flag configuration failed' }
+Set-Service -Name $name -StartupType Automatic
+Start-Service -Name $name
+Get-CimInstance Win32_Service -Filter "Name='$name'" | Select-Object Name, StartName, StartMode, State
+Stop-Service -Name $name
+Get-Service -Name $name
+Start-Service -Name $name
+Restart-Service -Name $name
+Get-Service -Name $name
+```
+
+## Linux
+
+Use the existing dedicated account and the verified interpreter environment
+under `/opt/intelsoc-response/venv`. Retain
+`/etc/intelsoc-response/heartbeat.conf` with administrator-only write access.
+Provision the root-owned `/etc/intelsoc-response/managed-journal.conf` with
+the existing journal's `INTELSOC_RESPONSE_JOURNAL_PATH` and
+`INTELSOC_RESPONSE_JOURNAL_INSTANCE`. Extract the hash-verified archive to
+`$HOME/Downloads/intelsoc-response-linux-disabled` and run:
+
+```bash
+set -eu
+cd "$HOME/Downloads/intelsoc-response-linux-disabled"
+sha256sum --check SHA256SUMS
+for pilot in intelsoc-response-heartbeat.service intelsoc-linux-scan-pilot.service intelsoc-linux-scan-observer.service; do
+    if systemctl is-active --quiet "$pilot"; then
+        printf 'Stop %s separately before acceptance\n' "$pilot" >&2
+        exit 1
+    fi
+done
+test ! -e /opt/intelsoc-response/common-agent
+test ! -e /etc/systemd/system/intelsoc-response-agent.service
+sudo test -f /etc/intelsoc-response/managed-journal.conf
+sudo install -d -o root -g root -m 0755 /opt/intelsoc-response/common-agent
+sudo cp -R --no-preserve=ownership app launch.py /opt/intelsoc-response/common-agent/
+sudo chown -R root:root /opt/intelsoc-response/common-agent
+sudo chmod -R go-w /opt/intelsoc-response/common-agent
+sudo install -o root -g root -m 0644 intelsoc-response-agent.service /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/intelsoc-response-agent.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now intelsoc-response-agent.service
+systemctl show intelsoc-response-agent.service -p User -p UnitFileState -p ActiveState -p MainPID
+sudo systemctl stop intelsoc-response-agent.service
+systemctl show intelsoc-response-agent.service -p ActiveState -p MainPID
+sudo systemctl start intelsoc-response-agent.service
+sudo systemctl restart intelsoc-response-agent.service
+systemctl show intelsoc-response-agent.service -p User -p ActiveState -p MainPID
+```
+
+On both hosts, verify the original active credential ID, two advancing
+authenticated heartbeats with empty capabilities, no new execution attempts
+and the same journal instance and history before and after the lifecycle
+checks. Observe stop across at least two heartbeat intervals. On a separately
+authorized reboot, confirm automatic startup with the same identity. Check
+that the telemetry service and existing historical records remain intact.
+
+## Protected execution gate
+
+The scheduler and signed completion path can be composed with the existing
+primary and reversal providers. Managed IP peers use Linux kernel UID checks
+or Windows SID-restricted named pipes with a server-owner and a client-token
+check. Keep separate actuator and observer state, separate from the enrolled
+agent. The native ledger requires a private directory and private file.
+Managed Windows directories must have protected DACLs with access limited to
+the owning service SID and trusted local administrators. Unix state
+directories must use the service UID and mode 0700, with state files at 0600.
+
+The archives intentionally have no enabled actuator or observer service
+entrypoint. Privileged acceptance still needs administrator-managed peer
+provisioning, independent timing refresh for restart-safe expiry, and a
+controlled packet-evidence provider. Verify on each OS that the agent's
+effective service token cannot read observer keys or alter the actuator
+ledger. Use the platforms' effective token checks as well as file and
+directory ACL inspection. A stub readiness callback cannot establish any
+of these conditions.
+
+Version 5 journals use an explicit additive upgrade for signed primary
+completion. A reported result without a signed confirmation stays unresolved.
+Managed recovery only retrieves a confirmation for the exact already-committed
+receipt. Keep the original Windows Defender attempt unresolved. The managed
+primary path does not close legacy scan records.

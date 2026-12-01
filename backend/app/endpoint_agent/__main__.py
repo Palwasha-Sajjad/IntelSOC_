@@ -66,6 +66,25 @@ def _windows_heartbeat_runtime() -> AgentRuntime:
     return _heartbeat_runtime(client, credential)
 
 
+def _managed_heartbeat_runtime() -> AgentRuntime:
+    """Validate the enrolled identity and inspect the existing journal without upgrading it."""
+    from app.response.action_protocol import _parse_uuid
+    from .journal import ExecutionJournal
+
+    config = _configuration(dict(os.environ) | {"INTELSOC_RESPONSE_TIMING_HEALTH": "1"})
+    store, credential = _load_credential(config)
+    runtime = _heartbeat_runtime(AgentClient(config, HttpsTransport(config)), credential)
+    try:
+        path = os.environ["INTELSOC_RESPONSE_JOURNAL_PATH"]
+        instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
+    except (KeyError, ValueError):
+        raise ConfigurationError("invalid managed journal configuration") from None
+    journal = ExecutionJournal.reopen(path, config, store, expected_instance_id=instance, inspect_only=True)
+    status = ("reconciliation_required" if journal.has_unresolved_work() else "checks_passed")
+    logging.getLogger(__name__).info("Managed response execution disabled journal_status=%s", status)
+    return runtime
+
+
 def _read_enrollment_token() -> str:
     try:
         with warnings.catch_warnings():
@@ -81,6 +100,8 @@ def main(args=None) -> int:
     modes.add_argument("--heartbeat", action="store_true", help="send provisioned heartbeats")
     modes.add_argument("--enroll", action="store_true", help="perform one enrollment using hidden input")
     modes.add_argument("--windows-service", action="store_true", help="run heartbeat under Windows Service Control Manager")
+    modes.add_argument("--managed-windows-service", action="store_true", help="run the managed service with execution disabled")
+    modes.add_argument("--managed-heartbeat", action="store_true", help="run the managed Linux service with execution disabled")
     modes.add_argument("--execution-preflight", action="store_true", help="check enrolled identity, journal and authenticated timing")
     selected = parser.parse_args(args)
     logging.basicConfig(level=logging.INFO)
@@ -91,6 +112,19 @@ def main(args=None) -> int:
             from .windows_service import run_windows_service
 
             return run_windows_service(_windows_heartbeat_runtime)
+        if selected.managed_windows_service:
+            from .windows_service import COMMON_SERVICE_NAME, run_windows_service
+
+            return run_windows_service(_managed_heartbeat_runtime, service_name=COMMON_SERVICE_NAME)
+        if selected.managed_heartbeat:
+            if detect_platform() != "linux":
+                raise ConfigurationError("managed heartbeat requires Linux")
+            import pwd
+
+            if os.geteuid() == 0 or pwd.getpwuid(os.geteuid()).pw_name != "intelsoc-response":
+                raise ConfigurationError("managed heartbeat requires the dedicated Linux account")
+            asyncio.run(_run(_managed_heartbeat_runtime()))
+            return 0
         config = _configuration(os.environ)
         client = AgentClient(config, HttpsTransport(config))
         if not (selected.heartbeat or selected.enroll or selected.execution_preflight):
