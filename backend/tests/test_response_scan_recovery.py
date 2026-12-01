@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -14,9 +15,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.endpoint_agent.journal import JournalConflict, JournalState
 from app.response.action_protocol import TrustedActionKeys, _canonical_json, _encode_base64url, _wire_time
 from app.response.domain import ActionType, Actor, AuthorizationMode, ExecutionState
-from app.response.execution_persistence import AttemptState, OutcomeCode
-from app.response.scan_recovery import ScanRecoveryService, ScanReleaseScope, VerifiedQuiescence, admitted_predecessor, verify_scan_release
-from app.response.scan_recovery_protocol import QUIESCENCE_DOMAIN, verify_quiescence
+from app.response.execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
+from app.response.scan_recovery import (
+    ScanRecoveryService, ScanReleaseScope, VerifiedQuiescence, admitted_predecessor, admitted_reconciled_predecessor,
+    verify_scan_release,
+)
+from app.response.scan_recovery_protocol import (
+    QUIESCENCE_DOMAIN, ScanChainReconciliation, sign_scan_reconciliation, verify_quiescence, verify_scan_reconciliation,
+)
 from app.response.service import ResponseConflict, ResponseForbidden
 from test_response_service import NOW, setup
 from test_response_signed_actions import signing
@@ -167,3 +173,103 @@ def test_observer_review_dispatch_and_durable_journal_share_one_exact_release(re
     assert resumed.claim_instruction(*new_ids, expected_digest=sha256(new_wire).hexdigest())
     assert resumed.claim_instruction(*new_ids, expected_digest=sha256(new_wire).hexdigest()) is None
     assert resumed.get(old.action_id) == old_entry and old_entry.state is JournalState.EXECUTING
+
+    from app.endpoint_agent.journal import LocalObservation
+
+    assert resumed.record_outcome(*new_ids, LocalObservation.EFFECT_UNVERIFIED)
+    assert resumed.mark_reported(*new_ids)
+    next_action = replace(successor, action_id=uuid4(), created_at=local.at)
+    chain = ScanChainReconciliation(scope, new_ids[1], sha256(new_wire).hexdigest(), next_action.action_id,
+                                   local.at, local.at + timedelta(seconds=30))
+    decision = sign_scan_reconciliation(chain, signing.key)
+    journal = local.reopen(scan_reconciliation=decision)
+    rows_before = local.path.read_bytes()
+    assert journal.has_unresolved_work()
+    assert not journal.has_unresolved_work(scan_successor_id=next_action.action_id)
+    with pytest.raises(JournalConflict):
+        journal.has_unresolved_work(scan_successor_id=uuid4())
+    corrupt = sign_scan_reconciliation(replace(chain, successor_digest="e" * 64), signing.key)
+    with pytest.raises(JournalConflict):
+        local.reopen(scan_reconciliation=corrupt).has_unresolved_work(scan_successor_id=next_action.action_id)
+    assert local.path.read_bytes() == rows_before
+    next_ids = next_action.action_id, uuid4()
+    next_wire = local.wire(candidate=next_action, attempt_id=next_ids[1], now=local.at,
+                           expires_at=local.at + timedelta(seconds=40))
+    assert journal.receive(next_wire)
+    with pytest.raises(JournalConflict):
+        local.journal.begin_acknowledgement(*next_ids)
+    assert journal.begin_acknowledgement(*next_ids)
+    assert journal.confirm_acknowledgement(*next_ids)
+    local.at = chain.expires_at
+    with pytest.raises(JournalConflict):
+        journal.claim_instruction(*next_ids, expected_digest=sha256(next_wire).hexdigest())
+    assert journal.get(next_ids[0]).state is JournalState.ACKNOWLEDGED
+    assert journal.get(old.action_id) == old_entry
+    assert journal.get(new_ids[0]).state is JournalState.REPORTED
+
+
+@pytest.mark.parametrize("fault", [None, "absent_audit", "missing_outcome_audit", "forged_quiescence", "stale_quiescence",
+                                   "revoked", "unverified_successor", "other_unresolved", "duplicate"])
+def test_completed_scan_chain_requires_audited_link_and_fresh_independent_evidence(recovery, signing, fault):
+    r = recovery
+    release = r.service.authorize_successor(r.scope, r.principal, signing_key=signing.key)
+    r.repo.append_audit.reset_mock()
+    next_action = replace(r.new, action_id=uuid4(), execution_state=ExecutionState.QUEUED,
+                         execution_deadline=NOW + timedelta(hours=1))
+    successor = replace(r.new, execution_state=ExecutionState.SUCCEEDED)
+    identity = AttemptIdentity(successor.action_id, uuid4(), r.scope.device_id, r.scope.credential_id, uuid4())
+    finished = SimpleNamespace(identity=identity, state=AttemptState.SUCCEEDED, authorization_digest="c" * 64,
+        outcome_code=OutcomeCode.INCONCLUSIVE if fault == "unverified_successor" else OutcomeCode.POSTCONDITION_VERIFIED,
+        dispatched_at=NOW + timedelta(seconds=1), acknowledged_at=NOW + timedelta(seconds=2),
+        completed_at=NOW + timedelta(seconds=5), authorization_expires_at=NOW + timedelta(seconds=45))
+    current = NOW + timedelta(minutes=15)
+    r.repo.now.return_value = current
+    r.repo.get_attempt.side_effect = lambda action, attempt: r.attempt if action == r.old.action_id else finished
+    r.repo.device_has_unresolved_except.return_value = fault == "other_unresolved"
+    r.service._reviewable_action.side_effect = lambda repo, identifier: {
+        item.action_id: item for item in (r.old, successor, next_action)
+    }[identifier]
+    r.service._require_execution_approval = Mock(return_value={"actor_type": "administrator", "decided_at": current})
+    if fault == "revoked":
+        r.repo.active_operator_session.side_effect = [True, False]
+
+    observer = Ed25519PrivateKey.generate()
+    public = observer.public_key().public_bytes_raw()
+    pin = sha256(public).hexdigest()
+    trust = TrustedActionKeys({pin: _encode_base64url(public)})
+    scope = replace(r.scope, review_id=uuid4())
+    body = {k: v for k, v in scope.document().items() if k not in {"review_id", "evidence_digest"}}
+    checked = current - timedelta(minutes=6) if fault == "stale_quiescence" else current
+    body.update(checked_at=_wire_time(checked), evidence_reference=str(uuid4()))
+    quiescence_key = Ed25519PrivateKey.generate() if fault == "forged_quiescence" else observer
+    proof = _canonical_json({"quiescence": body, "signature": _encode_base64url(
+        quiescence_key.sign(QUIESCENCE_DOMAIN + _canonical_json(body)))})
+    scope = replace(scope, evidence_digest=sha256(proof).hexdigest())
+    r.repo.cursor.execute.return_value.fetchone.side_effect = [(1,) if fault != "absent_audit" else None,
+        (1,) if fault != "missing_outcome_audit" else None, (1,),
+        (1,) if fault == "duplicate" else None]
+    opts = dict(archived_release=release, successor_attempt=identity.attempt_id, next_action=next_action.action_id,
+        quiescence_wire=proof, signing_key=signing.key, signing_trust=signing.trusted,
+        observer_trust=trust, observer_key_id=pin)
+    if fault is not None:
+        with pytest.raises((ResponseConflict, ResponseForbidden)):
+            r.service.reconcile_completed_successor(scope, r.principal, **opts)
+        r.repo.append_audit.assert_not_called()
+    else:
+        decision = r.service.reconcile_completed_successor(scope, r.principal, **opts)
+        verified = verify_scan_reconciliation(decision, signing.trusted, now=current)
+        assert verified.scope == scope and verified.next_action == next_action.action_id
+        audit = r.repo.append_audit.call_args
+        assert audit.args[3:5] == ("execution_scan_chain_reconciled", ExecutionState.UNKNOWN)
+        reason = json.loads(audit.kwargs["reason"])
+        assert reason["decision_sha256"] == sha256(decision).hexdigest()
+        assert reason["scope"]["review_id"] == str(scope.review_id)
+        assert reason["next_action"] == str(next_action.action_id)
+        args = dict(device_id=scope.device_id, credential_id=scope.credential_id, next_action=verified.next_action,
+                    now=current, key_id=signing.key.key_id)
+        r.repo.cursor.execute.return_value.fetchone.side_effect = [(1,), None]
+        assert admitted_reconciled_predecessor(r.repo, decision, signing.trusted, **args) == scope.attempt_id
+        assert admitted_reconciled_predecessor(r.repo, decision, signing.trusted, **args) is None
+        assert admitted_reconciled_predecessor(r.repo, decision, signing.trusted, **(args | {"next_action": uuid4()})) is None
+    r.repo.update_state.assert_not_called()
+    r.repo.save_attempt.assert_not_called()

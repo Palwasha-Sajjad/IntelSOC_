@@ -24,7 +24,7 @@ from app.response.reversal_protocol import (
     ReversalBinding, ReversalObservation, read_reversal_authorization, verify_reversal_binding, verify_reversal_completion,
     verify_reversal_observation,
 )
-from app.response.scan_recovery_protocol import verify_scan_release
+from app.response.scan_recovery_protocol import verify_scan_reconciliation, verify_scan_release
 
 from .config import (
     AgentConfig, AgentCredential, AgentError, SecureCredentialStore, _ca_path_info, _local_ca_path,
@@ -268,7 +268,7 @@ def _read_entry(row) -> JournalEntry:
 class ExecutionJournal:
     """Explicitly initialize or reopen a pinned journal using a current credential store."""
 
-    def __init__(self, path, config, credentials, instance_id, clock, *, scan_release=None, timing=None):
+    def __init__(self, path, config, credentials, instance_id, clock, *, scan_release=None, scan_reconciliation=None, timing=None):
         if type(config) is not AgentConfig or not callable(clock) or not callable(getattr(credentials, "load", None)):
             raise JournalError("invalid execution journal configuration")
         try:
@@ -285,6 +285,10 @@ class ExecutionJournal:
         if scan_release is not None and (type(scan_release) is not bytes or not 0 < len(scan_release) <= 2048):
             raise JournalError("invalid signed scan release")
         self._scan_release = scan_release
+        if scan_reconciliation is not None and (scan_release is not None or type(scan_reconciliation) is not bytes
+                                                or not 0 < len(scan_reconciliation) <= 2048):
+            raise JournalError("invalid signed scan reconciliation")
+        self._scan_reconciliation = scan_reconciliation
         self._file_identity: tuple[int, int] | None = None
 
     @property
@@ -321,8 +325,10 @@ class ExecutionJournal:
 
     @classmethod
     def reopen(cls, path, config: AgentConfig, credentials: SecureCredentialStore, *, expected_instance_id: UUID,
-               clock=_now, scan_release: bytes | None = None, timing=None, inspect_only=False):
-        journal = cls(path, config, credentials, expected_instance_id, clock, scan_release=scan_release, timing=timing)
+               clock=_now, scan_release: bytes | None = None, scan_reconciliation: bytes | None = None,
+               timing=None, inspect_only=False):
+        journal = cls(path, config, credentials, expected_instance_id, clock, scan_release=scan_release,
+                      scan_reconciliation=scan_reconciliation, timing=timing)
         try:
             journal._file_identity = _check_file(journal._path)
         except (OSError, ValueError, OverflowError):
@@ -489,7 +495,7 @@ class ExecutionJournal:
         with self._transaction(read_only=True) as db:
             if self._has_reversal_claim(db):
                 return True
-            predecessor = None
+            excluded = set()
             if scan_successor_id is not None:
                 if db.execute("SELECT 1 FROM receipts WHERE action_id=?", (_wire_uuid(scan_successor_id),)).fetchone():
                     return True
@@ -500,11 +506,14 @@ class ExecutionJournal:
                     except ValueError:
                         raise JournalConflict("signed scan release is unavailable or expired") from None
                     self._scan_release_predecessor(db, grant, scan_successor_id, self._current_credential().identifier, now)
-                    predecessor = grant.action_id
+                    excluded.add(grant.action_id)
+                if self._scan_reconciliation is not None:
+                    excluded.update(self._reconciled_scan_actions(db, scan_successor_id,
+                                    self._current_credential().identifier, self._checked_now()))
             rows = db.execute(f"SELECT * FROM receipts WHERE state IN ({placeholders})", _UNRESOLVED)
             for row in rows:
                 entry = self._entry(row)
-                if entry.authorization.action_id != predecessor and self._primary_unresolved(db, entry):
+                if entry.authorization.action_id not in excluded and self._primary_unresolved(db, entry):
                     return True
             return False
 
@@ -926,6 +935,29 @@ class ExecutionJournal:
             raise JournalConflict("signed scan release does not match its original journal record")
         return grant.action_id
 
+    def _reconciled_scan_actions(self, db, next_action, credential_id, at, *, key_id=None):
+        try:
+            binding = verify_scan_reconciliation(self._scan_reconciliation, self._config.trusted_keys,
+                                                 now=at, key_id=key_id)
+            if binding.next_action != next_action:
+                raise ValueError
+        except ValueError:
+            raise JournalConflict("signed scan reconciliation is unavailable for this action") from None
+        scope = binding.scope
+        self._scan_release_predecessor(db, scope, scope.successor_id, credential_id, at)
+        row = db.execute("SELECT * FROM receipts WHERE action_id=?", (str(scope.successor_id),)).fetchone()
+        entry = self._entry(row) if row is not None else None
+        if (entry is None or entry.state is not _STATE.REPORTED
+                or (entry.authorization.attempt_id, entry.digest, entry.authorization.credential_id)
+                    != (binding.successor_attempt, binding.successor_digest, credential_id)
+                or entry.authorization.action.action_type is not ActionType.SCAN_ENDPOINT
+                or entry.authorization.action.mode is not AuthorizationMode.MANUAL
+                or entry.authorization.action.parameters.model_dump() != {"profile": "pilot-file"}
+                or not any(event.state is _STATE.OUTCOME_RECORDED and event.code == LocalObservation.EFFECT_UNVERIFIED.value
+                           for event in entry.history)):
+            raise JournalConflict("signed reconciliation does not match the reported successor")
+        return {scope.action_id, scope.successor_id}
+
     def _advance(self, db, entry, state, at, code=None):
         for event in entry.history:
             if event.state is state:
@@ -943,10 +975,18 @@ class ExecutionJournal:
                 if self._has_reversal_claim(db):
                     raise JournalConflict("another reversal remains unresolved")
                 released = self._released_predecessor(db, authorization, at)
+                excluded = {released}
+                if self._scan_reconciliation is not None:
+                    if (authorization.action.action_type is not ActionType.SCAN_ENDPOINT
+                            or authorization.action.mode is not AuthorizationMode.MANUAL
+                            or authorization.action.parameters.model_dump() != {"profile": "pilot-file"}):
+                        raise JournalConflict("reconciliation only admits a manual protected-file scan")
+                    excluded.update(self._reconciled_scan_actions(db, authorization.action_id,
+                                    authorization.credential_id, at, key_id=authorization.key_id))
                 others = db.execute("SELECT * FROM receipts WHERE action_id != ?", (str(authorization.action_id),))
                 for row in others:
                     older = self._entry(row)
-                    if self._primary_unresolved(db, older) and older.authorization.action_id != released:
+                    if self._primary_unresolved(db, older) and older.authorization.action_id not in excluded:
                         raise JournalConflict("another execution journal action is unresolved")
             _, at = self._verify_claim(entry, at)
 

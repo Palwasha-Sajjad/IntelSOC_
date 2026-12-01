@@ -90,6 +90,32 @@ def test_uncertain_acknowledgement_preserves_journal_without_execution(scan, fai
     scan.native.assert_not_called()
 
 
+@pytest.mark.parametrize("at_ack", [False, True])
+def test_shutdown_preserves_committed_scan_without_starting_native_work(scan, monkeypatch, at_ack):
+    from asyncio import Event
+
+    stop = Event()
+    scan.responses.append(offer(scan))
+    if at_ack:
+        acknowledge = AsyncMock(side_effect=lambda *_: stop.set())
+        monkeypatch.setattr(scan.runtime._client, "acknowledge_scan", acknowledge)
+    else:
+        poll = scan.runtime._client.poll_delivery
+
+        async def poll_then_stop(*args, **kwargs):
+            delivery = await poll(*args, **kwargs)
+            stop.set()
+            return delivery
+
+        monkeypatch.setattr(scan.runtime._client, "poll_delivery", poll_then_stop)
+
+    assert run(scan.runtime.run_once(scan.credential, stop=stop)) is lab.ScanStep.STOPPED
+    assert scan.saved.reopen().get(scan.saved.ids[0]).state is (
+        JournalState.ACKNOWLEDGED if at_ack else JournalState.RECEIVED)
+    scan.native.assert_not_called()
+    assert [path for path, _ in scan.posts] == [POLL]
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_native_error_only_reports_inconclusive_and_preserves_uncertainty(scan, accepted):
     action, attempt = scan.saved.ids

@@ -76,17 +76,22 @@ def main() -> int:
         instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
         journal_path = os.environ.get("INTELSOC_RESPONSE_JOURNAL_PATH", "/var/lib/intelsoc-response/journal/scan.sqlite3")
         release_file = os.environ.get("INTELSOC_RESPONSE_SCAN_RELEASE_FILE")
+        reconciliation_file = os.environ.get("INTELSOC_RESPONSE_SCAN_RECONCILIATION_FILE")
+        if release_file is not None and reconciliation_file is not None:
+            raise ValueError
         release = None
-        if release_file is not None:
-            stage = "signed_scan_release"
+        if release_file is not None or reconciliation_file is not None:
+            stage = "signed_scan_recovery"
             if explicit_scope:
                 raise ValueError
-            path, info = _protected_path(release_file, windows=False)
+            path, info = _protected_path(release_file or reconciliation_file, windows=False)
             if info.st_nlink != 1 or not 0 < info.st_size <= 2048:
                 raise ValueError
             with Path(path).open("rb") as source:
                 release = source.read(2049)
-        journal = ExecutionJournal.reopen(journal_path, config, store, expected_instance_id=instance, scan_release=release)
+        journal = ExecutionJournal.reopen(journal_path, config, store, expected_instance_id=instance,
+            scan_release=release if release_file is not None else None,
+            scan_reconciliation=release if reconciliation_file is not None else None)
         stage = "managed_execution"
         adapter = ClamAVScan("/usr/bin/clamscan", PILOT_FIXTURE, "/var/lib/intelsoc-clamav")
         pilot = LabScanRuntime(config, journal, adapter, observer_uid=observer_uid, approved_action=action,

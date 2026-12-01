@@ -251,7 +251,7 @@ class LabScanRuntime:
                 return ScanStep.UNAVAILABLE
             try:
                 if self._approved_action is None:
-                    return await self._run_once(credential)
+                    return await self._run_once(credential, stop=stop)
                 if credential.identifier != self._pilot_credential:
                     return ScanStep.UNAVAILABLE
                 self._set_stage("observer_readiness")
@@ -305,7 +305,7 @@ class LabScanRuntime:
                 self._probe_ok()
                 result = ScanStep.DELIVERY_PROBE_PASSED
             else:
-                result = await self._run_once(credential, start_delay=start_delay, report_delay=report_delay)
+                result = await self._run_once(credential, start_delay=start_delay, report_delay=report_delay, stop=stop)
         except _FAILURES as error:
             self._failed(error)
         finally:
@@ -349,7 +349,8 @@ class LabScanRuntime:
         if bounds is None or not bounds.fits_window(earliest, expiry):
             raise PilotClockError("authenticated execution window expired or is unproven")
 
-    async def _run_once(self, credential: AgentCredential, *, start_delay: float = 0, report_delay: float = 0) -> ScanStep:
+    async def _run_once(self, credential: AgentCredential, *, start_delay: float = 0, report_delay: float = 0,
+                        stop=None) -> ScanStep:
         if self._approved_action is not None and credential.identifier != self._pilot_credential:
             return ScanStep.UNAVAILABLE
         self._set_stage("poll_delivery")
@@ -372,6 +373,9 @@ class LabScanRuntime:
         self._set_stage("journal_receive")
         if self._timing is not None:
             await self._wait_for_timed_window(authorization.issued_at, authorization.expires_at)
+        if stop is not None and stop.is_set():
+            journal.receive(delivery.wire)
+            return ScanStep.STOPPED
         digest = journal.begin_delivered_acknowledgement(delivery.wire, authorization)
         if digest is None:
             return ScanStep.DUPLICATE
@@ -390,10 +394,14 @@ class LabScanRuntime:
                 raise ProtocolError("invalid attempt-bound timing acknowledgement") from None
         if not journal.confirm_acknowledgement(*ids):
             return ScanStep.RECONCILIATION_REQUIRED
+        if stop is not None and stop.is_set():
+            return ScanStep.STOPPED
         if self._approved_action is not None:
             # Use real elapsed time to cross the proven acknowledgement bound.
             # The observer and verifier retain all original timestamp checks.
             await sleep(start_delay)
+            if stop is not None and stop.is_set():
+                return ScanStep.STOPPED
             self._set_stage("journal_claim")
             if journal.claim_instruction(*ids, expected_digest=digest) is None:
                 return ScanStep.RECONCILIATION_REQUIRED

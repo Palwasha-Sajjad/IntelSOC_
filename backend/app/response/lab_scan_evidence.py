@@ -276,12 +276,12 @@ class LabScanExecutionService(ResponseExecutionService):
 
 def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_key, action_id, device_id, credential_id,
                               release_wire=None, release_trust=None, defender_fixture_digest=None,
-                              authenticated_defender_timing=False):
+                              authenticated_defender_timing=False, reconciliation_wire=None):
     """Explicit opt-in for the isolated lab application instance only."""
     from app.api.routes.response_agents import get_execution_service, get_poll_service
 
     from .dispatch import ResponseDispatchService
-    from .scan_recovery import admitted_predecessor
+    from .scan_recovery import admitted_predecessor, admitted_reconciled_predecessor
 
     if type(signing_key) is not ActionSigningKey or signing_key.key_id != _PILOT_SIGNING_PIN:
         raise ValueError("the pilot dispatch key must match the deployed trust pin")
@@ -290,16 +290,29 @@ def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_k
         raise ValueError("authenticated Defender timing requires the isolated Windows pilot")
     if observer_key_id == signing_key.key_id:
         raise ValueError("the observer and dispatch signer must use distinct keys")
-    if device_id == WINDOWS_PILOT_DEVICE and (release_wire is not None or release_trust is not None):
+    if device_id == WINDOWS_PILOT_DEVICE and (release_wire is not None or release_trust is not None
+                                             or reconciliation_wire is not None):
         raise ValueError("Linux scan recovery grants cannot be used for the Windows pilot")
     if release_wire is not None and (
         type(release_wire) is not bytes or type(release_trust) is not TrustedActionKeys
         or release_trust.get(signing_key.key_id) is None or release_trust.get(observer_key_id) is not None
     ):
         raise ValueError("the successor grant requires separate dispatch signing trust")
+    if reconciliation_wire is not None and (release_wire is not None or type(reconciliation_wire) is not bytes
+            or not 0 < len(reconciliation_wire) <= 2048 or type(release_trust) is not TrustedActionKeys
+            or release_trust.get(signing_key.key_id) is None or release_trust.get(observer_key_id) is not None):
+        raise ValueError("the reconciled scan requires separate dispatch signing trust")
 
     class SingleScanDispatch(ResponseDispatchService):
+        def _reconciled_predecessor(self, repo, identity, now):
+            return admitted_reconciled_predecessor(repo, reconciliation_wire, release_trust,
+                device_id=identity.device_id, credential_id=identity.credential_id, next_action=action_id,
+                now=now, key_id=signing_key.key_id)
+
         def _poll_device_busy(self, repo, identity, now):
+            if reconciliation_wire is not None:
+                prior = self._reconciled_predecessor(repo, identity, now)
+                return prior is None or repo.device_has_unresolved_except(identity.device_id, prior)
             if release_wire is None:
                 return super()._poll_device_busy(repo, identity, now)
             prior = admitted_predecessor(repo, release_wire, release_trust, device_id=identity.device_id,
@@ -319,6 +332,8 @@ def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_k
                     or action.authorization_mode is not AuthorizationMode.MANUAL
                     or action.parameters != {"profile": "pilot-file"}):
                 raise ResponseForbidden("action is outside the approved scan pilot")
+            if reconciliation_wire is not None and self._reconciled_predecessor(repo, attempt.identity, now) is None:
+                raise ResponseForbidden("audited scan reconciliation is unavailable")
             approval = self._require_execution_approval(repo, action)
             if approval["actor_type"] != "administrator":
                 raise ResponseForbidden("the scan pilot requires recorded administrator approval")
