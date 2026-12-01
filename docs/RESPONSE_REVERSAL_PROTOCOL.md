@@ -75,8 +75,11 @@ The expiry planner derives its upper deadline from the
 signed issuance time plus the mitigation duration. After a process
 restart it can use the original durable claim, a fresh authenticated time
 interval and a fresh native inventory to prepare the same exact cleanup.
-An ambiguous or partial inventory requires explicit review. Native change
-dispatch for `block_ip` still needs a signed acknowledged start permit
-and an installed expiry supervisor. The `unblock_ip` actuator defaults to
-disabled and still needs isolated service, local claim store and independent
-inventory and packet providers on both operating systems.
+An ambiguous or partial inventory requires explicit review. The managed
+candidate now includes the distinct signed `block_ip` start permit and an
+actuator-owned ledger. The ledger commits the expiry obligation before the
+first write. Manual and timed removal share one durable claim. After an
+uncertain cleanup, the supervisor can confirm absence but cannot repeat the
+native write. Both actions default to disabled. Protected service IPC,
+real controlled packet providers and native acceptance are required before
+activation. See [Managed IP response acceptance](IP_BLOCK_ACCEPTANCE.md).

@@ -4,12 +4,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 
-from app.response.action_protocol import _canonical_json, _is_digest, _utc, _wire_time
+from app.response.action_protocol import _canonical_json, _is_digest, _utc, _wire_time, verify_action_envelope
 from app.response.domain import ActionType, ProtectedTargets
+from app.response.defender_timing import parse_signed_ip_block_acknowledgement
+from app.response.ip_block_receipt import sign_ip_block_receipt
 from app.response.reversal_protocol import (
     ReversalObservation, read_reversal_authorization, sign_reversal_observation,
 )
-from app.response.signed_actions import verify_action_envelope
 
 from .config import detect_platform
 from .ip_block import IPBlockRejected, owned_ip_block_rules
@@ -126,6 +127,27 @@ def observe_ip_unblock(wire: bytes, original: JournalEntry, *, identity, trust, 
         raise IPBlockRejected("independent IP evidence is stale")
     return sign_reversal_observation(wire, binding, ReversalObservation("restored", digest, checked_at),
                                      authorization_trust=trust, observer_key=observer_key)
+
+
+def observe_ip_block(wire: bytes, permit: str, *, device, credential, trust, observer_key,
+                     timing: TimeBounds, native_finished_at: datetime,
+                     snapshot: IPFirewallSnapshot, packets: ControlledIPObservation) -> bytes:
+    """Issue a primary outcome receipt from separate native readback and packet evidence."""
+    ack = parse_signed_ip_block_acknowledgement(permit, trust)
+    primary = verify_action_envelope(wire, trusted_keys=trust, expected_device_id=device,
+        expected_credential_id=credential, now=ack.issued_at, protected_targets=ProtectedTargets())
+    if (not ack.matches(primary, wire) or type(snapshot) is not IPFirewallSnapshot or snapshot.platform != detect_platform()
+            or type(timing) is not TimeBounds or not timing.fits_window(ack.acknowledged_at, ack.expires_at)
+            or not _utc(ack.acknowledged_at) <= _utc(native_finished_at) <= _utc(timing.latest)
+            or trust.get(observer_key.key_id) is not None):
+        raise IPBlockRejected("independent IP verification window is unavailable")
+    digest = verify_ip_postcondition(owned_ip_block_rules(primary.action_id, primary.action), snapshot, packets,
+                                    authorization_digest=ack.authorization_digest, started_at=native_finished_at,
+                                    latest_at=timing.latest, blocked=True)
+    checked_at = max(_utc(snapshot.captured_at), _utc(packets.observed_at))
+    if _utc(timing.latest) - checked_at > timedelta(seconds=30):
+        raise IPBlockRejected("independent IP evidence is stale")
+    return sign_ip_block_receipt(ack, checked_at, digest, observer_key)
 
 
 def plan_expired_ip_mitigation(entry: JournalEntry, snapshot: IPFirewallSnapshot, *,

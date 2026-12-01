@@ -1,5 +1,6 @@
 """Internal issuance of signed authorizations for owned execution reservations."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from time import monotonic_ns
@@ -7,9 +8,12 @@ from uuid import UUID, uuid4
 
 from app.response.action_signing_keys import ActionSigningKey, SigningKeyError
 from app.response.agent_service import AgentPrincipal
-from app.response.domain import Actor, ExecutionState
-from app.response.execution import ResponseExecutionService, _require_identity
-from app.response.execution_persistence import AttemptIdentity, AttemptState, PollCursor
+from app.response.agent_wire import valid_timing_nonce
+from app.response.defender_timing import ExecutionAcknowledgement, signed_ip_block_acknowledgement
+from app.response.domain import ActionType, Actor, AuthorizationMode, ExecutionState
+from app.response.execution import ResponseExecutionService, _require_agent, _require_identity
+from app.response.execution_persistence import AttemptIdentity, AttemptState, OutcomeCode, PollCursor
+from app.response.ip_block_receipt import verify_ip_block_receipt
 from app.response.signed_actions import MAX_LIFETIME, _DispatchAuthorization, _active_dispatch, _sign_action
 from app.response.service import ResponseConflict, ResponseForbidden, ResponseNotFound, ResponseStorageError
 
@@ -31,9 +35,14 @@ class DeviceResponseBusy(ResponseConflict):
 
 
 class ResponseDispatchService(ResponseExecutionService):
-    def __init__(self, *, signing_key: ActionSigningKey | None = None, **kwargs) -> None:
+    def __init__(self, *, signing_key: ActionSigningKey | None = None, ip_block_start: bool = False,
+                 ip_block_observers=None, **kwargs) -> None:
         super().__init__(**kwargs)
+        if type(ip_block_start) is not bool:
+            raise ValueError("invalid IP block start configuration")
         self._signing_key = signing_key
+        self.ip_block_start_enabled = ip_block_start
+        self._ip_block_observers = dict(ip_block_observers or {})
 
     def _require_signing_key(self) -> None:
         if type(self._signing_key) is not ActionSigningKey:
@@ -41,6 +50,79 @@ class ResponseDispatchService(ResponseExecutionService):
 
     def _poll_device_busy(self, repo, identity, now):
         return repo.device_has_unresolved_attempt(identity.device_id)
+
+    def acknowledge_ip_block(self, identity: AttemptIdentity, principal: AgentPrincipal, nonce: str):
+        _require_identity(identity)
+        _require_agent(identity, principal)
+        if (not self.ip_block_start_enabled or identity.device_id not in self._ip_block_observers
+                or not valid_timing_nonce(nonce)):
+            raise ResponseForbidden("IP block start permit is unavailable")
+        self._require_signing_key()
+        with self._transaction() as (_, repo):
+            policy = self._current_policy(repo)
+            action, attempt = self._lock_attempt(repo, identity)
+            device = self._bound_device(repo, identity)
+            now = repo.now()
+            self._require_live(attempt, now)
+            if (action.action_type is not ActionType.BLOCK_IP
+                    or action.authorization_mode not in {AuthorizationMode.MANUAL, AuthorizationMode.APPROVAL_BASED}
+                    or attempt.state not in {AttemptState.DISPATCHED, AttemptState.EXECUTING}
+                    or attempt.authorization_expires_at is None or now >= attempt.authorization_expires_at):
+                raise ResponseForbidden("IP block attempt is outside the permitted start scope")
+            approval = self._require_execution_approval(repo, action)
+            self._validate_execution_authority(repo, action, approval, device, policy)
+            self._require_approval_time(action, approval, now)
+            if attempt.state is AttemptState.DISPATCHED:
+                attempt = self._transition(repo, action, attempt, ExecutionState.EXECUTING, Actor.AGENT_GATEWAY,
+                                           "execution_acknowledged", now, acknowledged_at=now)
+            binding = self._outcome_binding(attempt, OutcomeCode.POSTCONDITION_VERIFIED)
+            proof = signed_ip_block_acknowledgement(ExecutionAcknowledgement(
+                identity.action_id, identity.attempt_id, identity.device_id, identity.credential_id,
+                binding.authorization_digest, binding.dispatched_at, binding.authorization_expires_at,
+                binding.acknowledged_at, now, nonce, self._signing_key.key_id,
+            ), self._signing_key)
+        self._require_fresh_authorization(now, min(binding.authorization_expires_at, attempt.lease_expires_at),
+                                          identity=identity)
+        return attempt, proof
+
+    def finalize_ip_block(self, identity: AttemptIdentity, principal: AgentPrincipal, receipt: bytes):
+        _require_identity(identity)
+        _require_agent(identity, principal)
+        observer = self._ip_block_observers.get(identity.device_id)
+        if not self.ip_block_start_enabled or observer is None:
+            raise ResponseForbidden("independent IP block observer is unavailable")
+        self._require_signing_key()
+        trust, observer_key = observer
+        if observer_key == self._signing_key.key_id:
+            raise ResponseForbidden("independent IP block observer is unavailable")
+        with self._transaction() as (_, repo):
+            action, attempt = self._lock_attempt(repo, identity)
+            self._bound_device(repo, identity)
+            now = repo.now()
+            if action.action_type is not ActionType.BLOCK_IP or action.authorization_mode is AuthorizationMode.AUTOMATIC:
+                raise ResponseForbidden("IP block outcome is outside the permitted scope")
+            receipt_digest = sha256(receipt).hexdigest()
+            if attempt.state is AttemptState.SUCCEEDED:
+                exact = repo.cursor.execute("""SELECT 1 FROM public.response_audit_logs
+                    WHERE action_id=%s AND metadata->>'attempt_id'=%s
+                    AND event_type='execution_ip_block_verified' AND metadata->>'reason'=%s""",
+                    (identity.action_id, str(identity.attempt_id), receipt_digest)).fetchone()
+                if exact is not None:
+                    return attempt
+                raise ResponseConflict("IP block already has independent evidence")
+            self._require_live(attempt, now)
+            if attempt.state is not AttemptState.EXECUTING:
+                raise ResponseConflict("IP block attempt has not started")
+            try:
+                verify_ip_block_receipt(receipt, attempt, trust, observer_key, now)
+            except ValueError:
+                raise ResponseForbidden("independent IP block receipt rejected") from None
+            finished = self._transition(repo, action, attempt, ExecutionState.SUCCEEDED, Actor.AGENT_GATEWAY,
+                "execution_outcome", now, verified=True, completed_at=now, outcome_code=OutcomeCode.POSTCONDITION_VERIFIED)
+            repo.append_audit(replace(action, execution_state=ExecutionState.SUCCEEDED), Actor.AGENT_GATEWAY, None,
+                              "execution_ip_block_verified", ExecutionState.SUCCEEDED, now,
+                              attempt_id=identity.attempt_id, reason=receipt_digest)
+            return finished
 
     def dispatch(self, identity: AttemptIdentity) -> bytes:
         """Return the exact v1 wire bytes only after their issuance commits."""

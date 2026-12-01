@@ -1,4 +1,4 @@
-"""Domain-separated proof of when the server acknowledged a Windows pilot attempt."""
+"""Domain-separated authenticated start proofs for native execution."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,12 +16,14 @@ from .agent_wire import valid_timing_nonce
 
 
 TIMED_ACK_HEADER = "X-IntelSOC-Defender-Ack-V2"
+IP_BLOCK_ACK_HEADER = "X-IntelSOC-IP-Block-Ack-V1"
 MAX_TIMED_ACK_BYTES = 1200
 _DOMAIN = b"IntelSOC:lab-defender-ack:v2\x00"
+_IP_BLOCK_DOMAIN = b"IntelSOC:ip-block-ack:v1\x00"
 
 
 @dataclass(frozen=True)
-class DefenderAcknowledgement:
+class ExecutionAcknowledgement:
     action_id: UUID
     attempt_id: UUID
     device_id: UUID
@@ -55,25 +57,48 @@ class DefenderAcknowledgement:
                     authorization.expires_at, sha256(wire).hexdigest()))
 
 
-def signed_acknowledgement(ack: DefenderAcknowledgement, signing_key) -> str:
+DefenderAcknowledgement = ExecutionAcknowledgement
+
+
+def _sign(ack: ExecutionAcknowledgement, signing_key, domain: bytes) -> str:
     if ack.key_id != signing_key.key_id:
         raise ValueError("Defender acknowledgement signer mismatch")
     payload = ack.payload()
-    signature = signing_key._private_key.sign(_DOMAIN + _canonical_json(payload))
+    signature = signing_key._private_key.sign(domain + _canonical_json(payload))
     return _encode_base64url(_canonical_json({"payload": payload, "signature": _encode_base64url(signature)}))
 
 
-def verify_ack_signature(ack: DefenderAcknowledgement, signature: str, trust: TrustedActionKeys) -> None:
+def signed_acknowledgement(ack: ExecutionAcknowledgement, signing_key) -> str:
+    return _sign(ack, signing_key, _DOMAIN)
+
+
+def signed_ip_block_acknowledgement(ack: ExecutionAcknowledgement, signing_key) -> str:
+    return _sign(ack, signing_key, _IP_BLOCK_DOMAIN)
+
+
+def _verify(ack: ExecutionAcknowledgement, signature: str, trust: TrustedActionKeys, domain: bytes) -> None:
     key = trust.get(ack.key_id)
     if key is None:
         raise ValueError("Defender acknowledgement signer is not trusted")
     try:
-        key.verify(_decode_base64url(signature, 64), _DOMAIN + _canonical_json(ack.payload()))
+        key.verify(_decode_base64url(signature, 64), domain + _canonical_json(ack.payload()))
     except InvalidSignature:
         raise ValueError("Defender acknowledgement signature is invalid") from None
 
 
-def parse_signed_acknowledgement(encoded: str, trust: TrustedActionKeys) -> tuple[DefenderAcknowledgement, str]:
+def verify_ack_signature(ack: ExecutionAcknowledgement, signature: str, trust: TrustedActionKeys) -> None:
+    _verify(ack, signature, trust, _DOMAIN)
+
+
+def parse_signed_acknowledgement(encoded: str, trust: TrustedActionKeys) -> tuple[ExecutionAcknowledgement, str]:
+    return _parse(encoded, trust, _DOMAIN)
+
+
+def parse_signed_ip_block_acknowledgement(encoded: str, trust: TrustedActionKeys) -> ExecutionAcknowledgement:
+    return _parse(encoded, trust, _IP_BLOCK_DOMAIN)[0]
+
+
+def _parse(encoded: str, trust: TrustedActionKeys, domain: bytes) -> tuple[ExecutionAcknowledgement, str]:
     try:
         if type(encoded) is not str or not 0 < len(encoded) <= MAX_TIMED_ACK_BYTES or not encoded.isascii():
             raise ValueError
@@ -86,7 +111,7 @@ def parse_signed_acknowledgement(encoded: str, trust: TrustedActionKeys) -> tupl
         if type(body) is not dict or body.keys() != {"payload", "signature"} or _canonical_json(body) != wire:
             raise ValueError
         payload = body["payload"]
-        ack = DefenderAcknowledgement(
+        ack = ExecutionAcknowledgement(
             *(_parse_uuid(payload[field]) for field in ("action_id", "attempt_id", "device_id", "credential_id")),
             payload["authorization_digest"],
             *(_parse_time(payload[field]) for field in ("issued_at", "expires_at", "acknowledged_at", "sampled_at")),
@@ -94,7 +119,7 @@ def parse_signed_acknowledgement(encoded: str, trust: TrustedActionKeys) -> tupl
         )
         if ack.payload() != payload:
             raise ValueError
-        verify_ack_signature(ack, body["signature"], trust)
+        _verify(ack, body["signature"], trust, domain)
         return ack, body["signature"]
     except (AttributeError, KeyError, OverflowError, RecursionError, TypeError, ValueError):
         raise ValueError("invalid signed Defender acknowledgement") from None

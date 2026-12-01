@@ -25,9 +25,10 @@ from app.response.agent_state import (
     HEARTBEAT_BODY_LIMIT, HEARTBEAT_INTERVAL, Availability, Capability, HeartbeatReport, Platform,
 )
 from app.response.domain import normalize_device_id
-from app.response.defender_timing import TIMED_ACK_HEADER
+from app.response.defender_timing import IP_BLOCK_ACK_HEADER, TIMED_ACK_HEADER
 from app.response.execution import ResponseExecutionService
 from app.response.execution_persistence import AttemptState, OutcomeCode
+from app.response.ip_block_receipt import MAX_IP_BLOCK_RECEIPT
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
 from app.response.service import ResponseConflict, ResponseForbidden
 from app.services.auth_rate_limit_service import (
@@ -287,6 +288,7 @@ class AcknowledgeRequest(ResponseRequest):
 
 class TimedAcknowledgeRequest(AcknowledgeRequest):
     observer_timing_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
+    ip_block_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
     reversal_offer_digest: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
@@ -300,6 +302,8 @@ class OutcomeRequest(AcknowledgeRequest):
     reversal_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_LIVE_RECEIPT,
                                                       pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
     reversal_confirmation_only: StrictBool = False
+    ip_block_receipt: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=MAX_IP_BLOCK_RECEIPT,
+                                                      pattern=r"^[ -~]+$")] | None = Field(default=None, repr=False)
 
 
 class AttemptAccepted(BaseModel):
@@ -340,7 +344,12 @@ def require_communication_agent(request: Request, service: AgentService) -> Agen
     return _agent_call(service.authenticate_communication, _bearer_credential(request), operation)
 
 
-def get_execution_service() -> ResponseExecutionService:
+def get_execution_service(request: Request) -> ResponseExecutionService:
+    from app.response.dispatch import ResponseDispatchService
+
+    configured = getattr(request.app.state, "response_ip_execution_service", None)
+    if type(configured) is ResponseDispatchService and configured.ip_block_start_enabled:
+        return configured
     return ResponseExecutionService()
 
 
@@ -422,14 +431,23 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
                 agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
     if body.reversal_offer_digest is not None:
-        if body.observer_timing_nonce is not None:
+        if body.observer_timing_nonce is not None or body.ip_block_nonce is not None:
             raise _error(422, "invalid_request", "Invalid reversal acknowledgement")
         exchange = _require_reversal_exchange(reversal)
         identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)
         wire = _invoke(exchange.acknowledge_delivery, identity, agent, body.reversal_offer_digest)
         return Response(content=wire, media_type="application/json", headers=NO_STORE)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
-    if body.observer_timing_nonce is not None or getattr(service, "requires_defender_timing", False) is True:
+    if body.ip_block_nonce is not None:
+        from app.response.dispatch import ResponseDispatchService
+
+        if body.observer_timing_nonce is not None:
+            raise _error(422, "invalid_request", "Conflicting execution acknowledgement")
+        if type(service) is not ResponseDispatchService or not service.ip_block_start_enabled:
+            raise _error(403, "response_forbidden", "IP block start permit unavailable")
+        attempt, proof = _invoke(service.acknowledge_ip_block, identity, agent, body.ip_block_nonce)
+        response.headers[IP_BLOCK_ACK_HEADER] = proof
+    elif body.observer_timing_nonce is not None or getattr(service, "requires_defender_timing", False) is True:
         from app.response.lab_scan_evidence import LabScanExecutionService
 
         if type(service) is not LabScanExecutionService or not valid_timing_nonce(body.observer_timing_nonce):
@@ -445,6 +463,17 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
 def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: Response,
                    agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if body.ip_block_receipt is not None:
+        from app.response.dispatch import ResponseDispatchService
+
+        if (body.observer_receipt is not None or body.reversal_receipt is not None
+                or body.reversal_confirmation_only or body.outcome is not OutcomeCode.POSTCONDITION_VERIFIED):
+            raise _error(422, "invalid_request", "Conflicting IP block result evidence")
+        if type(service) is not ResponseDispatchService or not service.ip_block_start_enabled:
+            raise _error(403, "response_forbidden", "Independent IP block evidence unavailable")
+        identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
+        attempt = _invoke(service.finalize_ip_block, identity, agent, body.ip_block_receipt.encode("ascii"))
+        return OutcomeAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state, outcome_verified=True)
     if body.reversal_confirmation_only and body.reversal_receipt is None:
         raise _error(422, "invalid_request", "Missing reversal receipt")
     if body.reversal_receipt is not None:

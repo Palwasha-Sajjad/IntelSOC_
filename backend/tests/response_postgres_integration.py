@@ -4261,9 +4261,13 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
 
     from app.response.action_protocol import _canonical_json, _encode_base64url, _wire_time
     from app.response.agent_wire import REVERSAL_COMPLETION_HEADER
+    from app.response.defender_timing import (
+        IP_BLOCK_ACK_HEADER, parse_signed_acknowledgement, parse_signed_ip_block_acknowledgement,
+    )
     from app.response.dispatch import ResponseDispatchService
     from app.response.domain import ActionType, AuthorizationMode, validate_action
     from app.response.execution_persistence import OutcomeCode
+    from app.response.ip_block_receipt import sign_ip_block_receipt
     from app.response.reversal_exchange import ReversalExchangeService
     from app.response.reversal_protocol import (
         ReversalBinding, _OBSERVATION_DOMAIN, read_reversal_authorization, require_linked_reversal_grant,
@@ -4276,15 +4280,31 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
     original = w.response.create_manual(request, w.admin, directly_authorized=True)
     w.response.queue(original.action_id)
     identity = replace(w.identity, action_id=original.action_id, attempt_id=uuid4())
-    dispatcher = ResponseDispatchService(connect=w.connect, signing_key=w.signing_key,
-                                         outcome_verifier=lambda binding: binding.outcome)
+    observer, observation_trust = ephemeral_dispatch_key()
+    dispatcher = ResponseDispatchService(connect=w.connect, signing_key=w.signing_key, ip_block_start=True,
+                                         ip_block_observers={w.device: (observation_trust, observer.key_id)})
     dispatcher.reserve(identity, lease_seconds=60)
     original_wire = dispatcher.dispatch(identity)
-    dispatcher.acknowledge(identity, w.principal)
-    outcome = OutcomeCode.POSTCONDITION_VERIFIED
-    proof = dispatcher.verify_reported_outcome(identity, w.principal, outcome)
-    dispatcher.finalize_outcome(identity, w.principal, outcome, verification=proof)
-    observer, observation_trust = ephemeral_dispatch_key()
+    from app.api.routes.response_agents import get_execution_service
+
+    endpoint = f"{_AGENT_API}/actions/{original.action_id}"
+    nonce = "1" * 32
+    start = {"attempt_id": str(identity.attempt_id), "ip_block_nonce": nonce}
+    assert w.client.post(endpoint+"/ack", json=start, headers=w.headers).status_code == 403
+    monkeypatch.setitem(w.client.app.dependency_overrides, get_execution_service, lambda: dispatcher)
+    permitted = w.client.post(endpoint+"/ack", json=start, headers=w.headers)
+    assert permitted.status_code == 200
+    permit = permitted.headers[IP_BLOCK_ACK_HEADER]
+    ack = parse_signed_ip_block_acknowledgement(permit, w.trusted_keys)
+    assert ack.nonce == nonce and ack.attempt_id == identity.attempt_id
+    assert ack.authorization_digest == sha256(original_wire).hexdigest()
+    with pytest.raises(ValueError):
+        parse_signed_acknowledgement(permit, w.trusted_keys)
+    evidence = sign_ip_block_receipt(ack, ack.sampled_at, "a"*64, observer).decode("ascii")
+    block_report = {"attempt_id": str(identity.attempt_id), "outcome": "postcondition_verified", "ip_block_receipt": evidence}
+    for _ in range(2):
+        outcome = w.client.post(endpoint+"/result", json=block_report, headers=w.headers)
+        assert outcome.status_code == 200 and outcome.json()["state"] == "SUCCEEDED"
     ownership_signer = w.signing_key
 
     def db_time():

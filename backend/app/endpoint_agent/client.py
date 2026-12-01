@@ -198,11 +198,15 @@ class AgentClient:
             raise EnrollmentUncertain("enrollment did not complete locally; administrator reconciliation is required") from None
 
     async def heartbeat(self, credential: AgentCredential, *, timing: TimingTracker | None = None) -> datetime:
+        return await self._heartbeat_report(credential, timing=timing, capabilities=())
+
+    async def _heartbeat_report(self, credential: AgentCredential, *, timing: TimingTracker | None,
+                                capabilities: tuple) -> datetime:
         if type(credential) is not AgentCredential:
             raise ConfigurationError("validated response agent credential is required")
         report = HeartbeatReport(
             agent_version=self.config.agent_version, protocol_version=self.config.protocol_version,
-            platform=self._platform, reported_capabilities=(),
+            platform=self._platform, reported_capabilities=capabilities,
         )
         challenge = timing.begin(credential.identifier) if timing is not None else None
         try:

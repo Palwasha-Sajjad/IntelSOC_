@@ -16,18 +16,18 @@ from .client import AgentClient, _json_response
 from .config import AgentCredential, AgentError, ConfigurationError
 from .ip_block_actuator import NativeIPChangeError
 from .journal import ExecutionJournal, JournalError
-from .lab_scan_runtime import LabScanTransport, _ACTION_ROOT
 from .runtime import AgentRuntime
 from .timing import TimingTracker
-from .transport import POLL, ProtocolError
+from .transport import AGENT_ROOT, ManagedExecutionTransport, POLL, ProtocolError
 
 
 log = logging.getLogger(__name__)
+_ACTION_ROOT = AGENT_ROOT + "/actions/"
 
 
 class ReversalClient(AgentClient):
     def __init__(self, config):
-        super().__init__(config, LabScanTransport(config))
+        super().__init__(config, ManagedExecutionTransport(config))
 
     def _authorization(self, reply, *, offer):
         if reply.status != 200 or reply.header("Content-Type") != "application/json":

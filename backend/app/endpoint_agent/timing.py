@@ -88,6 +88,24 @@ class TimeBounds:
         return issued <= earliest <= latest < expires and budget < expires - latest
 
 
+def execution_window_wait(bounds: TimeBounds | None, issued_at: datetime, expires_at: datetime, *,
+                          budget: timedelta = timedelta(0)) -> float:
+    """Return a bounded wait for an unproven lower edge of a signed window."""
+    if (type(bounds) is not TimeBounds or budget < timedelta(0)
+            or any(not isinstance(value, datetime) or value.utcoffset() is None
+                   for value in (issued_at, expires_at, bounds.earliest, bounds.latest))):
+        raise ValueError("authenticated execution timing unavailable")
+    if bounds.fits_window(issued_at, expires_at, budget=budget):
+        return 0
+    issued, expires, earliest, latest = (value.astimezone(timezone.utc)
+        for value in (issued_at, expires_at, bounds.earliest, bounds.latest))
+    delay = issued - earliest + timedelta(milliseconds=5)
+    if (not earliest < issued or not earliest <= latest or not delay <= timedelta(seconds=5)
+            or latest + delay + budget >= expires):
+        raise ValueError("authenticated execution window is unproven")
+    return delay.total_seconds()
+
+
 @dataclass(frozen=True)
 class TimingChallenge:
     nonce: str

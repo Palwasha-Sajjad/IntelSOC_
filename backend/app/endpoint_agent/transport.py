@@ -7,7 +7,8 @@ from typing import Protocol
 
 import httpx
 
-from app.response.agent_wire import TIMING_HEALTH_HEADER, TIMING_NONCE_HEADER, TimingHealth, valid_timing_nonce
+from app.response.action_protocol import MAX_ENVELOPE_BYTES
+from app.response.agent_wire import TIMING_HEALTH_HEADER, TIMING_NONCE_HEADER, TimingHealth, agent_uuid, valid_timing_nonce
 
 from .config import (
     AgentConfig, AgentCredential, AgentError, ConfigurationError, ConnectionProfile, _check_local_ca_file, _local_ca_path,
@@ -126,3 +127,25 @@ class HttpsTransport:
             if rejection is not None:
                 return rejection
             raise NetworkError("response agent HTTPS request failed") from None
+
+
+class ManagedExecutionTransport(HttpsTransport):
+    """Authenticated command routes for explicitly configured managed runtimes."""
+
+    async def post(self, path: str, body: bytes, *, bearer: str | None, response_limit: int) -> AgentReply:
+        if path == POLL:
+            limit = MAX_ENVELOPE_BYTES
+        elif path.startswith(AGENT_ROOT + "/actions/"):
+            action, separator, operation = path.removeprefix(AGENT_ROOT + "/actions/").partition("/")
+            try:
+                if not separator or operation not in {"ack", "result"}:
+                    raise ValueError
+                agent_uuid(action)
+            except ValueError:
+                raise ProtocolError("unsupported managed execution operation") from None
+            limit = MAX_METADATA_BYTES
+        else:
+            return await super().post(path, body, bearer=bearer, response_limit=response_limit)
+        if bearer is None or response_limit != limit:
+            raise ProtocolError("invalid managed execution request")
+        return await self._send(path, body, bearer=bearer, response_limit=response_limit)
