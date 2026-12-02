@@ -7,7 +7,10 @@ import os
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import JSONResponse
 from psycopg import Error as PostgresError
 from redis import Redis, RedisError
 
@@ -117,6 +120,16 @@ def _require_redis():
             raise AcceptanceStartupError("isolated Redis unavailable")
 
 
+async def _secure_validation_error_handler(request: Request, exc: RequestValidationError):
+    """Keep authentication inputs out of validation error responses."""
+    path = request.url.path.rstrip("/")
+    if path == "/api/v1/auth" or path.startswith("/api/v1/auth/"):
+        return JSONResponse(status_code=422,
+                            content={"detail": "Invalid authentication request"},
+                            headers={"Cache-Control": "no-store"})
+    return await request_validation_exception_handler(request, exc)
+
+
 def create_app():
     """Compose only the existing scan path on a new application, never app.main."""
     try:
@@ -130,6 +143,7 @@ def create_app():
 
         application = FastAPI(title="IntelSOC disposable scan acceptance", docs_url=None,
                               redoc_url=None, openapi_url=None)
+        application.add_exception_handler(RequestValidationError, _secure_validation_error_handler)
         for router in (health_router, auth.router, response.router, response_agents.router):
             application.include_router(router, prefix="/api/v1")
         configure_disposable_linux_scan(application, connect=connect, **scope)
