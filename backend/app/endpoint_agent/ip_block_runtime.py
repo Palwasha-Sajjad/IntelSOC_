@@ -175,14 +175,16 @@ class ManagedIPRuntime:
         self._journal.mark_primary_completed(*scope, completion)
         return True
 
-    async def _withdraw(self) -> None:
+    async def _withdraw(self) -> bool:
         if not self._advertised:
-            return
-        self._advertised = False
+            return True
         try:
             await self._client.heartbeat(self._credential)
         except (AgentError, OSError):
             log.warning("Managed IP capability withdrawal was not confirmed")
+            return False
+        self._advertised = False
+        return True
 
     async def _recover_committed(self, stop) -> bool:
         """Retrieve only committed confirmation, even if new execution is ineligible."""
@@ -283,10 +285,12 @@ class ManagedIPRuntime:
                         ready = False
                     if paused or not ready:
                         ready = False
-                        await self._withdraw()
+                        if not await self._withdraw():
+                            paused = True
                 elif ready:
                     ready = False
-                    await self._withdraw()
+                    if not await self._withdraw():
+                        paused = True
                 next_poll = clock() + min(polling.maximum, delay + uniform(0, 0.5))
             try:
                 await wait_for(stop.wait(), timeout=max(0, min(next_heartbeat, next_poll) - clock()))

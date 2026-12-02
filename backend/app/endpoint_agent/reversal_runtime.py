@@ -14,7 +14,7 @@ from app.response.reversal_protocol import (
 )
 
 from .client import AgentClient, _json_response
-from .config import AgentCredential, AgentError, ConfigurationError
+from .config import AgentCredential, AgentError, ConfigurationError, validate_action_platform
 from .ip_block_actuator import NativeIPChangeError
 from .journal import ExecutionJournal, JournalError
 from .restriction_peers import RestrictionPeerAdapter
@@ -48,6 +48,10 @@ class ReversalClient(AgentClient):
         if (binding.action.device_id, binding.credential_id, binding.journal_id) != (
                 self.config.device_id, credential.identifier, journal_id):
             raise ProtocolError("reversal offer is addressed to a different endpoint")
+        try:
+            validate_action_platform(binding.action, self._platform)
+        except ValueError:
+            raise ProtocolError("reversal offer does not match the endpoint platform") from None
         return binding, wire
 
     async def acknowledge_reversal(self, credential, offered, original):
@@ -107,6 +111,7 @@ class ManagedReversalRuntime:
                 or type(observer_trust) is not TrustedActionKeys or observer_trust.get(observer_key_id) is None
                 or client.config.trusted_keys.get(observer_key_id) is not None
                 or type(accepted_actions) is not frozenset or not accepted_actions
+                or ActionType.UNISOLATE_HOST in accepted_actions
                 or any(type(action) is not ActionType or action not in ROLLBACK_TYPES.values()
                        for action in accepted_actions)
                 or not all(callable(fn) for fn in (inspect_ownership, execute, observe_outcome))):
