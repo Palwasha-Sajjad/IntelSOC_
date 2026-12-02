@@ -178,3 +178,54 @@ def test_systemd_pilot_restart_budget_preserves_separate_sandboxed_identities():
         if role == "observer":
             assert service["InaccessiblePaths"] == "/var/lib/intelsoc-response"
             assert service["RestrictAddressFamilies"] == "AF_UNIX"
+
+
+@pytest.mark.parametrize("case,expected", [("valid", 0), ("enabled", 2), ("wrong_uid", 2),
+                                           ("legacy", 2), ("shared_key", 2)])
+def test_explicit_linux_observer_pin_never_starts_execution(monkeypatch, capsys, case, expected):
+    import os
+    from pathlib import Path
+    import runpy
+    import sys
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from app.endpoint_agent import __main__ as cli, lab_scan_observer as observer
+    from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN
+
+    launcher = Path(__file__).resolve().parents[2] / "deployment/response/launch-managed-linux.py"
+    main = runpy.run_path(str(launcher))["main"]
+    monkeypatch.setitem(main.__globals__, "sys", SimpleNamespace(
+        platform="linux", flags=SimpleNamespace(isolated=True), dont_write_bytecode=True,
+        path=[], argv=[launcher.name, "observer-pin"], stderr=sys.stderr,
+    ))
+    monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(
+        getpwnam=lambda name: SimpleNamespace(pw_uid={"intelsoc-response": 1001,
+                                                     "intelsoc-scan-observer": 1002}[name]),
+    ))
+    monkeypatch.setattr(os, "geteuid", lambda: 1001 if case == "wrong_uid" else 1002, raising=False)
+    config = SimpleNamespace(server_url="https://disposable.fixture.invalid", device_id=uuid4(),
+                             trusted_keys=Mock())
+    config.trusted_keys.get.return_value = object() if case == "shared_key" else None
+    monkeypatch.setenv("INTELSOC_RESPONSE_PILOT_ORIGIN", config.server_url)
+    monkeypatch.setenv("INTELSOC_RESPONSE_PILOT_CREDENTIAL_ID", str(uuid4()))
+    monkeypatch.setenv("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT", "1" if case == "enabled" else "0")
+    if case == "legacy":
+        config.server_url, config.device_id = LAB_ORIGIN, observer.PILOT_DEVICE
+        monkeypatch.delenv("INTELSOC_RESPONSE_PILOT_ORIGIN")
+        monkeypatch.delenv("INTELSOC_RESPONSE_PILOT_CREDENTIAL_ID")
+    monkeypatch.setattr(cli, "_configuration", Mock(return_value=config))
+    initialize = Mock(return_value=("a" * 64, "public-fixture-key"))
+    monkeypatch.setattr(observer, "initialize_observer", initialize)
+    load = Mock(side_effect=AssertionError("provisioning must not load agent credentials"))
+    serve = Mock(side_effect=AssertionError("provisioning must not start observer"))
+    monkeypatch.setattr(cli, "_load_credential", load)
+    monkeypatch.setattr(observer, "serve_once", serve)
+    assert main() == expected
+    load.assert_not_called()
+    serve.assert_not_called()
+    if case in {"valid", "shared_key"}:
+        initialize.assert_called_once_with(Path("/var/lib/intelsoc-scan-observer"), 1001)
+    else:
+        initialize.assert_not_called()
+    assert ("public-fixture-key" in capsys.readouterr().out) == (expected == 0)
