@@ -146,7 +146,7 @@ For a separately authorized clean Linux endpoint, set `INTELSOC_RESPONSE_PILOT_O
 to the exact enrolled HTTPS origin and `INTELSOC_RESPONSE_PILOT_CREDENTIAL_ID`
 to the active credential UUID in the protected managed-scan configuration.
 Both roles use the same device UUID, signing trust and approved action UUID.
-Keep the legacy recovery grant unset for this mode. Use the existing responder
+Keep the legacy recovery grant unset for this mode. On a separate authorized disposable Linux host, the managed launcher also supports `observer-pin` under the dedicated observer identity, with the explicit origin and credential scope configured and the managed scan flag disabled. This mode performs the existing protected fixture preflight and initializes or reuses the observer-only key, reporting only its public pin and public key. It does not load the agent credential, start the listener or poll for an action. Never run this provisioning mode on an accepted main-system installation. Use the existing responder
 environment, enrollment workflow and protected journal provisioning. The
 Fluent Bit installers and their services are independent of this release.
 
