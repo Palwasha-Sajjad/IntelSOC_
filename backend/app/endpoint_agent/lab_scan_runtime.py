@@ -356,7 +356,9 @@ class LabScanRuntime:
                 await heartbeat.heartbeat(credential)
             except _FAILURES as error:
                 self._failed(error)
-                if result is ScanStep.DELIVERY_PROBE_PASSED:
+                # A failed withdrawal can leave stale readiness at the server.
+                # Stop managed polling even if no instruction was delivered.
+                if result in {ScanStep.DELIVERY_PROBE_PASSED, ScanStep.NO_DELIVERY}:
                     result = ScanStep.RECONCILIATION_REQUIRED
             else:
                 if probe:
