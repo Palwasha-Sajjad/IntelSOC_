@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import FastAPI
 from psycopg import Error as PostgresError
+from redis import Redis, RedisError
 
 from app.response.action_protocol import TrustedActionKeys
 from app.response.action_signing_keys import load_action_signing_key
@@ -104,6 +105,18 @@ def _require_fresh_scope(connect, *, action_id, device_id, credential_id, approv
             raise AcceptanceStartupError("disposable database scope is not eligible")
 
 
+def _require_redis():
+    """Check the configured acceptance Redis without writing keys."""
+    from app.core.config import get_redis_config
+
+    settings = get_redis_config()
+    if settings.get("host") != "127.0.0.1" or settings.get("port") != 26380:
+        raise AcceptanceStartupError("isolated Redis configuration changed")
+    with Redis(**settings) as client:
+        if client.ping() is not True:
+            raise AcceptanceStartupError("isolated Redis unavailable")
+
+
 def create_app():
     """Compose only the existing scan path on a new application, never app.main."""
     try:
@@ -111,6 +124,7 @@ def create_app():
         connect = _configured_connection()
         _require_fresh_scope(connect, **{name: scope[name] for name in
                                        ("action_id", "device_id", "credential_id", "approver_id")})
+        _require_redis()
         from app.api.routes import auth, response, response_agents
         from app.api.routes.health import router as health_router
 
@@ -120,6 +134,6 @@ def create_app():
             application.include_router(router, prefix="/api/v1")
         configure_disposable_linux_scan(application, connect=connect, **scope)
         return application
-    except (KeyError, ValueError, OSError, PostgresError, WorkerConnectionConfigurationError,
+    except (KeyError, ValueError, OSError, PostgresError, RedisError, WorkerConnectionConfigurationError,
             AcceptanceStartupError):
         raise AcceptanceStartupError("disposable scan startup rejected; verify isolated prerequisites") from None
