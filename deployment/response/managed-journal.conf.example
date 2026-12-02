@@ -1,0 +1,5 @@
+# Use the currently protected journal for the same enrolled acceptance device.
+# Provision these two settings through the existing administrator-managed
+# systemd EnvironmentFile or SCM REG_MULTI_SZ. Abort on unset values.
+# INTELSOC_RESPONSE_JOURNAL_PATH=<absolute existing protected SQLite path>
+# INTELSOC_RESPONSE_JOURNAL_INSTANCE=<existing pinned instance UUID>
