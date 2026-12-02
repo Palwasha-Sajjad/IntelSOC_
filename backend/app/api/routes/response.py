@@ -1,6 +1,7 @@
 """Authenticated operator API for response actions, policies and audit."""
 
 from collections.abc import Callable
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -161,6 +162,39 @@ def configure_ssh_device(
     return JSONResponse({
         "device_id": str(result.device_id), "revision": result.revision, "enabled": result.configuration.enabled,
     }, headers=NO_STORE)
+
+
+class SSHJobView(BaseModel):
+    job_id: UUID
+    action_id: UUID
+    device_id: UUID
+    state: str
+    reconciled_at: datetime | None
+
+
+def _disposable_ssh_worker(service: SSHExecutionService):
+    from app.workers.response_ssh_worker import SSHResponseWorker
+
+    try:
+        return SSHResponseWorker.disposable_windows(service)
+    except (OSError, KeyError, ValueError):
+        raise _error(503, "unavailable", "Disposable Windows SSH execution is unavailable") from None
+
+
+@router.post("/ssh/actions/{action_id}/assign", response_model=SSHJobView)
+def assign_disposable_ssh_action(
+    action_id: UUID, operator: MutationOperator,
+    service: Annotated[SSHExecutionService, Depends(get_ssh_execution_service)],
+):
+    return _invoke(_disposable_ssh_worker(service).enqueue, operator, action_id)
+
+
+@router.post("/ssh/actions/{action_id}/jobs/{job_id}/quiescence-review", response_model=SSHJobView)
+def review_disposable_ssh_job(
+    action_id: UUID, job_id: UUID, body: ReasonRequest, operator: MutationOperator,
+    service: Annotated[SSHExecutionService, Depends(get_ssh_execution_service)],
+):
+    return _invoke(_disposable_ssh_worker(service).reconcile_process, operator, action_id, job_id, body.reason)
 
 
 @router.get("/actions", response_model=list[ActionView])

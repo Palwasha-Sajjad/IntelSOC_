@@ -633,6 +633,8 @@ def test_safe_error_and_router_inventory(api):
     }
     assert routes_in_app == {
         ("PUT", "/ssh/devices/{device_id}"),
+        ("POST", "/ssh/actions/{action_id}/assign"),
+        ("POST", "/ssh/actions/{action_id}/jobs/{job_id}/quiescence-review"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reversal"),
         ("GET", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reviews"),

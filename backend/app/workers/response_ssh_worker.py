@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -13,6 +14,7 @@ from app.response.domain import ActionType, ExecutionState
 from app.response.service import ResponseConflict, ResponseForbidden, ResponseNotFound, ResponseStorageError
 from app.response.ssh_execution import DEFINITIVE_OUTCOMES, SSHClaim, SSHDevice, SSHExecutionService, SSHJob
 from app.response.ssh_transport import ProbeResult, ProbeStatus, SSHTransport
+from app.response.ssh_windows_process import ProcessOperation, ProcessPhase, ProcessTiming, WindowsProcessFixture
 from app.workers.response_worker import WorkerConnectionConfigurationError, _configured_connection
 
 
@@ -31,6 +33,10 @@ class SSHVerifiedResult:
             and type(self.state) is ExecutionState and self.state in DEFINITIVE_OUTCOMES
             and type(self.evidence_id) is UUID and self.evidence_id.int != 0
         )
+
+
+class ProcessPreparationDenied(RuntimeError):
+    """The process executor did not enter its effect-capable phase."""
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,7 @@ class SSHResponseWorker:
     def __init__(
         self, service: SSHExecutionService, public_keys: Path, *,
         handlers: Mapping[ActionType, SSHActionHandler] | None = None, transport: SSHTransport | None = None,
+        process_fixture: WindowsProcessFixture | None = None,
     ) -> None:
         if not public_keys.is_absolute() or not public_keys.is_dir():
             raise ValueError("an absolute worker public-identity directory is required")
@@ -63,6 +70,11 @@ class SSHResponseWorker:
         self._service = service
         self._transport = SSHTransport() if transport is None else transport
         self._handlers = dict(handlers or {})
+        self._process_fixture = process_fixture
+        if process_fixture is not None:
+            if type(process_fixture) is not WindowsProcessFixture or self._handlers:
+                raise ValueError("invalid disposable Windows action registry")
+            self._handlers = {ActionType.KILL_PROCESS: SSHActionHandler(self._execute_process, self._verify_process)}
         if any(type(action) is not ActionType or type(handler) is not SSHActionHandler
                for action, handler in self._handlers.items()):
             raise ValueError("invalid SSH action registry")
@@ -70,12 +82,27 @@ class SSHResponseWorker:
         self._owner = uuid4()
 
     def enqueue(self, principal, action_id: UUID) -> SSHJob:
-        return self._service._enqueue(principal, action_id, self._supported)
+        return self._service._enqueue(principal, action_id, self._supported, scope=self._process_fixture)
+
+    @classmethod
+    def disposable_windows(cls, service, public_keys: Path | None = None):
+        if (os.environ.get("POSTGRES_HOST") != "127.0.0.1" or os.environ.get("POSTGRES_PORT") != "25433"
+                or os.environ.get("POSTGRES_DB") != "intelsoc_response_acceptance"):
+            raise ValueError("the disposable PostgreSQL configuration is required")
+        keys = Path(os.environ["INTELSOC_SSH_WINDOWS_PUBLIC_KEYS"]) if public_keys is None else public_keys
+        return cls(service, keys, process_fixture=WindowsProcessFixture.from_environment())
+
+    def _read_identity_path(self, device: SSHDevice) -> Path:
+        identity = self._public_keys / (device.configuration.identity_ref + ".pub")
+        if identity.is_symlink() or not identity.is_file():
+            raise ValueError("worker identity is unavailable")
+        return identity
 
     def probe(self, device: SSHDevice, *, budget_seconds: float | None = None) -> ProbeResult:
         configuration = device.configuration
-        identity = self._public_keys / (configuration.identity_ref + ".pub")
-        if identity.is_symlink() or not identity.is_file():
+        try:
+            identity = self._read_identity_path(device)
+        except (OSError, ValueError):
             return ProbeResult(ProbeStatus.INVALID_CONFIGURATION)
         result = self._transport.probe_windows(configuration.target(identity), budget_seconds=budget_seconds)
         if result.status is ProbeStatus.VERIFIED and (
@@ -89,12 +116,47 @@ class SSHResponseWorker:
             return ProbeResult(ProbeStatus.IDENTITY_MISMATCH, result.exit_code)
         return result
 
-    def process_once(self) -> SSHJob | None:
-        recovered = self._service.reconcile_expired()
+    def _process_operation(self, phase, claim, deadline, **timing):
+        configuration = claim.device.configuration
+        target = configuration.target(self._read_identity_path(claim.device))
+        operation = ProcessOperation(phase, claim.job.job_id, self._process_fixture, claim.spec,
+                                     configuration.expected_sid, **timing)
+        return self._transport.windows_process(target, operation, budget_seconds=deadline - monotonic())
+
+    def _execute_process(self, claim: SSHClaim, deadline: float) -> None:
+        try:
+            result = self._process_operation(ProcessPhase.PREPARE, claim, deadline)
+            timing = ProcessTiming(**result)
+            if not self._service._may_start(claim):
+                raise TimeoutError("SSH execution authority changed")
+            cutoff = timing.cutoff(deadline)
+        except (OSError, TypeError, ValueError, ResponseStorageError):
+            raise ProcessPreparationDenied from None
+        self._process_operation(ProcessPhase.EXECUTE, claim, deadline, timing=timing, cutoff=cutoff)
+
+    def _verify_process(self, claim: SSHClaim, deadline: float) -> SSHVerifiedResult | None:
+        result = self._process_operation(ProcessPhase.OBSERVE, claim, deadline)
+        if result["status"] == "absent":
+            job = claim.job
+            return SSHVerifiedResult(job.job_id, job.action_id, job.device_id, ExecutionState.SUCCEEDED, uuid4())
+        return None
+
+    def reconcile_process(self, principal, action_id: UUID, job_id: UUID, reason: str) -> SSHJob:
+        if self._process_fixture is None:
+            raise ResponseForbidden("Windows process reconciliation is unavailable")
+        return self._service.reconcile_quiescent_process(
+            principal, action_id, job_id, reason, self._process_fixture,
+            lambda claim: self._process_operation(ProcessPhase.OBSERVE, claim, monotonic() + 15)["status"] == "absent",
+        )
+
+    def process_once(self, *, action_id: UUID | None = None) -> SSHJob | None:
+        if self._process_fixture is not None and action_id is None:
+            raise ValueError("one explicit disposable Windows action is required")
+        recovered = self._service.reconcile_expired(action_id=action_id)
         if recovered is not None or not self._supported:
             return recovered
         before_claim = monotonic()
-        claim = self._service._claim(self._supported, self._owner)
+        claim = self._service._claim(self._supported, self._owner, action_id=action_id, scope=self._process_fixture)
         if claim is None:
             return None
         job = claim.job
@@ -107,6 +169,8 @@ class SSHResponseWorker:
         handler = self._handlers[claim.spec.action_type]
         try:
             handler.execute(claim, deadline)
+        except ProcessPreparationDenied:
+            return self._service._finish(claim, ExecutionState.FAILED, "preflight_denied")
         except Exception:
             # An exception cannot establish whether work reached the remote side.
             return self._service._finish(claim, ExecutionState.UNKNOWN, "executor_unavailable")
@@ -137,13 +201,22 @@ class SSHResponseWorker:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--probe-device", required=True, type=UUID)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--probe-device", type=UUID)
+    operation.add_argument("--process-disposable-action", type=UUID)
     parser.add_argument("--public-keys", required=True, type=Path)
     args = parser.parse_args()
     try:
         service = SSHExecutionService(connect=_configured_connection())
-        worker = SSHResponseWorker(service, args.public_keys)
-        result = worker.probe(service.probe_configuration(args.probe_device))
+        if args.process_disposable_action is not None:
+            worker = SSHResponseWorker.disposable_windows(service, args.public_keys)
+            job = worker.process_once(action_id=args.process_disposable_action)
+            if job is None:
+                print(json.dumps({"status": "no_eligible_claim"}))
+                return 2
+            print(json.dumps({"job_id": str(job.job_id), "state": job.state, "outcome_code": job.outcome_code}))
+            return 0 if job.state == "SUCCEEDED" else 2
+        result = SSHResponseWorker(service, args.public_keys).probe(service.probe_configuration(args.probe_device))
     except (ResponseConflict, ResponseForbidden, ResponseNotFound, ResponseStorageError):
         print(json.dumps({"status": "device_or_storage_unavailable"}))
         return 2

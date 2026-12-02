@@ -115,7 +115,8 @@ class ExecutionRepository(AgentRepository):
         return self._one("""
             SELECT EXISTS (
                 SELECT 1 FROM public.response_ssh_jobs
-                WHERE action_id=%s OR (device_id=%s AND state IN ('CLAIMED','UNKNOWN'))
+                WHERE action_id=%s OR (device_id=%s AND
+                    (state='CLAIMED' OR (state='UNKNOWN' AND reconciled_at IS NULL)))
             ) AS busy
         """, (action_id, device_id))["busy"]
 
@@ -126,7 +127,8 @@ class ExecutionRepository(AgentRepository):
                 SELECT 1 FROM public.response_execution_attempts
                 WHERE device_id=%s AND state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
                 UNION ALL
-                SELECT 1 FROM public.response_ssh_jobs WHERE device_id=%s AND state IN ('CLAIMED','UNKNOWN')
+                SELECT 1 FROM public.response_ssh_jobs WHERE device_id=%s
+                  AND (state='CLAIMED' OR (state='UNKNOWN' AND reconciled_at IS NULL))
             ) AS busy
         """, (device_id, device_id))["busy"]
 
@@ -138,7 +140,8 @@ class ExecutionRepository(AgentRepository):
                 WHERE device_id=%s AND state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
                   AND NOT (attempt_id=%s AND state='UNKNOWN' AND outcome_code='lease_expired')
                 UNION ALL
-                SELECT 1 FROM public.response_ssh_jobs WHERE device_id=%s AND state IN ('CLAIMED','UNKNOWN')
+                SELECT 1 FROM public.response_ssh_jobs WHERE device_id=%s
+                  AND (state='CLAIMED' OR (state='UNKNOWN' AND reconciled_at IS NULL))
             ) AS busy
         """, (device_id, reviewed_attempt, device_id))["busy"]
 

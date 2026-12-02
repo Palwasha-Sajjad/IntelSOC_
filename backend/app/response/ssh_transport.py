@@ -177,9 +177,10 @@ class _Capture:
     limited: bool
 
 
-def _execute(arguments: list[str], timeout: float) -> _Capture:
-    with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          shell=False, close_fds=True) as child, ThreadPoolExecutor(max_workers=2) as readers:
+def _execute(arguments: list[str], timeout: float, payload: bytes | None = None) -> _Capture:
+    stdin = subprocess.PIPE if payload is not None else subprocess.DEVNULL
+    with subprocess.Popen(arguments, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          shell=False, close_fds=True) as child, ThreadPoolExecutor(max_workers=3) as readers:
         def read_bounded(stream):
             data = stream.read(_OUTPUT_LIMIT + 1)
             if len(data) > _OUTPUT_LIMIT:
@@ -188,6 +189,15 @@ def _execute(arguments: list[str], timeout: float) -> _Capture:
 
         stdout = readers.submit(read_bounded, child.stdout)
         stderr = readers.submit(read_bounded, child.stderr)
+        if payload is not None:
+            def send():
+                try:
+                    with child.stdin:
+                        child.stdin.write(payload)
+                except BrokenPipeError:
+                    pass
+
+            sent = readers.submit(send)
         timed_out = False
         try:
             child.wait(timeout=timeout)
@@ -199,6 +209,8 @@ def _execute(arguments: list[str], timeout: float) -> _Capture:
             child.kill()
             raise
         out, err = stdout.result(), stderr.result()
+        if payload is not None:
+            sent.result()
         return _Capture(child.returncode, out, err, timed_out, max(len(out), len(err)) > _OUTPUT_LIMIT)
 
 
@@ -231,7 +243,7 @@ def _identity(stdout: bytes) -> WindowsIdentity:
 class SSHTransport:
     """Run a fixed probe using public identity selection through the local SSH agent."""
 
-    def probe_windows(self, target: WindowsSSHTarget, *, budget_seconds: float | None = None) -> ProbeResult:
+    def _capture(self, target, budget_seconds, *, operation_payload=None):
         timeout = target.probe_timeout if budget_seconds is None else min(target.probe_timeout, budget_seconds)
         if timeout <= 0:
             return ProbeResult(ProbeStatus.PROBE_TIMEOUT)
@@ -249,7 +261,12 @@ class SSHTransport:
                 (directory / "identity.pub").write_bytes(identity + b"\n")
                 arguments = _openssh_arguments(target, directory)
                 try:
-                    capture = _execute(arguments, timeout)
+                    if operation_payload is None:
+                        capture = _execute(arguments, timeout)
+                    else:
+                        arguments.remove("-n")
+                        arguments[-1] = _windows_process_command()
+                        capture = _execute(arguments, timeout, operation_payload)
                 except OSError:
                     return ProbeResult(ProbeStatus.CLIENT_UNAVAILABLE)
         except (OSError, ValueError):
@@ -262,6 +279,12 @@ class SSHTransport:
             return ProbeResult(_ssh_failure(capture.stderr), capture.exit_code)
         if capture.exit_code:
             return ProbeResult(ProbeStatus.REMOTE_ERROR, capture.exit_code)
+        return capture
+
+    def probe_windows(self, target: WindowsSSHTarget, *, budget_seconds: float | None = None) -> ProbeResult:
+        capture = self._capture(target, budget_seconds)
+        if isinstance(capture, ProbeResult):
+            return capture
         try:
             observed = _identity(capture.stdout)
         except (ValueError, RecursionError):
@@ -271,6 +294,38 @@ class SSHTransport:
                 or observed.account.casefold() != f"{hostname}\\{target.username}".casefold()):
             return ProbeResult(ProbeStatus.IDENTITY_MISMATCH, capture.exit_code)
         return ProbeResult(ProbeStatus.VERIFIED, capture.exit_code, observed)
+
+    def windows_process(self, target: WindowsSSHTarget, operation, *, budget_seconds: float) -> dict:
+        """Only the fixed disposable-process operation can cross this boundary."""
+        from app.response.ssh_windows_process import ProcessOperation, decode_reply
+
+        if type(operation) is not ProcessOperation:
+            raise ValueError("invalid Windows process operation")
+        capture = self._capture(target, budget_seconds, operation_payload=operation.payload(target))
+        if isinstance(capture, ProbeResult):
+            raise OSError(capture.status.value)
+        return decode_reply(capture.stdout, operation.phase)
+
+
+def _windows_process_command() -> str:
+    from app.response.ssh_windows_process import fixed_script
+
+    digest = sha256(fixed_script()).hexdigest()
+    loader = (
+        "$ErrorActionPreference='Stop';"
+        "$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules');"
+        "$request=[Console]::In.ReadLine();"
+        "if($request -cnotmatch '^[A-Za-z0-9+/]{1,4094}={0,2}$'){throw 'request'};"
+        "$body=[Console]::In.ReadToEnd();"
+        "$hash=[Security.Cryptography.SHA256]::Create();"
+        "try{$actual=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-','')}"
+        "finally{$hash.Dispose()};"
+        f"if($actual -ine '{digest}'){{throw 'script'}};"
+        "& ([ScriptBlock]::Create($body))"
+    )
+    encoded = base64.b64encode(loader.encode("utf-16-le")).decode("ascii")
+    executable = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    return f"{executable} -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"
 
 
 def main() -> int:
