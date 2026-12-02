@@ -10,7 +10,7 @@ def main() -> int:
     if sys.platform != "linux" or not sys.flags.isolated or not sys.dont_write_bytecode or len(sys.argv) != 2:
         return 2
     role = sys.argv[1]
-    if role not in {"agent", "observer"}:
+    if role not in {"agent", "observer", "observer-pin"}:
         return 2
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pwd
@@ -19,7 +19,7 @@ def main() -> int:
     from app.endpoint_agent.client import AgentClient
     from app.endpoint_agent.config import AgentError
     from app.endpoint_agent.journal import ExecutionJournal
-    from app.endpoint_agent.lab_scan_observer import PILOT_CREDENTIAL, PILOT_DEVICE, serve_once
+    from app.endpoint_agent.lab_scan_observer import PILOT_CREDENTIAL, PILOT_DEVICE, initialize_observer, serve_once
     from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN, LabScanRuntime
     from app.endpoint_agent.managed_scan import ManagedObserverRuntime, ManagedScanRuntime
     from app.endpoint_agent.native_scan import ClamAVScan, ScanUnavailable, _protected_path
@@ -54,7 +54,19 @@ def main() -> int:
             asyncio.run(_run(AgentRuntime(AgentClient(config, HttpsTransport(config)), credential)))
             return 0
         observer_uid = pwd.getpwnam("intelsoc-scan-observer").pw_uid
-        if not enabled or min(agent_uid, observer_uid) <= 0 or agent_uid == observer_uid:
+        if min(agent_uid, observer_uid) <= 0 or agent_uid == observer_uid:
+            raise ValueError
+        if role == "observer-pin":
+            # Explicit disposable provisioning only; never poll or start an observer here.
+            stage = "observer_provisioning"
+            if not explicit_scope or enabled or os.geteuid() != observer_uid:
+                raise ValueError
+            pin, public = initialize_observer(Path("/var/lib/intelsoc-scan-observer"), agent_uid)
+            if config.trusted_keys.get(pin) is not None:
+                raise ValueError
+            print(f"Observer UID {observer_uid}\nObserver public pin {pin}\nObserver public key {public}")
+            return 0
+        if not enabled:
             raise ValueError
         stage = "pilot_scope"
         action = _parse_uuid(os.environ["INTELSOC_RESPONSE_PILOT_ACTION"])
