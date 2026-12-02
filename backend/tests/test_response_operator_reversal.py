@@ -54,7 +54,6 @@ def submission(api, monkeypatch):
 @pytest.mark.parametrize("kind,parameters", [
     (ActionType.BLOCK_IP, {"ip": "10.1.2.3"}),
     (ActionType.LOCK_USER, {"account_id": "uid:1101", "restriction": "pilot-account"}),
-    (ActionType.ISOLATE_HOST, {"profile": "pilot-isolation"}),
     (ActionType.SINKHOLE_DOMAIN, {"domain": "fixture.test", "profile": "pilot-hosts"}),
 ])
 def test_operator_reversal_maps_exact_original_and_only_returns_offer_metadata(submission, kind, parameters):
@@ -73,6 +72,14 @@ def test_operator_reversal_maps_exact_original_and_only_returns_offer_metadata(s
         "original_action_id": str(s.original_id), "original_attempt_id": str(s.attempt_id),
         "action_type": ROLLBACK_TYPES[kind].value, "state": "DISPATCHED",
         "offer_expires_at": binding.expires_at.isoformat().replace("+00:00", "Z")}
+
+
+def test_host_restoration_cannot_create_an_offer_without_an_accepted_recovery_path(submission):
+    s = submission
+    s.set_original(ActionType.ISOLATE_HOST, {"profile": "pilot-isolation"})
+    assert s.api.send("POST", s.path, json={"reason": "Restore the host"}).status_code == 403
+    s.reader.assert_not_called()
+    s.prepare.assert_not_called()
 
 
 @pytest.mark.parametrize("failure,expected", [

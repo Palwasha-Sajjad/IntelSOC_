@@ -154,6 +154,7 @@ primary and reversal providers. Managed IP peers use Linux kernel UID checks
 or Windows SID-restricted named pipes with a server-owner and a client-token
 check. Keep separate actuator and observer state, separate from the enrolled
 agent. The native ledger requires a private directory and private file.
+
 Managed Windows directories must have protected DACLs with access limited to
 the owning service SID and trusted local administrators. Unix state
 directories must use the service UID and mode 0700, with state files at 0600.
@@ -172,3 +173,32 @@ completion. A reported result without a signed confirmation stays unresolved.
 Managed recovery only retrieves a confirmation for the exact already-committed
 receipt. Keep the original Windows Defender attempt unresolved. The managed
 primary path does not close legacy scan records.
+
+## Native acceptance prerequisites
+
+For each action, use a separately authorized disposable Windows or Linux host,
+an explicitly approved fixture, the existing signed dispatch and timing gates,
+and independent native evidence. Start with an intact journal and resolve
+earlier uncertainty through the existing authorized procedure. Run stop or
+restart between claim and result once per supported platform, and check that
+confirmation recovery leaves the original execution history intact.
+
+| Action | Required evidence and recovery on the disposable host |
+| --- | --- |
+| `scan_endpoint` | On Windows correlate Defender start and completion events for the non-remediating fixture scan in the observer's signed receipt. On Linux use the protected ClamAV observer and verified scanner databases. Verify the original fixture hash. Missing completion leaves the attempt unresolved. |
+| `block_ip` | Use an isolated target peer. Verify both traffic directions and the exact owned firewall rules through an independent reader. Verify continued management access and expiry across actuator restart. |
+| `unblock_ip` | Verify exact original rule ownership, removal of both owned rules, restored peer traffic, and unchanged unrelated rules. |
+| `kill_process` | Use a held test process. Independently observe the exact PID, start time, executable and exit. Check signed confirmation recovery after a lost result response. |
+| `lock_user` | Use a dedicated disposable local SID or UID. Capture the enabled baseline, prove denial of the planned login path, and record the exact owned change generation independently. Verify management accounts separately. |
+| `unlock_user` | Require the same native change generation and exact committed primary receipt. Verify the original access state and protected controls. A disabled flag alone cannot authorize restoration. |
+| `sinkhole_domain` | Use an owned `.test` fixture with a known resolver baseline. Independently verify that both address families resolve to loopback through the client resolver, and that unrelated lookups still work. |
+| `unsinkhole_domain` | Verify the exact action marker, restore the recorded resolver baseline in both address families, and preserve unrelated mappings. |
+| `isolate_host` | Require a platform-native owned isolation policy, continuously verified HTTPS and management reachability, an independently reachable recovery console, and restart-safe local restoration tested with HTTPS disconnected. Verify new and existing flows in both address families. |
+| `unisolate_host` | Require an immutable baseline and exact policy ownership. Verify only the owned isolation policy is removed and that expected traffic, management, and any unrelated firewall policy survive manual reversal and crash recovery. |
+
+Host isolation and restoration are blocked at reservation or grant issuance
+while their native executors and recovery supervisors are missing. For the
+account and domain pairs, the next deployment gate is protected actuator and
+observer composition. Keep privileged changes and recovery state under the
+actuator identity, independent evidence under the observer identity, and
+credentials and the execution journal under the enrolled agent identity.

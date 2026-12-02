@@ -13,7 +13,7 @@ from .action_protocol import (
     _encode_base64url, _is_digest, _parse_time, _parse_uuid, _utc, _unique_object, _wire_time, _wire_uuid,
 )
 from .action_signing_keys import ActionSigningKey
-from .domain import ActionSpec, AuthorizationMode, ROLLBACK_TYPES, validate_action, validate_rollback
+from .domain import ActionSpec, ActionType, AuthorizationMode, ROLLBACK_TYPES, validate_action, validate_rollback
 
 
 _DOMAIN = b"IntelSOC:response-reversal:v1\x00"
@@ -173,6 +173,15 @@ def sign_reversal_ownership(binding: ReversalBinding, checked_at: datetime, obse
     payload = _ownership_payload(binding, checked_at, observer_key.key_id)
     signature = observer_key._private_key.sign(_OWNERSHIP_DOMAIN + _canonical_json(payload))
     return _canonical_json({"payload": payload, "signature": _encode_base64url(signature)})
+
+
+def domain_effect_digest(authorization: VerifiedActionAuthorization, authorization_digest: str) -> str:
+    """Identify the exact action-owned mapping after verifying its native marker."""
+    if (type(authorization) is not VerifiedActionAuthorization or not _is_digest(authorization_digest)
+            or authorization.action.action_type is not ActionType.SINKHOLE_DOMAIN):
+        raise ValueError("invalid domain ownership scope")
+    return sha256(_canonical_json({"attempt_id": str(authorization.attempt_id), "authorization_digest": authorization_digest,
+        "target": authorization.action.target_key, "local_identity": authorization.action.parameters.domain})).hexdigest()
 
 
 def verify_reversal_ownership(wire: bytes, trusted: TrustedActionKeys, *, binding: ReversalBinding,

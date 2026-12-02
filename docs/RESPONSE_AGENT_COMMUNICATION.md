@@ -38,4 +38,25 @@ the local record. The existing scan result contract continues to use its
 separate observer verification path. Deployment must configure a protected
 process observer and an authorized fixture before enabling process execution.
 
+## Disposable account and domain result confirmation
+
+`live_restriction` composes signed result processing for one manual `lock_user`
+or `sinkhole_domain` action and one action, device and credential scope.
+Configure a separate observer key and a protected source for the exact signed
+authorization bytes. Evidence requires a baseline captured before acknowledgement,
+a fresh observed restriction, the exact target and owner attempt, and unchanged
+protected controls. The `.test` domain profile requires independently resolved
+IPv4 and IPv6 loopback results after the change.
+
+For `unlock_user` and `unsinkhole_domain`, the protected observer verifies the
+primary receipt against the exact signed server completion. It compares
+current ownership with the original observation and signs restoration only
+when the target returns to its observed baseline. A disabled account alone
+does not establish ownership. Its collector must track the exact native
+change generation so a later unrelated disablement cannot authorize unlock.
+
+These contracts are available for isolated composition. Deployment still
+requires protected capture and actuator peers, durable ownership and expiry
+recovery, and controlled Windows and Linux native acceptance.
+
 The repository Caddyfile exposes these three exact POST operations on the endpoint listener with a 2048-byte limit. Enrollment and heartbeat keep their existing routes. Operator and agent administration stay on the private dashboard listener. A future deployment-kit update must add equivalent allowlists and limits and provision the trusted public keys. Actual delivery recovery, native execution and postcondition verification remain deferred.

@@ -10,7 +10,7 @@ from uuid import UUID
 from app.response.agent_service import AgentPrincipal
 from app.response.agent_state import availability
 from app.response.domain import (
-    Actor, ExecutionState, InvalidTransition, transition_execution,
+    ActionType, Actor, ExecutionState, InvalidTransition, transition_execution,
 )
 from app.response.execution_persistence import (
     AttemptIdentity, AttemptState, ExecutionAttempt, ExecutionRepository, OutcomeCode,
@@ -114,6 +114,8 @@ class ResponseExecutionService(ResponseService):
     def _eligibility(self, repo, action, identity, policy: ResponsePolicy, *, exclusive_device: bool = False) -> datetime:
         if action.execution_state is not ExecutionState.QUEUED or action.device_id != identity.device_id:
             raise ResponseConflict("response action is not eligible for reservation or issuance")
+        if action.action_type is ActionType.ISOLATE_HOST:
+            raise ResponseForbidden("host isolation has no accepted native recovery path")
         approval = self._require_execution_approval(repo, action)
         device = (self._bound_device(repo, identity, exclusive=True) if exclusive_device
                   else self._bound_device(repo, identity))
@@ -208,6 +210,8 @@ class ResponseExecutionService(ResponseService):
             self._bound_device(repo, identity)
             if attempt.acknowledged_at is not None:
                 return attempt
+            if action.action_type is ActionType.ISOLATE_HOST:
+                raise ResponseForbidden("host isolation has no accepted native recovery path")
             now = repo.now()
             self._require_live(attempt, now)
             if attempt.state is not AttemptState.DISPATCHED:

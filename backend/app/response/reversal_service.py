@@ -9,7 +9,7 @@ from app.services.auth_session_service import SESSION_IDLE_SECONDS
 
 from .action_protocol import MAX_LIFETIME, _utc
 from .action_signing_keys import ActionSigningKey
-from .domain import Actor, AuthorizationMode, ExecutionState, validate_action, validate_rollback
+from .domain import ActionType, Actor, AuthorizationMode, ExecutionState, validate_action, validate_rollback
 from .execution import ResponseExecutionService
 from .execution_persistence import AttemptState, OutcomeCode
 from .reversal_protocol import ReversalBinding, sign_reversal_binding
@@ -17,6 +17,11 @@ from .service import ResponseConflict, ResponseForbidden
 
 
 _AUDIT_SCOPE = UUID("cf94efaf-9350-44a0-8746-e5ebc2166f2c")
+
+
+def _require_native_reversal(action_type: ActionType) -> None:
+    if action_type is ActionType.UNISOLATE_HOST:
+        raise ResponseForbidden("host restoration has no accepted native recovery path")
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,7 @@ class ResponseReversalService(ResponseExecutionService):
     def issue_claim_grant(self, binding: ReversalBinding, principal) -> tuple[bytes, ReversalBinding]:
         if type(binding) is not ReversalBinding or type(self._signing_key) is not ActionSigningKey:
             raise ResponseForbidden("reversal signing is unavailable")
+        _require_native_reversal(binding.action.action_type)
         if not callable(self._ownership_verifier):
             raise ResponseForbidden("reversal ownership verification is unavailable")
         binding.payload(self._signing_key.key_id)

@@ -162,9 +162,7 @@ async def report_disposable_process(journal: ExecutionJournal, client: LabScanCl
     if receipt is None:
         return False
     if journal.primary_completion_enabled():
-        journal.record_primary_observation(action_id, attempt_id, receipt)
-        completion = await client.report_observed(action_id, attempt_id, credential, receipt, signed_completion=True)
-        return journal.mark_primary_completed(action_id, attempt_id, completion)
+        return await client.report_durable_primary(journal, credential, action_id, attempt_id, receipt)
     await client.report_observed(action_id, attempt_id, credential, receipt)
     return journal.mark_reported(action_id, attempt_id)
 
@@ -172,19 +170,10 @@ async def report_disposable_process(journal: ExecutionJournal, client: LabScanCl
 async def confirm_disposable_process(journal: ExecutionJournal, client: LabScanClient, credential: AgentCredential, *,
                                      approved_action: UUID) -> bool:
     """Read committed closure for an exact pending observation without polling or executing."""
-    if (type(journal) is not ExecutionJournal or type(client) is not LabScanClient or client.config is not journal._config
-            or type(approved_action) is not UUID or type(credential) is not AgentCredential):
+    if type(journal) is not ExecutionJournal or type(client) is not LabScanClient:
         return False
-    pending = journal.pending_primary_confirmation(action_type=ActionType.KILL_PROCESS)
-    if pending is None or pending[0] != approved_action:
-        return False
-    action_id, attempt_id, receipt = pending
-    entry = journal.get(action_id)
-    if entry is None or entry.authorization.credential_id != credential.identifier:
-        return False
-    completion = await client.report_observed(action_id, attempt_id, credential, receipt, signed_completion=True,
-                                              confirmation_only=True)
-    return journal.mark_primary_completed(action_id, attempt_id, completion)
+    return await client.confirm_durable_primary(journal, credential, approved_action=approved_action,
+                                                 action_type=ActionType.KILL_PROCESS)
 
 
 async def accept_disposable_process_delivery(journal: ExecutionJournal, client: LabScanClient,

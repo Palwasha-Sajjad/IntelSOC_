@@ -11,6 +11,7 @@ from uuid import UUID
 from app.response.action_protocol import MAX_ENVELOPE_BYTES, ActionAuthorizationError, _parse_time
 from app.response.agent_wire import agent_uuid
 from app.response.agent_state import HeartbeatReport
+from app.response.domain import ActionType
 from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
 from app.response.defender_timing import TIMED_ACK_HEADER, parse_signed_acknowledgement
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
@@ -185,6 +186,34 @@ class LabScanClient(AgentClient):
         if type(completion) is not str or not 0 < len(completion) <= MAX_PRIMARY_COMPLETION or not completion.isascii():
             raise ProtocolError("signed primary completion is unavailable")
         return completion.encode("ascii")
+
+    async def report_durable_primary(self, journal, credential, action, attempt, receipt) -> bool:
+        """Relay readback for an existing primary claim, closing it only with signed confirmation."""
+        if type(journal) is not ExecutionJournal or journal._config is not self.config or type(credential) is not AgentCredential:
+            return False
+        entry = journal.get(action)
+        if entry is None or entry.authorization.credential_id != credential.identifier:
+            return False
+        journal.record_primary_observation(action, attempt, receipt)
+        completion = await self.report_observed(action, attempt, credential, receipt, signed_completion=True)
+        return journal.mark_primary_completed(action, attempt, completion)
+
+    async def confirm_durable_primary(self, journal, credential, *, approved_action, action_type) -> bool:
+        """Retrieve exact committed closure without polling or starting native work."""
+        if (type(journal) is not ExecutionJournal or journal._config is not self.config
+                or type(approved_action) is not UUID or type(credential) is not AgentCredential
+                or type(action_type) is not ActionType):
+            return False
+        pending = journal.pending_primary_confirmation(action_type=action_type)
+        if pending is None or pending[0] != approved_action:
+            return False
+        action, attempt, receipt = pending
+        entry = journal.get(action)
+        if entry is None or entry.authorization.credential_id != credential.identifier:
+            return False
+        completion = await self.report_observed(action, attempt, credential, receipt, signed_completion=True,
+                                                confirmation_only=True)
+        return journal.mark_primary_completed(action, attempt, completion)
 
 
 class LabScanRuntime:

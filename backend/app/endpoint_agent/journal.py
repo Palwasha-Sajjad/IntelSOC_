@@ -40,7 +40,9 @@ _REVERSAL_SCHEMA_VERSION = 3
 _REVERSAL_COMPLETION_VERSION = 4
 _PRIMARY_COMPLETION_VERSION = 5
 _MAX_HISTORY_BYTES = 2048
-_PRIMARY_OBSERVATION_LIMITS = {ActionType.BLOCK_IP: MAX_IP_BLOCK_RECEIPT, ActionType.KILL_PROCESS: MAX_PRIMARY_OBSERVATION}
+_OBSERVED_PRIMARY_TYPES = {ActionType.KILL_PROCESS, ActionType.LOCK_USER, ActionType.SINKHOLE_DOMAIN}
+_PRIMARY_OBSERVATION_LIMITS = dict.fromkeys(_OBSERVED_PRIMARY_TYPES, MAX_PRIMARY_OBSERVATION)
+_PRIMARY_OBSERVATION_LIMITS[ActionType.BLOCK_IP] = MAX_IP_BLOCK_RECEIPT
 _SCHEMA = (
     """CREATE TABLE journal_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -577,7 +579,7 @@ class ExecutionJournal:
                 raise JournalAuthorizationError("invalid primary observation for action")
             if action_type is ActionType.BLOCK_IP and entry.state is _STATE.EXECUTING:
                 self._advance(db, entry, _STATE.OUTCOME_RECORDED, self._checked_now(), LocalObservation.EFFECT_UNVERIFIED)
-            elif (action_type is not ActionType.KILL_PROCESS or entry.state is not _STATE.OUTCOME_RECORDED
+            elif (action_type not in _OBSERVED_PRIMARY_TYPES or entry.state is not _STATE.OUTCOME_RECORDED
                   or entry.history[-1].code != LocalObservation.EFFECT_UNVERIFIED):
                 raise JournalConflict("primary observation requires an exact executing primary claim")
             existing = db.execute("SELECT receipt FROM primary_observations WHERE attempt_id=?", (str(attempt_id),)).fetchone()

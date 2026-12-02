@@ -495,10 +495,10 @@ def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: R
 
         if type(service) is not LabScanExecutionService:
             raise _error(403, "response_forbidden", "Independent pilot evidence is unavailable")
-        if service.process_completion_enabled:
+        if service.primary_completion_enabled:
             if body.outcome is not OutcomeCode.POSTCONDITION_VERIFIED:
-                raise _error(422, "invalid_request", "Invalid process outcome")
-            attempt, completion = _invoke(service.finalize_process, identity, agent,
+                raise _error(422, "invalid_request", "Invalid independent primary outcome")
+            attempt, completion = _invoke(service.finalize_observed_primary, identity, agent,
                 body.observer_receipt.encode("ascii"), confirmation_only=body.observer_confirmation_only)
             response.headers[PRIMARY_COMPLETION_HEADER] = completion.decode("ascii")
             return OutcomeAccepted(attempt_id=attempt.identity.attempt_id, state=attempt.state, outcome_verified=True)

@@ -61,6 +61,10 @@ action and attempt history before taking any further action. The default deploym
 protected `operator_scope_reader` only for independently accepted action pairs. The private
 Caddy route accepts only POST and limits the request to 24 KB.
 
+The catalog includes host isolation and restoration. Isolation refuses execution
+reservation and issuance. Restoration refuses an offer or claim grant until the
+native recovery path is implemented and accepted.
+
 ## Action request and response
 
 Creation requires `device_id`, `action_type`, `parameters`, `reason`, and an ISO timestamp `execution_deadline` that includes a time zone. It accepts optional UUIDs `incident_id` and `alert_id`, integer `mitigation_duration_seconds`, and Boolean `directly_authorized` (default `false`). An administrator can directly authorize an otherwise eligible request. An analyst can submit a pending request, review only within delegated policy and cannot review their own request. Cancellation retains the service's ownership and undispatched-state rules.

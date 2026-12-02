@@ -3830,6 +3830,127 @@ def test_postgres_process_exit_commits_exact_signed_confirmation(agent_communica
     assert audit.count("execution_outcome") == audit.count("execution_process_exit_verified") == 1
 
 
+@pytest.mark.parametrize("name", ["lock_user", "sinkhole_domain"])
+def test_postgres_restriction_and_restoration_require_independent_readback(agent_communication_world, operator_api,
+                                                                       monkeypatch, name):
+    from hashlib import sha256
+
+    from app.api.routes.response_agents import get_execution_service
+    from app.response.domain import ActionType
+    from app.response.execution import OutcomeBinding
+    from app.response.execution_persistence import OutcomeCode
+    from app.response.lab_scan_evidence import LabScanExecutionService
+    from app.response.primary_completion import PRIMARY_COMPLETION_HEADER
+    from app.response.restriction_evidence import (
+        RestrictionReadback, observe_restriction_ownership, observe_restriction_restoration, sign_restriction_outcome,
+    )
+    from app.response.reversal_exchange import OperatorReversalScope, ReversalExchangeService
+    from app.response.reversal_protocol import domain_effect_digest, read_reversal_authorization
+    from app.response.signed_actions import verify_action_envelope
+    from test_response_execution import ephemeral_dispatch_key
+
+    w = agent_communication_world
+    kind, domain = ActionType(name), name == "sinkhole_domain"
+    params = ({"domain": "fixture.test", "profile": "pilot-hosts"} if domain else
+              {"account_id": "uid:1550", "restriction": "pilot-account"})
+    original = w.response.create_manual(replace(w.request, action_type=kind, parameters=params,
+        duration_seconds=120, idempotency_key=f"scoped-{name}"), w.admin, directly_authorized=True)
+    w.response.queue(original.action_id)
+    w.agents.heartbeat(w.principal, heartbeat_report("linux").model_copy(update={"reported_capabilities": (name,)}))
+    identity = replace(w.identity, action_id=original.action_id, attempt_id=uuid4())
+    w.api_dispatch.reserve(identity, lease_seconds=60)
+    wire = w.api_dispatch.dispatch(identity)
+
+    def clock():
+        with w.connect() as connection:
+            return connection.execute("SELECT clock_timestamp()").fetchone()[0]
+
+    before = RestrictionReadback(clock(), original.target_key, False, "c" * 64, "d" * 64,
+                                 addresses=("192.0.2.20",) if domain else None)
+    signed = verify_action_envelope(wire, trusted_keys=w.trusted_keys, expected_device_id=w.device,
+        expected_credential_id=w.issued.credential_id, now=before.captured_at, protected_targets=ProtectedTargets())
+    digest = sha256(wire).hexdigest()
+    owned = domain_effect_digest(signed, digest) if domain else "e" * 64
+    observer, observer_trust = ephemeral_dispatch_key()
+    service = LabScanExecutionService.live_restriction(action_type=kind, scope=(original.action_id, w.device, w.issued.credential_id),
+        authorization_trust=w.trusted_keys, observer_trust=observer_trust, observer_key_id=observer.key_id,
+        read_envelope=lambda attempt: wire if attempt == identity.attempt_id else None,
+        completion_signer=w.signing_key, connect=w.connect)
+    monkeypatch.setitem(w.client.app.dependency_overrides, get_execution_service, lambda: service)
+    purl = f"{_AGENT_API}/actions/{original.action_id}"
+    body = {"attempt_id": str(identity.attempt_id)}
+    assert w.client.post(purl + "/ack", json=body, headers=w.headers).status_code == 200
+    with w.connect() as connection:
+        acknowledged = connection.execute("SELECT acknowledged_at FROM public.response_execution_attempts WHERE attempt_id=%s",
+                                          (identity.attempt_id,)).fetchone()[0]
+    applied = RestrictionReadback(clock(), original.target_key, True, "f" * 64, before.controls_digest, owned,
+                                 identity.attempt_id, ("127.0.0.1", "::1") if domain else None)
+    initial = OutcomeBinding(identity, OutcomeCode.POSTCONDITION_VERIFIED, digest, signed.issued_at, signed.expires_at, acknowledged)
+    secret_scope = {"authorization_trust": w.trusted_keys, "observer_key": observer}
+    receipt = sign_restriction_outcome(initial, wire, before, applied, **secret_scope)
+    data = body | {"outcome": "postcondition_verified", "observer_receipt": receipt.decode("ascii")}
+    rejected = w.client.post(purl + "/result", json=data | {"observer_confirmation_only": True}, headers=w.headers)
+    assert rejected.status_code == 409
+    accepted = w.client.post(purl + "/result", json=data, headers=w.headers)
+    assert accepted.status_code == 200 and accepted.json()["outcome_verified"] is True
+    completion = accepted.headers[PRIMARY_COMPLETION_HEADER].encode("ascii")
+    with w.connect() as connection:
+        completed = connection.execute("SELECT completed_at FROM public.response_execution_attempts WHERE attempt_id=%s",
+                                       (identity.attempt_id,)).fetchone()[0]
+    journal = uuid4()
+
+    def current_ownership(binding):
+        at = clock()
+        return observe_restriction_ownership(binding, initial, wire, receipt, completion, completed,
+            replace(applied, captured_at=at), observer_trust=observer_trust, now=at, **secret_scope)
+
+    reversal_type = ActionType.UNSINKHOLE_DOMAIN if domain else ActionType.UNLOCK_USER
+    exchange_service = ReversalExchangeService(device_id=w.device, connect=w.connect, signing_key=w.signing_key,
+        ownership_verifier=current_ownership, authorization_trust=w.trusted_keys, observer_trust=observer_trust,
+        observer_key_id=observer.key_id, operator_actions=frozenset({reversal_type}),
+        operator_scope_reader=lambda *_: OperatorReversalScope(w.issued.credential_id, journal, owned))
+    monkeypatch.setattr(operator_api.app.state, "response_reversal_exchange", exchange_service, raising=False)
+    monkeypatch.setattr(w.client.app.state, "response_reversal_exchange", exchange_service, raising=False)
+    requested = operator_api.send("admin", "POST", f"/actions/{original.action_id}/attempts/{identity.attempt_id}/reversal",
+                                  json={"reason": "Restore the disposable baseline"})
+    assert requested.status_code == 201 and requested.json()["action_type"] == reversal_type.value
+    offer = w.client.post(_AGENT_POLL, json={"reversal_journal_id": str(journal)}, headers=w.headers)
+    assert offer.status_code == 200
+    reversal_id, reversal_attempt = requested.json()["action_id"], requested.json()["attempt_id"]
+    rurl = f"{_AGENT_API}/actions/{reversal_id}"
+    grant_reply = w.client.post(rurl + "/ack", headers=w.headers,
+        json={"attempt_id": reversal_attempt, "reversal_offer_digest": sha256(offer.content).hexdigest()})
+    assert grant_reply.status_code == 200
+    grant = read_reversal_authorization(grant_reply.content, w.trusted_keys)
+    owned_now = replace(applied, captured_at=clock())
+    restored = replace(before, captured_at=clock())
+    final_receipt = observe_restriction_restoration(grant_reply.content, initial, wire, receipt, completion, completed,
+        owned_now, restored, observer_trust=observer_trust, now=restored.captured_at, **secret_scope)
+    final = w.client.post(rurl + "/result", json={"attempt_id": reversal_attempt, "outcome": "postcondition_verified",
+        "reversal_receipt": final_receipt.decode("ascii")}, headers=w.headers)
+    assert final.status_code == 200 and final.json()["state"] == "SUCCEEDED"
+    assert grant.original_attempt_id == identity.attempt_id and grant.owned_effect_digest == owned
+    assert w.response.get_action(original.action_id, w.admin).execution_state is ExecutionState.SUCCEEDED
+
+
+def test_postgres_unimplemented_host_isolation_cannot_reserve_or_dispatch(agent_communication_world):
+    from app.response.domain import ActionType
+
+    w = agent_communication_world
+    original = w.response.create_manual(replace(w.request, action_type=ActionType.ISOLATE_HOST,
+        parameters={"profile": "pilot-isolation"}, duration_seconds=60,
+        idempotency_key="blocked-host-isolation"), w.admin, directly_authorized=True)
+    w.response.queue(original.action_id)
+    w.agents.heartbeat(w.principal, heartbeat_report("linux").model_copy(update={"reported_capabilities": ("isolate_host",)}))
+    identity = replace(w.identity, action_id=original.action_id, attempt_id=uuid4())
+    with pytest.raises(ResponseForbidden, match="recovery path"):
+        w.api_dispatch.reserve(identity, lease_seconds=60)
+    assert w.client.post(_AGENT_POLL, headers=w.headers, json={}).status_code == 204
+    with w.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM public.response_execution_attempts WHERE action_id=%s",
+                                  (original.action_id,)).fetchone() == (0,)
+
+
 @pytest.mark.parametrize("different_actions", [False, True])
 def test_postgres_concurrent_agent_polls_serialize_per_device(agent_communication_world, monkeypatch, different_actions):
     w = agent_communication_world

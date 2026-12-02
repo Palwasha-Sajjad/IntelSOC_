@@ -19,7 +19,7 @@ from .reversal_protocol import (
     ReversalBinding, read_reversal_authorization, require_linked_reversal_grant, sign_reversal_binding,
     sign_reversal_completion, sign_reversal_offer, verify_reversal_observation, verify_reversal_ownership,
 )
-from .reversal_service import ResponseReversalService, _AUDIT_SCOPE
+from .reversal_service import ResponseReversalService, _AUDIT_SCOPE, _require_native_reversal
 from .service import ResponseAttemptNotFound, ResponseConflict, ResponseForbidden, _reason
 
 
@@ -74,6 +74,7 @@ class ReversalExchangeService(ResponseReversalService):
             action_type = ROLLBACK_TYPES.get(original.action_type)
             if action_type not in self._operator_actions:
                 raise ResponseForbidden("the reversal action is unavailable on this deployment")
+            _require_native_reversal(action_type)
             attempt = repo.get_attempt(original_id, attempt_id)
             if attempt is None:
                 raise ResponseAttemptNotFound("original reversal attempt was not found")
@@ -142,6 +143,7 @@ class ReversalExchangeService(ResponseReversalService):
         """Direct administrator approval and reservation, available only to trusted composition."""
         if type(requested) is not ReversalBinding:
             raise ValueError("invalid reversal request")
+        _require_native_reversal(requested.action.action_type)
         requested.payload(self._signing_key.key_id)
         if requested.action.device_id != self._device_id:
             raise ResponseForbidden("reversal observer is scoped to a different device")
@@ -241,6 +243,7 @@ class ReversalExchangeService(ResponseReversalService):
             self._bound_device(repo, identity)
             delivery = self._exchange(repo, identity)
             offer = self._offer(delivery, attempt)
+            _require_native_reversal(offer.action.action_type)
             if offer_digest != attempt.authorization_digest:
                 raise ResponseConflict("reversal acknowledgement does not match the delivered offer")
         checked = self._observe_ownership(offer)

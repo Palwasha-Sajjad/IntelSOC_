@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.response.domain import ExecutionState
+from app.response.domain import ActionType, ExecutionState
 from app.response.execution_persistence import AttemptState, OutcomeCode
 from app.response.reversal_protocol import verify_reversal_binding
 from app.response.reversal_service import ResponseReversalService, VerifiedReversalOwnership
@@ -62,7 +62,12 @@ def test_server_claim_grant_requires_current_approval_verified_original_and_exac
     monkeypatch.setattr(service, "_administrator", lambda *_: actor_id)
     monkeypatch.setattr(service, "_current_policy", lambda _: policy)
     monkeypatch.setattr(service, "_bound_device", lambda *_, **__: SimpleNamespace(criticality="low"))
-    if fault is not None:
+    if binding.action.action_type is ActionType.UNISOLATE_HOST:
+        with pytest.raises(ResponseForbidden, match="recovery path"):
+            service.issue_claim_grant(binding, principal)
+        verifier.assert_not_called()
+        repo.append_audit.assert_not_called()
+    elif fault is not None:
         with pytest.raises((ResponseForbidden, ResponseConflict)):
             service.issue_claim_grant(binding, principal)
         repo.append_audit.assert_not_called()

@@ -1,12 +1,13 @@
 """Apply one local account or domain change through existing journal claims."""
 
+from datetime import timedelta
 from hashlib import sha256
 from threading import Lock
 from uuid import UUID
 
-from app.response.action_protocol import _canonical_json
+from app.response.action_protocol import TrustedActionKeys
 from app.response.domain import AccountParameters, ActionType, AuthorizationMode, DomainParameters
-from app.response.reversal_protocol import read_reversal_authorization
+from app.response.reversal_protocol import domain_effect_digest, read_reversal_authorization, verify_reversal_ownership
 
 from .config import AgentError
 from .journal import ClaimedInstruction, ExecutionJournal, JournalError, JournalState, LocalObservation
@@ -22,7 +23,8 @@ class NativeTestRestrictions:
     """Native callbacks for a protected caller. Nothing registers these as capabilities."""
 
     def __init__(self, journal: ExecutionJournal, *, account: NativeTestAccount | None = None,
-                 domain: NativeTestDomain | None = None):
+                 domain: NativeTestDomain | None = None, account_ownership=None,
+                 observer_trust: TrustedActionKeys | None = None, observer_key_id: str | None = None):
         if (type(journal) is not ExecutionJournal or (account is None and domain is None)
                 or (account is not None and type(account) is not NativeTestAccount)
                 or (domain is not None and type(domain) is not NativeTestDomain)):
@@ -31,6 +33,11 @@ class NativeTestRestrictions:
         self._account = account
         self._domain = domain
         self._lock = Lock()
+        if (account_ownership is not None or observer_trust is not None or observer_key_id is not None) and (
+                account is None or not callable(account_ownership) or type(observer_trust) is not TrustedActionKeys
+                or observer_trust.get(observer_key_id) is None or journal._config.trusted_keys.get(observer_key_id) is not None):
+            raise ValueError("account reversal requires a separate pinned ownership observer")
+        self._account_ownership, self._observer_trust, self._observer_key_id = account_ownership, observer_trust, observer_key_id
 
     def _fixture(self, action):
         if action.mode is AuthorizationMode.MANUAL:
@@ -78,16 +85,24 @@ class NativeTestRestrictions:
         if auth.action.action_type not in {ActionType.LOCK_USER, ActionType.SINKHOLE_DOMAIN}:
             raise NativeRestrictionError("historical action does not establish a restriction")
         fixture = self._fixture(auth.action)
-        if type(fixture) is NativeTestDomain:
-            restricted = fixture.restricted(auth.action_id)
-            local_identity = fixture.domain
-        else:
-            restricted = fixture.restricted()
-            local_identity = fixture.name
-        if not restricted:
+        if type(fixture) is not NativeTestDomain:
+            raise NativeRestrictionError("account state alone does not establish ownership")
+        if not fixture.restricted(auth.action_id):
             raise NativeRestrictionError("native restriction is absent")
-        return sha256(_canonical_json({"attempt_id": str(auth.attempt_id), "authorization_digest": original.digest,
-                                      "target": auth.action.target_key, "local_identity": local_identity})).hexdigest()
+        return domain_effect_digest(auth, original.digest)
+
+    def _reversal_ownership(self, binding, original):
+        if binding.action.action_type is not ActionType.UNLOCK_USER:
+            return self.ownership_digest(original)
+        if self._account_ownership is None or type(self._fixture(original.authorization.action)) is not NativeTestAccount:
+            raise NativeRestrictionError("protected account ownership is unavailable")
+        checked = verify_reversal_ownership(self._account_ownership(binding, original), self._observer_trust,
+                                            binding=binding, observer_key_id=self._observer_key_id)
+        latest = self._journal._authenticated_bounds().latest
+        if (not max(binding.acknowledged_at, latest - timedelta(seconds=30)) <= checked <= latest
+                or self._account.restricted() is not True):
+            raise NativeRestrictionError("protected account ownership is stale or absent")
+        return binding.owned_effect_digest
 
     def restore(self, claim: ClaimedInstruction, grant, wire: bytes) -> None:
         """Use the existing signed reversal and exact owned-effect linkage."""
@@ -108,7 +123,7 @@ class NativeTestRestrictions:
                 original = self._journal.get(binding.original_action_id)
                 if original is None or original.state is not JournalState.REPORTED:
                     raise ValueError
-                effect = self.ownership_digest(original)
+                effect = self._reversal_ownership(binding, original)
                 binding.match_original(original.authorization, original._wire, effect)
                 self._journal._verify_reversal_claim(wire, binding, effect)
             except (AttributeError, JournalError, OSError, ValueError, NativeAccountError, NativeDomainError,
