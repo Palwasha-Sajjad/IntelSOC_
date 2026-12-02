@@ -150,6 +150,29 @@ Keep the legacy recovery grant unset for this mode. Use the existing responder
 environment, enrollment workflow and protected journal provisioning. The
 Fluent Bit installers and their services are independent of this release.
 
+For this disposable Linux mode, call `configure_disposable_linux_scan` from
+`app.response.lab_scan_evidence` on the isolated backend before serving requests.
+Use the disposable PostgreSQL connection factory and isolate the backend's
+session, Redis, worker and gateway configuration from the main system. Supply the
+exact action, device, active credential and approver UUIDs. Supply the signer,
+its independently pinned `signing_key_id` and `authorization_trust`, and the
+independent observer's `observer_key_id` and `observer_trust`. Never export either
+private key to the enrolled agent. The historical pilot still uses
+`configure_live_scan_pilot` with its existing signing pin and recovery rules.
+
+Provision a protected `pilot-file` fixture at the existing pinned path and hash,
+ClamAV and its protected signature database, a pinned private journal for the
+disposable device, and the separate observer identity with its protected key
+directory. Check the Linux clock against the isolated backend and verify that no
+earlier work is unresolved. Start the queue worker on that same database. Use the
+private dashboard to request one manual `scan_endpoint` with `profile` set to
+`pilot-file`. The configured administrator must approve a request created by a
+different operator. Allow only the authorized disposable endpoint to poll or
+send acknowledgement and result requests for that scan. Enable the managed scan
+flag only after an operator authorizes the controlled native test. If a receipt
+is unavailable or the lease expires, retain both the attempt and the journal;
+this disposable mode offers no recovery-grant bypass.
+
 The Common Response Agent packages have separate execution-disabled service
 entrypoints for Windows SCM and Linux systemd. See
 [Common Response Agent acceptance](../../docs/COMMON_RESPONSE_AGENT_ACCEPTANCE.md)

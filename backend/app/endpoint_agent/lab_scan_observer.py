@@ -23,15 +23,16 @@ from app.response.action_protocol import (
     verify_action_envelope,
 )
 from app.response.domain import ProtectedTargets
-from app.response.lab_scan_receipt import LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT, PILOT_FIXTURE, PILOT_FIXTURE_DIGEST, observed_clean_file
+from app.response.lab_scan_receipt import (
+    LINUX_PILOT_CREDENTIAL as PILOT_CREDENTIAL, LINUX_PILOT_DEVICE as PILOT_DEVICE,
+    LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT, PILOT_FIXTURE, PILOT_FIXTURE_DIGEST, observed_clean_file,
+)
 from app.response.scan_recovery_protocol import QUIESCENCE_DOMAIN
 
 from .native_scan import ClamAVScan, ScanUnavailable, _is_pilot_scan, _MAX_SCAN_SECONDS, _MAX_TARGET_BYTES, _REPORT_MARGIN_SECONDS
 from .trust import load_public_keys
 
 
-PILOT_DEVICE = UUID("fe9b9333-3c20-4812-9ea7-6dbed4b2bfbd")
-PILOT_CREDENTIAL = UUID("38bfae5f-bfaf-41e5-9b07-dae5574c6ec5")
 _MANIFEST_DIGEST = "1dda8aa4146c71c4c54126deb9619ec9d46ef3668d43494f2d87efecd1ae693b"
 _SIGNING_PINS = '["349b620b8110b8d7c3416161aad13f06691c4c1a0c33149c00132271a6984f08","b8fb8bc76ce852f5a083f56e2e613fb39812a51c916765e7d6aa60391f564ee3"]'
 

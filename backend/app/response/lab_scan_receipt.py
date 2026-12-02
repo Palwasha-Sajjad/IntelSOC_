@@ -1,5 +1,10 @@
 """Wire data shared by the isolated Linux scanner observer and backend verifier."""
 
+from uuid import UUID
+
+
+LINUX_PILOT_DEVICE = UUID("fe9b9333-3c20-4812-9ea7-6dbed4b2bfbd")
+LINUX_PILOT_CREDENTIAL = UUID("38bfae5f-bfaf-41e5-9b07-dae5574c6ec5")
 LIVE_RECEIPT_DOMAIN = b"IntelSOC:lab-clamav-observation:v2\x00"
 PILOT_FIXTURE = "/opt/intelsoc-scan-pilot/fixture.txt"
 PILOT_FIXTURE_DIGEST = "e36ca1e76a978296600346c18fedd5812fd6ff2b34b4a6d7130e20abbc716081"

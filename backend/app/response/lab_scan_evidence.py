@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -18,13 +19,14 @@ from .action_protocol import (
 from .action_signing_keys import ActionSigningKey
 from .agent_wire import valid_timing_nonce
 from .defender_timing import DefenderAcknowledgement, signed_acknowledgement
-from .domain import ActionType, AuthorizationMode, ProtectedTargets, ScanParameters
+from .domain import ActionType, Actor, AuthorizationMode, ProtectedTargets, ScanParameters
 from .execution import OutcomeBinding, ResponseExecutionService
 from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
 from .lab_defender_evidence import LabDefenderVerifier
 from .lab_defender_receipt import WINDOWS_PILOT_DEVICE
 from .lab_scan_receipt import (
-    LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT, PILOT_FIXTURE as PILOT_FIXTURE, PILOT_FIXTURE_DIGEST,
+    LINUX_PILOT_CREDENTIAL, LINUX_PILOT_DEVICE, LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT,
+    PILOT_FIXTURE as PILOT_FIXTURE, PILOT_FIXTURE_DIGEST,
     observed_clean_file as _observed_clean_file,
 )
 from .process_verification import ProcessExitVerifier
@@ -124,6 +126,12 @@ class LabClamAVVerifier:
         self._live = live
 
     def __call__(self, binding: OutcomeBinding) -> OutcomeCode | None:
+        return self._verify(binding, self._clock)
+
+    def verify_at(self, binding: OutcomeBinding, now: datetime) -> OutcomeCode | None:
+        return self._verify(binding, lambda: now)
+
+    def _verify(self, binding: OutcomeBinding, clock: Callable[[], datetime]) -> OutcomeCode | None:
         if type(binding) is not OutcomeBinding or binding.outcome is not OutcomeCode.POSTCONDITION_VERIFIED:
             return None
         identity = binding.identity
@@ -147,7 +155,7 @@ class LabClamAVVerifier:
             self._key.verify(_decode_base64url(receipt["signature"], 64), domain + _canonical_json(observation))
             started = _parse_time(observation["started_at"])
             completed = _parse_time(observation["completed_at"])
-            now = _utc(self._clock())
+            now = _utc(clock())
             if (not _inside_authorization(binding, started, completed)
                     or not timedelta(0) <= now - completed <= _MAX_RECEIPT_AGE):
                 return None
@@ -165,11 +173,31 @@ class LabScanExecutionService(ResponseExecutionService):
     """Lab composition for the existing result route, with no default verifier."""
 
     requires_defender_timing = False
+    _disposable_scope = None
 
     def __init__(self, verifier: LabClamAVVerifier | LabDefenderVerifier | ProcessExitVerifier, **kwargs):
         if type(verifier) not in (LabClamAVVerifier, LabDefenderVerifier, ProcessExitVerifier):
             raise ValueError("a pinned lab outcome verifier is required")
         super().__init__(outcome_verifier=verifier, **kwargs)
+
+    def agent_attempt_identity(self, action_id, attempt_id, principal):
+        if self._disposable_scope is not None:
+            self._disposable_scope.require_identity(action_id, principal)
+        return super().agent_attempt_identity(action_id, attempt_id, principal)
+
+    def _bound_device(self, repo, identity, *, exclusive=False):
+        device = super()._bound_device(repo, identity, exclusive=exclusive)
+        if self._disposable_scope is not None and device.platform != "linux":
+            raise ResponseForbidden("disposable scan requires a Linux device")
+        return device
+
+    def _lock_attempt(self, repo, identity):
+        if self._disposable_scope is not None:
+            self._disposable_scope.require_identity(identity.action_id, identity)
+        action, attempt = super()._lock_attempt(repo, identity)
+        if self._disposable_scope is not None:
+            self._disposable_scope.require_scan(action)
+        return action, attempt
 
     @classmethod
     def live_pilot(cls, trust, key_id, action_id, device_id, credential_id, *, defender_fixture_digest=None,
@@ -234,12 +262,12 @@ class LabScanExecutionService(ResponseExecutionService):
 
     def _verification_expiry(self, binding, lease_expires_at, now):
         expires = super()._verification_expiry(binding, lease_expires_at, now)
-        if self.requires_defender_timing or type(self._outcome_verifier) is ProcessExitVerifier:
+        if self._disposable_scope is not None or self.requires_defender_timing or type(self._outcome_verifier) is ProcessExitVerifier:
             return min(expires, binding.authorization_expires_at)
         return expires
 
     def _evaluate_outcome_verifier(self, verifier, binding, now):
-        if self.requires_defender_timing or type(verifier) is ProcessExitVerifier:
+        if self._disposable_scope is not None or self.requires_defender_timing or type(verifier) is ProcessExitVerifier:
             return verifier.verify_at(binding, now)
         return super()._evaluate_outcome_verifier(verifier, binding, now)
 
@@ -253,7 +281,9 @@ class LabScanExecutionService(ResponseExecutionService):
             attempt = super().report_outcome(identity, principal, outcome)
             if attempt.state is AttemptState.SUCCEEDED:
                 binding = self._outcome_binding(attempt, outcome)
-                if self._outcome_verifier(binding) is not outcome:
+                accepted = (self._outcome_verifier.verify_at(binding, attempt.completed_at)
+                            if self._disposable_scope is not None else self._outcome_verifier(binding))
+                if accepted is not outcome:
                     raise ResponseForbidden("independent pilot evidence does not match the completed attempt")
                 return attempt
             return self._verify_if_executing(identity, principal, outcome, attempt)
@@ -274,15 +304,51 @@ class LabScanExecutionService(ResponseExecutionService):
         return self.finalize_outcome(identity, principal, outcome, verification=verification)
 
 
+@dataclass(frozen=True)
+class _DisposableScanScope:
+    action_id: UUID
+    device_id: UUID
+    credential_id: UUID
+    approver_id: UUID
+
+    def require_identity(self, action_id, identity):
+        if (action_id, identity.device_id, identity.credential_id) != (self.action_id, self.device_id, self.credential_id):
+            raise ResponseForbidden("action is outside the disposable scan scope")
+
+    def require_scan(self, action):
+        if (action.action_id, action.device_id, action.action_type, action.authorization_mode, action.parameters,
+                action.target_key) != (self.action_id, self.device_id, ActionType.SCAN_ENDPOINT, AuthorizationMode.MANUAL,
+                                       {"profile": "pilot-file"}, "scan:pilot-file"):
+            raise ResponseForbidden("action is outside the disposable scan scope")
+
+
+def configure_disposable_linux_scan(app, *, observer_trust, observer_key_id, signing_key, authorization_trust,
+                                   signing_key_id, action_id, device_id, credential_id, approver_id, connect):
+    """Explicitly compose one independently pinned scan on a disposable app and database."""
+    from app.api.routes.response import get_response_service
+    from app.api.routes.response_agents import get_agent_service, get_execution_service, get_poll_service, get_reversal_exchange
+
+    if (any(type(value) is not UUID or not value.int for value in (action_id, device_id, credential_id, approver_id))
+            or device_id in {LINUX_PILOT_DEVICE, WINDOWS_PILOT_DEVICE} or credential_id == LINUX_PILOT_CREDENTIAL
+            or not callable(connect) or type(signing_key) is not ActionSigningKey
+            or signing_key_id != signing_key.key_id or signing_key_id == _PILOT_SIGNING_PIN
+            or type(authorization_trust) is not TrustedActionKeys or authorization_trust.get(signing_key_id) is None
+            or authorization_trust.get(observer_key_id) is not None
+            or type(observer_trust) is not TrustedActionKeys or observer_trust.get(signing_key_id) is not None
+            or any(key in app.dependency_overrides
+                   for key in (get_response_service, get_agent_service, get_poll_service, get_execution_service,
+                               get_reversal_exchange))):
+        raise ValueError("invalid disposable scan trust, scope or database configuration")
+    _configure_scan_routes(app, observer_trust=observer_trust, observer_key_id=observer_key_id, signing_key=signing_key,
+                           action_id=action_id, device_id=device_id, credential_id=credential_id,
+                           disposable_scope=_DisposableScanScope(action_id, device_id, credential_id, approver_id),
+                           connect=connect)
+
+
 def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_key, action_id, device_id, credential_id,
                               release_wire=None, release_trust=None, defender_fixture_digest=None,
                               authenticated_defender_timing=False, reconciliation_wire=None):
     """Explicit opt-in for the isolated lab application instance only."""
-    from app.api.routes.response_agents import get_execution_service, get_poll_service
-
-    from .dispatch import ResponseDispatchService
-    from .scan_recovery import admitted_predecessor, admitted_reconciled_predecessor
-
     if type(signing_key) is not ActionSigningKey or signing_key.key_id != _PILOT_SIGNING_PIN:
         raise ValueError("the pilot dispatch key must match the deployed trust pin")
     if (type(authenticated_defender_timing) is not bool
@@ -302,8 +368,56 @@ def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_k
             or not 0 < len(reconciliation_wire) <= 2048 or type(release_trust) is not TrustedActionKeys
             or release_trust.get(signing_key.key_id) is None or release_trust.get(observer_key_id) is not None):
         raise ValueError("the reconciled scan requires separate dispatch signing trust")
+    _configure_scan_routes(app, observer_trust=observer_trust, observer_key_id=observer_key_id, signing_key=signing_key,
+                           action_id=action_id, device_id=device_id, credential_id=credential_id, release_wire=release_wire,
+                           release_trust=release_trust, defender_fixture_digest=defender_fixture_digest,
+                           authenticated_defender_timing=authenticated_defender_timing, reconciliation_wire=reconciliation_wire)
+
+
+def _configure_scan_routes(app, *, observer_trust, observer_key_id, signing_key, action_id, device_id, credential_id,
+                           release_wire=None, release_trust=None, defender_fixture_digest=None,
+                           authenticated_defender_timing=False, reconciliation_wire=None, disposable_scope=None,
+                           connect=None):
+    from app.api.routes.response_agents import get_agent_service, get_execution_service, get_poll_service, get_reversal_exchange
+
+    from .agent_service import ResponseAgentService
+    from .dispatch import ResponseDispatchService
+    from .scan_recovery import admitted_predecessor, admitted_reconciled_predecessor
+    from .service import ResponseService
+
+    connections = {} if connect is None else {"connect": connect}
 
     class SingleScanDispatch(ResponseDispatchService):
+        def _current_policy(self, repo, *, write=False):
+            # Acquire the configured operator before the policy, action and device rows.
+            if (disposable_scope is not None
+                    and self._active_operator(repo, disposable_scope.approver_id) is not Actor.ADMINISTRATOR):
+                raise ResponseForbidden("the disposable scan approver must be a current administrator")
+            return super()._current_policy(repo, write=write)
+
+        def _bound_device(self, repo, identity, *, exclusive=False):
+            if disposable_scope is not None:
+                disposable_scope.require_identity(action_id, identity)
+            device = super()._bound_device(repo, identity, exclusive=exclusive)
+            if disposable_scope is not None and device.platform != "linux":
+                raise ResponseForbidden("disposable scan requires a Linux device")
+            return device
+
+        def dispatch(self, identity):
+            if disposable_scope is not None:
+                raise ResponseForbidden("disposable scan dispatch requires authenticated polling")
+            return super().dispatch(identity)
+
+        def _validate_execution_authority(self, repo, action, approval, device, policy):
+            if disposable_scope is not None:
+                disposable_scope.require_scan(action)
+                approver = approval["actor_user_id"]
+                if (approval["actor_type"] != "administrator" or type(action.requested_by) is not UUID
+                        or not action.requested_by.int or approver == action.requested_by
+                        or approver != disposable_scope.approver_id):
+                    raise ResponseForbidden("a separate current administrator must approve the disposable scan")
+            return super()._validate_execution_authority(repo, action, approval, device, policy)
+
         def _reconciled_predecessor(self, repo, identity, now):
             return admitted_reconciled_predecessor(repo, reconciliation_wire, release_trust,
                 device_id=identity.device_id, credential_id=identity.credential_id, next_action=action_id,
@@ -341,6 +455,14 @@ def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_k
 
     service = LabScanExecutionService.live_pilot(observer_trust, observer_key_id, action_id, device_id, credential_id,
                                                defender_fixture_digest=defender_fixture_digest,
-                                               defender_timing_signer=signing_key if authenticated_defender_timing else None)
+                                               defender_timing_signer=signing_key if authenticated_defender_timing else None,
+                                               **connections)
+    service._disposable_scope = disposable_scope
     app.dependency_overrides[get_execution_service] = lambda: service
-    app.dependency_overrides[get_poll_service] = lambda: SingleScanDispatch(signing_key=signing_key)
+    app.dependency_overrides[get_poll_service] = lambda: SingleScanDispatch(signing_key=signing_key, **connections)
+    if disposable_scope is not None:
+        from app.api.routes.response import get_response_service
+
+        app.dependency_overrides[get_agent_service] = lambda: ResponseAgentService(connect=connect)
+        app.dependency_overrides[get_response_service] = lambda: ResponseService(connect=connect)
+        app.dependency_overrides[get_reversal_exchange] = lambda: None
