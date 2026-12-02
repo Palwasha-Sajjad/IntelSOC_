@@ -246,6 +246,8 @@ class ResponseExecutionService(ResponseService):
         target = self._result_state(outcome)
         with self._transaction() as (_, repo):
             action, attempt = self._lock_attempt(repo, identity)
+            if getattr(action, "original_action_id", None) is not None:
+                raise ResponseForbidden("signed reversal requires the scoped exchange")
             self._bound_device(repo, identity)
             if attempt.outcome_code is not None:
                 if attempt.outcome_code is outcome:

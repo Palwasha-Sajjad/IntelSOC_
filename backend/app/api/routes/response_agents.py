@@ -348,13 +348,17 @@ def require_communication_agent(request: Request, service: AgentService) -> Agen
     return _agent_call(service.authenticate_communication, _bearer_credential(request), operation)
 
 
-def get_execution_service(request: Request) -> ResponseExecutionService:
+def _configured_ip_service(request: Request):
     from app.response.dispatch import ResponseDispatchService
 
     configured = getattr(request.app.state, "response_ip_execution_service", None)
     if type(configured) is ResponseDispatchService and configured.ip_block_start_enabled:
         return configured
-    return ResponseExecutionService()
+    return None
+
+
+def get_execution_service(request: Request) -> ResponseExecutionService:
+    return _configured_ip_service(request) or ResponseExecutionService()
 
 
 def _require_reversal_exchange(exchange):
@@ -363,7 +367,15 @@ def _require_reversal_exchange(exchange):
     return exchange
 
 
-def get_poll_service():
+CommunicationAgent = Annotated[AgentPrincipal, Depends(require_communication_agent)]
+
+
+def get_poll_service(request: Request, body: PollRequest, _agent: CommunicationAgent):
+    if body.reversal_journal_id is not None:
+        return None
+    configured = _configured_ip_service(request)
+    if configured is not None:
+        return configured
     # Signing is loaded only for authenticated polling. Enrollment and startup
     # retain their existing dependency boundaries.
     try:
@@ -377,7 +389,6 @@ def get_poll_service():
         raise _error(503, "signing_unavailable", "Response authorization signing unavailable") from None
 
 
-CommunicationAgent = Annotated[AgentPrincipal, Depends(require_communication_agent)]
 ExecutionService = Annotated[ResponseExecutionService, Depends(get_execution_service)]
 communication_router = APIRouter(route_class=CommunicationRoute)
 
@@ -427,9 +438,10 @@ def poll(body: PollRequest, agent: CommunicationAgent, service=Depends(get_poll_
 def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, response: Response,
                 agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if sum(value is not None for value in (body.reversal_offer_digest, body.observer_timing_nonce,
+                                           body.ip_block_nonce, body.restriction_nonce)) > 1:
+        raise _error(422, "invalid_request", "Conflicting execution acknowledgement")
     if body.reversal_offer_digest is not None:
-        if any(nonce is not None for nonce in (body.observer_timing_nonce, body.ip_block_nonce, body.restriction_nonce)):
-            raise _error(422, "invalid_request", "Invalid reversal acknowledgement")
         exchange = _require_reversal_exchange(reversal)
         identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)
         wire = _invoke(exchange.acknowledge_delivery, identity, agent, body.reversal_offer_digest)
@@ -438,8 +450,6 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
     if body.restriction_nonce is not None or getattr(service, "requires_restriction_start", False) is True:
         from app.response.lab_scan_evidence import LabScanExecutionService
 
-        if body.observer_timing_nonce is not None or body.ip_block_nonce is not None:
-            raise _error(422, "invalid_request", "Conflicting restriction acknowledgement")
         if type(service) is not LabScanExecutionService or not valid_timing_nonce(body.restriction_nonce):
             raise _error(403, "response_forbidden", "Protected restriction acknowledgement required")
         attempt, proof = _invoke(service.acknowledge_restriction, identity, agent, body.restriction_nonce)
@@ -447,8 +457,6 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
     elif body.ip_block_nonce is not None:
         from app.response.dispatch import ResponseDispatchService
 
-        if body.observer_timing_nonce is not None:
-            raise _error(422, "invalid_request", "Conflicting execution acknowledgement")
         if type(service) is not ResponseDispatchService or not service.ip_block_start_enabled:
             raise _error(403, "response_forbidden", "IP block start permit unavailable")
         attempt, proof = _invoke(service.acknowledge_ip_block, identity, agent, body.ip_block_nonce)
@@ -469,6 +477,9 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
 def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: Response,
                    agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
+    if sum(receipt is not None for receipt in (body.observer_receipt, body.ip_block_receipt,
+                                               body.reversal_receipt)) > 1:
+        raise _error(422, "invalid_request", "Conflicting execution evidence")
     if body.observer_confirmation_only and body.observer_receipt is None:
         raise _error(422, "invalid_request", "Missing observer receipt")
     if body.ip_block_confirmation_only and body.ip_block_receipt is None:
@@ -476,9 +487,8 @@ def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: R
     if body.ip_block_receipt is not None:
         from app.response.dispatch import ResponseDispatchService
 
-        if (body.observer_receipt is not None or body.reversal_receipt is not None
-                or body.reversal_confirmation_only or body.outcome is not OutcomeCode.POSTCONDITION_VERIFIED):
-            raise _error(422, "invalid_request", "Conflicting IP block result evidence")
+        if body.outcome is not OutcomeCode.POSTCONDITION_VERIFIED:
+            raise _error(422, "invalid_request", "Invalid IP block outcome")
         if type(service) is not ResponseDispatchService or not service.ip_block_start_enabled:
             raise _error(403, "response_forbidden", "Independent IP block evidence unavailable")
         identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
@@ -489,7 +499,7 @@ def report_outcome(action_id: AgentIdentifier, body: OutcomeRequest, response: R
     if body.reversal_confirmation_only and body.reversal_receipt is None:
         raise _error(422, "invalid_request", "Missing reversal receipt")
     if body.reversal_receipt is not None:
-        if body.observer_receipt is not None or body.outcome not in {OutcomeCode.POSTCONDITION_VERIFIED, OutcomeCode.ALREADY_SATISFIED}:
+        if body.outcome not in {OutcomeCode.POSTCONDITION_VERIFIED, OutcomeCode.ALREADY_SATISFIED}:
             raise _error(422, "invalid_request", "Invalid reversal outcome")
         exchange = _require_reversal_exchange(reversal)
         identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)

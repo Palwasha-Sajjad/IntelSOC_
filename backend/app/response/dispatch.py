@@ -5,7 +5,7 @@ from hashlib import sha256
 from time import monotonic_ns
 from uuid import UUID, uuid4
 
-from app.response.action_signing_keys import ActionSigningKey, SigningKeyError
+from app.response.action_signing_keys import ActionSigningKey, SigningKeyError, TrustedActionKeys
 from app.response.agent_service import AgentPrincipal
 from app.response.agent_wire import valid_timing_nonce
 from app.response.defender_timing import ExecutionAcknowledgement, signed_ip_block_acknowledgement
@@ -50,13 +50,33 @@ class ResponseDispatchService(ResponseExecutionService):
     def _poll_device_busy(self, repo, identity, now):
         return repo.device_has_unresolved_attempt(identity.device_id)
 
+    def _require_ip_observer(self, device_id):
+        self._require_signing_key()
+        observer = self._ip_block_observers.get(device_id)
+        if (type(observer) is not tuple or len(observer) != 2 or type(observer[0]) is not TrustedActionKeys
+                or type(observer[1]) is not str or observer[1] == self._signing_key.key_id
+                or observer[0].get(observer[1]) is None):
+            raise ResponseForbidden("independent IP block observer is unavailable")
+        return observer
+
+    def _eligibility(self, repo, action, identity, policy, *, exclusive_device=False):
+        if self.ip_block_start_enabled:
+            if action.action_type is not ActionType.BLOCK_IP:
+                raise ResponseForbidden("protected IP execution is unavailable for this action and device")
+            self._require_ip_observer(identity.device_id)
+        return super()._eligibility(repo, action, identity, policy, exclusive_device=exclusive_device)
+
+    def acknowledge(self, identity: AttemptIdentity, principal: AgentPrincipal):
+        if self.ip_block_start_enabled:
+            raise ResponseForbidden("protected IP execution requires a signed start permit")
+        return super().acknowledge(identity, principal)
+
     def acknowledge_ip_block(self, identity: AttemptIdentity, principal: AgentPrincipal, nonce: str):
         _require_identity(identity)
         _require_agent(identity, principal)
-        if (not self.ip_block_start_enabled or identity.device_id not in self._ip_block_observers
-                or not valid_timing_nonce(nonce)):
+        if not self.ip_block_start_enabled or not valid_timing_nonce(nonce):
             raise ResponseForbidden("IP block start permit is unavailable")
-        self._require_signing_key()
+        self._require_ip_observer(identity.device_id)
         with self._transaction() as (_, repo):
             policy = self._current_policy(repo)
             action, attempt = self._lock_attempt(repo, identity)
@@ -91,7 +111,6 @@ class ResponseDispatchService(ResponseExecutionService):
         observer = self._ip_block_observers.get(identity.device_id)
         if not self.ip_block_start_enabled or observer is None:
             raise ResponseForbidden("independent IP block observer is unavailable")
-        trust, observer_key = observer
         with self._transaction() as (_, repo):
             action, attempt = self._lock_attempt(repo, identity)
             self._bound_device(repo, identity)
@@ -101,9 +120,7 @@ class ResponseDispatchService(ResponseExecutionService):
                 return self._committed_primary(repo, attempt, receipt, "execution_ip_block_verified")
             if confirmation_only:
                 raise ResponseConflict("no committed IP block confirmation")
-            self._require_signing_key()
-            if observer_key == self._signing_key.key_id:
-                raise ResponseForbidden("independent IP block observer is unavailable")
+            trust, observer_key = self._require_ip_observer(identity.device_id)
             now = repo.now()
             self._require_live(attempt, now)
             if attempt.state is not AttemptState.EXECUTING:
