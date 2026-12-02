@@ -138,6 +138,7 @@ class ResponseWorker:
     def _discover(self, lane: WorkLane) -> list[WorkItem]:
         cutoff = self._cutoffs.get(lane)
         with response_transaction(self._connect, WorkerRepository) as (_, repo):
+            repo.cursor.execute("SET LOCAL lock_timeout = '5s'")
             repo.cursor.execute("SET LOCAL statement_timeout = '10s'")
             if cutoff is None:
                 cutoff = repo.now()
@@ -155,6 +156,11 @@ class ResponseWorker:
                 items = self._discover(lane)
             except (ResponseStorageError, OSError):
                 result.storage_failures += 1
+                continue
+            except (TypeError, ValueError, OverflowError):
+                # A malformed discovery page must not stop the other lifecycle
+                # lanes. Keep the previous cursor so no work is silently lost.
+                result.invalid_records += 1
                 continue
             for item in items:
                 if stop is not None and stop.is_set():
