@@ -33,7 +33,10 @@ def build(output: Path, platform: str) -> Path:
     launcher = "launch-windows.py" if platform == "windows" else "launch.py"
     assets = ["verify-final-acceptance.py", "managed-journal.conf.example", launcher]
     if platform == "linux":
-        assets.append("intelsoc-response-agent.service")
+        # Ship the existing opt-in scan sources alongside the disabled common service.
+        # Packaging does not register, start or enable any service.
+        assets.extend(("intelsoc-response-agent.service", "launch-managed-linux.py",
+                       "intelsoc-linux-scan-pilot.service", "intelsoc-linux-scan-observer.service"))
     files.update({name: ROOT / "deployment/response" / name for name in assets})
     for name in ("ENDPOINT_RESPONSE_AGENT.md", "COMMON_RESPONSE_AGENT_ACCEPTANCE.md", "FINAL_RESPONSE_DEPLOYMENT.md"):
         files["docs/" + name] = ROOT / "docs" / name
