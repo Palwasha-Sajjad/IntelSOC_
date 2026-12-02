@@ -161,6 +161,16 @@ class AttemptView(BaseModel):
     original_action_id: UUID | None = None
 
 
+class ReversalDeliveryView(BaseModel):
+    action_id: UUID
+    attempt_id: UUID
+    original_action_id: UUID
+    original_attempt_id: UUID
+    action_type: Literal[ActionType.UNBLOCK_IP, ActionType.UNLOCK_USER, ActionType.UNISOLATE_HOST, ActionType.UNSINKHOLE_DOMAIN]
+    state: Literal[AttemptState.DISPATCHED] = AttemptState.DISPATCHED
+    offer_expires_at: datetime
+
+
 class EvidenceReviewRequest(ResponseRequest):
     disposition: EvidenceDisposition
     evidence_reference: UUID4

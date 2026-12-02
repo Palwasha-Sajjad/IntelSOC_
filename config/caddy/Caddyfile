@@ -147,6 +147,18 @@ https://localhost:8443 {
         reverse_proxy 127.0.0.1:8000
     }
 
+    @response_reversal_write {
+        method POST
+        path_regexp response_reversal_write ^/api/v1/response/actions/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attempts/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/reversal$
+    }
+
+    handle @response_reversal_write {
+        request_body {
+            max_size 24KB
+        }
+        reverse_proxy 127.0.0.1:8000
+    }
+
     @response_action_write {
         method POST
         path_regexp response_action_write ^/api/v1/response/actions(/[^/]+/(approve|reject|cancel))?$

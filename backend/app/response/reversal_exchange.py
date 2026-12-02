@@ -1,6 +1,6 @@
 """Opt-in, authenticated delivery and completion for scoped reversal actions."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4, uuid5
@@ -11,7 +11,7 @@ from .action_protocol import MAX_LIFETIME, TrustedActionKeys, _is_digest
 from .action_signing_keys import ActionSigningKey
 from .agent_service import AgentPrincipal
 from .agent_state import availability
-from .domain import Actor, ExecutionState, validate_action, validate_rollback
+from .domain import ActionType, Actor, AuthorizationMode, ExecutionState, ROLLBACK_TYPES, validate_action, validate_rollback
 from .execution import _require_agent
 from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
 from .persistence import ActionInsert
@@ -20,14 +20,24 @@ from .reversal_protocol import (
     sign_reversal_completion, sign_reversal_offer, verify_reversal_observation, verify_reversal_ownership,
 )
 from .reversal_service import ResponseReversalService, _AUDIT_SCOPE
-from .service import ResponseConflict, ResponseForbidden, _reason
+from .service import ResponseAttemptNotFound, ResponseConflict, ResponseForbidden, _reason
+
+
+@dataclass(frozen=True)
+class OperatorReversalScope:
+    """Candidate ownership identity from trusted deployment configuration or a protected provider."""
+
+    credential_id: UUID
+    journal_id: UUID
+    owned_effect_digest: str
 
 
 class ReversalExchangeService(ResponseReversalService):
     """Compose only with explicit keys and an independent ownership provider."""
 
     def __init__(self, *, device_id: UUID, authorization_trust: TrustedActionKeys, observer_trust: TrustedActionKeys,
-                 observer_key_id: str, **kwargs):
+                 observer_key_id: str, operator_scope_reader=None,
+                 operator_actions: frozenset[ActionType] = frozenset(), **kwargs):
         super().__init__(**kwargs)
         if (type(device_id) is not UUID or not device_id.int
                 or type(self._signing_key) is not ActionSigningKey or not callable(self._ownership_verifier)
@@ -39,6 +49,55 @@ class ReversalExchangeService(ResponseReversalService):
         self._authorization_trust = authorization_trust
         self._observer_trust = observer_trust
         self._observer_key_id = observer_key_id
+        if (type(operator_actions) is not frozenset
+                or any(type(action) is not ActionType or action not in ROLLBACK_TYPES.values() for action in operator_actions)
+                or (operator_scope_reader is None and operator_actions)
+                or (operator_scope_reader is not None and (not callable(operator_scope_reader) or not operator_actions))):
+            raise ValueError("invalid operator reversal deployment scope")
+        self._operator_scope_reader = operator_scope_reader
+        self._operator_actions = operator_actions
+
+    @property
+    def operator_submission_enabled(self) -> bool:
+        return self._operator_scope_reader is not None
+
+    def prepare_operator_delivery(self, original_id: UUID, attempt_id: UUID, principal, *, reason: str) -> ReversalBinding:
+        """Derive a reversal from the recorded mitigation. The browser supplies no ownership data."""
+        if not self.operator_submission_enabled:
+            raise ResponseForbidden("operator reversal submission is unavailable")
+        reason = _reason(reason)
+        with self._transaction() as (_, repo):
+            self._require_admin_session(repo, principal)
+            original = self._reviewable_action(repo, original_id)
+            if original.device_id != self._device_id:
+                raise ResponseForbidden("reversal observer is scoped to a different device")
+            action_type = ROLLBACK_TYPES.get(original.action_type)
+            if action_type not in self._operator_actions:
+                raise ResponseForbidden("the reversal action is unavailable on this deployment")
+            attempt = repo.get_attempt(original_id, attempt_id)
+            if attempt is None:
+                raise ResponseAttemptNotFound("original reversal attempt was not found")
+            if (original.execution_state is not ExecutionState.SUCCEEDED or attempt.state is not AttemptState.SUCCEEDED
+                    or attempt.outcome_code is not OutcomeCode.POSTCONDITION_VERIFIED or attempt.completed_at is None
+                    or not _is_digest(attempt.authorization_digest)):
+                raise ResponseConflict("a verified original mitigation is required")
+            now = repo.now()
+            action = validate_action(original.device_id, action_type, AuthorizationMode.MANUAL, original.parameters)
+
+        try:
+            scope = self._operator_scope_reader(original, attempt)
+            if (type(scope) is not OperatorReversalScope or not _is_digest(scope.owned_effect_digest)
+                    or any(type(item) is not UUID or not item.int for item in (scope.credential_id, scope.journal_id))):
+                raise ValueError
+        except (OSError, ValueError, TypeError):
+            raise ResponseForbidden("reversal ownership scope is unavailable") from None
+        deadline = now + MAX_LIFETIME
+        requested = ReversalBinding(original_id, attempt_id, uuid4(), uuid4(), scope.credential_id, scope.journal_id,
+            uuid4(), attempt.authorization_digest, scope.owned_effect_digest, action, now, now, deadline, deadline, deadline)
+        # The candidate scope grants nothing. The existing exchange independently verifies
+        # ownership and rechecks the current session, policy and records before committing.
+        offer = self.prepare_delivery(requested, principal, reason=reason)
+        return read_reversal_authorization(offer, self._authorization_trust, offer=True)
 
     def _observe_ownership(self, binding):
         try:

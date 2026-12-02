@@ -377,6 +377,20 @@ def test_gateway_exposes_evidence_reviews_as_private_get_and_bounded_post():
     assert not re.fullmatch(write, base)
 
 
+def test_gateway_reversal_submission_is_private_post_only():
+    gateway = (Path(__file__).resolve().parents[2] / "config/caddy/Caddyfile").read_text(encoding="utf-8")
+    public, private = gateway.split("# Private IntelSOC dashboard gateway.")
+    assert "/reversal" not in public and "@response_reversal_write" not in public
+    assert re.search(r"https://localhost:8443\s*\{\s*bind 127\.0\.0\.1", private)
+    write, = re.findall(r"@response_reversal_write\s*\{\s*method POST\s+"
+                        r"path_regexp response_reversal_write (\^.*\$)\s*\}", private)
+    read, = re.findall(r"@response_read\s*\{\s*method GET\s+path_regexp response_read (\^.*\$)\s*\}", private)
+    path = f"/api/v1/response/actions/{uuid4()}/attempts/{uuid4()}/reversal"
+    assert re.fullmatch(write, path) and not re.fullmatch(read, path)
+    for wrong in (path + "/extra", path + "/", path.replace("attempts/", "attempts/other/")):
+        assert not re.fullmatch(write, wrong)
+
+
 @pytest.mark.parametrize("operation, expected", [("poll", (2400, 24)), ("ack", (1200, 60)), ("result", (1200, 60))])
 def test_agent_communication_quotas_use_separate_source_and_credential_keys(monkeypatch, operation, expected):
     redis_client = MagicMock()

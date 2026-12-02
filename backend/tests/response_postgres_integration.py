@@ -4269,7 +4269,7 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
     from app.response.execution_persistence import OutcomeCode
     from app.response.ip_block_receipt import sign_ip_block_receipt
     from app.response.primary_completion import PRIMARY_COMPLETION_HEADER, verify_primary_completion
-    from app.response.reversal_exchange import ReversalExchangeService
+    from app.response.reversal_exchange import OperatorReversalScope, ReversalExchangeService
     from app.response.reversal_protocol import (
         ReversalBinding, _OBSERVATION_DOMAIN, read_reversal_authorization, require_linked_reversal_grant,
         sign_reversal_ownership, verify_reversal_completion,
@@ -4321,6 +4321,7 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
     _, primary_audit = action_events(w.connect, identity.action_id)
     assert primary_audit.count("execution_ip_block_verified") == primary_audit.count("execution_outcome") == 1
     ownership_signer = w.signing_key
+    journal_id = uuid4()
 
     def db_time():
         with w.connect() as connection:
@@ -4330,26 +4331,39 @@ def test_postgres_reversal_exchange_requires_exact_independent_evidence(agent_co
         return sign_reversal_ownership(binding, db_time(), ownership_signer)
 
     service = ReversalExchangeService(device_id=w.device, connect=w.connect, signing_key=w.signing_key, ownership_verifier=own,
-        authorization_trust=w.trusted_keys, observer_trust=observation_trust, observer_key_id=observer.key_id)
+        authorization_trust=w.trusted_keys, observer_trust=observation_trust, observer_key_id=observer.key_id,
+        operator_scope_reader=lambda *_: OperatorReversalScope(w.issued.credential_id, journal_id, "a" * 64),
+        operator_actions=frozenset({ActionType.UNBLOCK_IP}))
     current = db_time()
     scope = ReversalBinding(original.action_id, identity.attempt_id, uuid4(), uuid4(), w.issued.credential_id,
-        uuid4(), uuid4(), sha256(original_wire).hexdigest(), "a" * 64,
+        journal_id, uuid4(), sha256(original_wire).hexdigest(), "a" * 64,
         validate_action(w.device, ActionType.UNBLOCK_IP, AuthorizationMode.MANUAL, original.parameters),
         current, current, current+timedelta(seconds=30), current+timedelta(seconds=40), current+timedelta(seconds=45))
     admin = authenticated_principal(w.admin.user_id, "administrator", session_id=operator_api.session_ids["admin"])
     with pytest.raises(ResponseForbidden, match="ownership"):
         service.prepare_delivery(scope, admin, reason="Synthetic forged ownership")
-    ownership_signer = observer
-    wire = service.prepare_delivery(scope, admin, reason="Synthetic independent reversal")
-    with pytest.raises(ResponseConflict):
-        service.prepare_delivery(scope, admin, reason="Synthetic duplicate reversal")
-    poll = {"reversal_journal_id": str(scope.journal_id)}
+    path = f"/actions/{original.action_id}/attempts/{identity.attempt_id}/reversal"
+    submit = {"reason": "Synthetic independent reversal"}
+    poll = {"reversal_journal_id": str(journal_id)}
     assert w.client.post(_AGENT_POLL, json=poll, headers=w.headers).status_code == 403
+    monkeypatch.setattr(operator_api.app.state, "response_reversal_exchange", service, raising=False)
     monkeypatch.setattr(w.client.app.state, "response_reversal_exchange", service, raising=False)
+    assert operator_api.send("admin", "POST", path, json=submit).status_code == 403
+    ownership_signer = observer
+    accepted = operator_api.send("admin", "POST", path, json=submit)
+    assert accepted.status_code == 201
+    assert operator_api.send("admin", "POST", path, json=submit).status_code == 409
     assert w.client.post(_AGENT_POLL, json={"reversal_journal_id": str(uuid4())}, headers=w.headers).status_code == 204
     delivery = w.client.post(_AGENT_POLL, json=poll, headers=w.headers)
-    assert delivery.status_code == 200 and delivery.content == wire
+    assert delivery.status_code == 200
+    wire = delivery.content
     offer = read_reversal_authorization(wire, w.trusted_keys, offer=True)
+    scope = offer
+    assert accepted.json() == {
+        "action_id": str(scope.reversal_action_id), "attempt_id": str(scope.reversal_attempt_id),
+        "original_action_id": str(original.action_id), "original_attempt_id": str(identity.attempt_id),
+        "action_type": "unblock_ip", "state": "DISPATCHED", "offer_expires_at": _wire_time(scope.expires_at),
+    }
 
     route = f"{_AGENT_API}/actions/{scope.reversal_action_id}"
     body = {"attempt_id": str(scope.reversal_attempt_id)}

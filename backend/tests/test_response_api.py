@@ -630,6 +630,7 @@ def test_safe_error_and_router_inventory(api):
         for method in methods
     }
     assert routes_in_app == {
+        ("POST", "/actions/{action_id}/attempts/{attempt_id}/reversal"),
         ("GET", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
         ("GET", "/actions"), ("GET", "/actions/{action_id}"), ("GET", "/actions/{action_id}/attempts"),

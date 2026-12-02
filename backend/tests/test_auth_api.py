@@ -289,9 +289,9 @@ def test_registered_api_operations():
         if path.startswith(("/api/v1/response/agent/", "/api/v1/response/agent-admin/"))
     }
     assert len(operations - response_operations) == 33
-    assert len(response_operations - agent_operations) == 12
+    assert len(response_operations - agent_operations) == 13
     assert len(agent_operations) == 9
-    assert len(operations) == 54
+    assert len(operations) == 55
 
 def test_password_not_exposed_in_validation_error(client):
     sensitive_password = "IntelSOC-Sensitive-Test-Only-" * 6

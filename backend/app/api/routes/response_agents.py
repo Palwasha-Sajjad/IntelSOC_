@@ -12,7 +12,7 @@ from pydantic import BaseModel, BeforeValidator, Field, SecretStr, StrictBool, S
 
 from app.api.response_schemas import Page, ResponseRequest
 from app.api.routes.response import (
-    MutationOperator, NO_STORE, Operator, ResponseRoute, _error, _invoke,
+    MutationOperator, NO_STORE, Operator, ResponseRoute, _error, _invoke, get_reversal_exchange,
 )
 from app.response.agent_wire import (
     ENROLLMENT_PREFIX, POLL_CURSOR_HEADER as _CURSOR_HEADER, POLL_CURSOR_LENGTH, REVERSAL_COMPLETION_HEADER, SECRET_LENGTH,
@@ -353,13 +353,6 @@ def get_execution_service(request: Request) -> ResponseExecutionService:
     if type(configured) is ResponseDispatchService and configured.ip_block_start_enabled:
         return configured
     return ResponseExecutionService()
-
-
-def get_reversal_exchange(request: Request):
-    from app.response.reversal_exchange import ReversalExchangeService
-
-    configured = getattr(request.app.state, "response_reversal_exchange", None)
-    return configured if type(configured) is ReversalExchangeService else None
 
 
 def _require_reversal_exchange(exchange):

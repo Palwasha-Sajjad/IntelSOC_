@@ -14,6 +14,7 @@ from pydantic import UUID4, ValidationError
 from app.api.response_schemas import (
     ActionQuery, ActionView, AttemptHistoryQuery, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
     ErrorResponse, EvidenceReviewRequest, EvidenceReviewView, PolicyReplacement, PolicyView, ReasonRequest,
+    ReversalDeliveryView,
 )
 from app.response.authorization import OperatorPrincipal, require_response_operator
 from app.response.domain import Actor
@@ -76,6 +77,13 @@ router = APIRouter(
 
 def get_response_service() -> ResponseService:
     return ResponseService()
+
+
+def get_reversal_exchange(request: Request):
+    from app.response.reversal_exchange import ReversalExchangeService
+
+    configured = getattr(request.app.state, "response_reversal_exchange", None)
+    return configured if type(configured) is ReversalExchangeService else None
 
 
 Operator = Annotated[OperatorPrincipal, Depends(require_response_operator)]
@@ -151,6 +159,17 @@ def record_evidence_review(
         service.record_evidence_review, action_id, attempt_id, operator, request_id=key, **body.model_dump(),
     )
     return EvidenceReviewView(action_id=action_id, **row)
+
+
+@router.post("/actions/{action_id}/attempts/{attempt_id}/reversal", response_model=ReversalDeliveryView, status_code=201)
+def prepare_reversal(action_id: UUID, attempt_id: UUID, body: ReasonRequest, operator: MutationOperator,
+                     reversal=Depends(get_reversal_exchange)):
+    if reversal is None or not reversal.operator_submission_enabled:
+        raise _error(403, "reversal_unavailable", "Response reversal is unavailable")
+    offer = _invoke(reversal.prepare_operator_delivery, action_id, attempt_id, operator, reason=body.reason)
+    return ReversalDeliveryView(action_id=offer.reversal_action_id, attempt_id=offer.reversal_attempt_id,
+        original_action_id=offer.original_action_id, original_attempt_id=offer.original_attempt_id,
+        action_type=offer.action.action_type, offer_expires_at=offer.expires_at)
 
 
 @router.post("/actions", response_model=ActionView)
