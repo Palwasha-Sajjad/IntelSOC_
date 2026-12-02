@@ -38,6 +38,7 @@ def isolated(monkeypatch):
     compose = Mock()
     monkeypatch.setattr(entry, "_configured_connection", factory)
     monkeypatch.setattr(entry, "_require_fresh_scope", check)
+    monkeypatch.setattr(entry, "_require_redis", Mock())
     monkeypatch.setattr(entry, "configure_disposable_linux_scan", compose)
     return factory, connect, check, compose
 
@@ -51,6 +52,7 @@ def test_creates_separate_scan_only_application(isolated):
     assert any(route.path == "/api/v1/health" for route in app.routes)
     factory.assert_called_once_with()
     assert check.call_args.args == (connect,)
+    entry._require_redis.assert_called_once_with()
     assert compose.call_args.args == (app,)
     assert compose.call_args.kwargs["connect"] is connect
     assert compose.call_args.kwargs["device_id"] == check.call_args.kwargs["device_id"]
@@ -101,3 +103,45 @@ def test_database_guard_is_read_only_and_refuses_noneligible_scope(row):
     assert second.args[0].strip().startswith("SELECT current_database()")
     assert "NOT EXISTS (SELECT 1 FROM public.response_execution_attempts)" in second.args[0]
     assert second.args[1][0] == entry._DB_NAME
+
+
+def test_redis_failure_prevents_application_composition(isolated):
+    from redis import ConnectionError
+
+    _, _, _, compose = isolated
+    entry._require_redis.side_effect = ConnectionError("fixture failure")
+    with pytest.raises(entry.AcceptanceStartupError):
+        entry.create_app()
+    compose.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", [True, False, None])
+def test_redis_readiness_uses_ping_only(monkeypatch, reply):
+    from unittest.mock import MagicMock
+    from app.core import config
+
+    settings = {"host": "127.0.0.1", "port": 26380}
+    monkeypatch.setattr(config, "get_redis_config", lambda: settings)
+    factory = MagicMock()
+    client = factory.return_value.__enter__.return_value
+    client.ping.return_value = reply
+    monkeypatch.setattr(entry, "Redis", factory)
+    if reply is True:
+        entry._require_redis()
+    else:
+        with pytest.raises(entry.AcceptanceStartupError):
+            entry._require_redis()
+    factory.assert_called_once_with(**settings)
+    client.ping.assert_called_once_with()
+    assert len(client.method_calls) == 1
+
+
+def test_redis_readiness_rejects_main_port(monkeypatch):
+    from app.core import config
+
+    monkeypatch.setattr(config, "get_redis_config", lambda: {"host": "127.0.0.1", "port": 6380})
+    factory = Mock()
+    monkeypatch.setattr(entry, "Redis", factory)
+    with pytest.raises(entry.AcceptanceStartupError):
+        entry._require_redis()
+    factory.assert_not_called()
