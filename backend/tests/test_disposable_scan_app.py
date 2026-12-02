@@ -1,0 +1,103 @@
+"""Inert startup tests; no live database, Redis, scanner or network."""
+from hashlib import sha256
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from app import disposable_scan_app as entry
+from app.main import app as main_app
+from app.response.action_protocol import _encode_base64url
+
+
+@pytest.fixture
+def isolated(monkeypatch):
+    for name, value in entry._ISOLATED_SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    for name, value in {"POSTGRES_USER": "fixture", "POSTGRES_PASSWORD": "fixture",
+                        "INTELSOC_DISPOSABLE_SCAN": "1",
+                        "INTELSOC_DASHBOARD_ORIGIN": "https://localhost:10443"}.items():
+        monkeypatch.setenv(name, value)
+    for name in ("ACTION_ID", "DEVICE_ID", "CREDENTIAL_ID", "APPROVER_ID"):
+        monkeypatch.setenv("INTELSOC_ACCEPTANCE_" + name, str(uuid4()))
+    signer = Ed25519PrivateKey.generate()
+    public = signer.public_key().public_bytes_raw()
+    observer = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    for name, value in {
+        "INTELSOC_ACTION_SIGNING_PRIVATE_KEY": _encode_base64url(signer.private_bytes_raw()),
+        "INTELSOC_ACTION_SIGNING_PUBLIC_KEY": _encode_base64url(public),
+        "INTELSOC_ACCEPTANCE_SIGNING_PIN": sha256(public).hexdigest(),
+        "INTELSOC_ACCEPTANCE_OBSERVER_PIN": sha256(observer).hexdigest(),
+        "INTELSOC_ACCEPTANCE_OBSERVER_PUBLIC_KEY": _encode_base64url(observer),
+    }.items():
+        monkeypatch.setenv(name, value)
+    connect = Mock()
+    factory = Mock(return_value=connect)
+    check = Mock()
+    compose = Mock()
+    monkeypatch.setattr(entry, "_configured_connection", factory)
+    monkeypatch.setattr(entry, "_require_fresh_scope", check)
+    monkeypatch.setattr(entry, "configure_disposable_linux_scan", compose)
+    return factory, connect, check, compose
+
+
+def test_creates_separate_scan_only_application(isolated):
+    factory, connect, check, compose = isolated
+    original = dict(main_app.dependency_overrides)
+    app = entry.create_app()
+    assert app is not main_app
+    assert main_app.dependency_overrides == original
+    assert any(route.path == "/api/v1/health" for route in app.routes)
+    factory.assert_called_once_with()
+    assert check.call_args.args == (connect,)
+    assert compose.call_args.args == (app,)
+    assert compose.call_args.kwargs["connect"] is connect
+    assert compose.call_args.kwargs["device_id"] == check.call_args.kwargs["device_id"]
+
+
+@pytest.mark.parametrize("name,value", [
+    ("INTELSOC_DISPOSABLE_SCAN", "0"), ("POSTGRES_DB", "intelsoc"),
+    ("POSTGRES_PORT", "5433"), ("POSTGRES_HOST", "remote.example"),
+    ("REDIS_PORT", "6380"), ("INTELSOC_DASHBOARD_ORIGIN", "https://localhost:8443"),
+    ("INTELSOC_ACCEPTANCE_DEVICE_ID", "d4b0f148-9e0a-4e19-8397-07bd7dc298f4"),
+    ("INTELSOC_ACCEPTANCE_DEVICE_ID", "bd4e32bb-274a-48c4-9379-ae430391cfc7"),
+    ("INTELSOC_ACCEPTANCE_SIGNING_PIN", "0" * 64),
+])
+def test_rejects_nonisolated_configuration_before_connecting(isolated, monkeypatch, name, value):
+    factory, _, check, compose = isolated
+    monkeypatch.setenv(name, value)
+    with pytest.raises(entry.AcceptanceStartupError):
+        entry.create_app()
+    factory.assert_not_called()
+    check.assert_not_called()
+    compose.assert_not_called()
+
+
+def test_scope_rejection_never_composes_routes(isolated):
+    _, _, check, compose = isolated
+    check.side_effect = entry.AcceptanceStartupError("not fresh")
+    with pytest.raises(entry.AcceptanceStartupError):
+        entry.create_app()
+    compose.assert_not_called()
+
+
+@pytest.mark.parametrize("row", [(True,), (False,), None])
+def test_database_guard_is_read_only_and_refuses_noneligible_scope(row):
+    from unittest.mock import MagicMock
+
+    connect = MagicMock()
+    cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.execute.return_value.fetchone.return_value = row
+    identifiers = dict(zip(("action_id", "device_id", "credential_id", "approver_id"),
+                           (uuid4() for _ in range(4)), strict=True))
+    if row == (True,):
+        entry._require_fresh_scope(connect, **identifiers)
+    else:
+        with pytest.raises(entry.AcceptanceStartupError):
+            entry._require_fresh_scope(connect, **identifiers)
+    first, second = cursor.execute.call_args_list
+    assert first.args[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    assert second.args[0].strip().startswith("SELECT current_database()")
+    assert "NOT EXISTS (SELECT 1 FROM public.response_execution_attempts)" in second.args[0]
+    assert second.args[1][0] == entry._DB_NAME
