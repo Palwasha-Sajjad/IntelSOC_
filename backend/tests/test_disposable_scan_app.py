@@ -145,3 +145,35 @@ def test_redis_readiness_rejects_main_port(monkeypatch):
     with pytest.raises(entry.AcceptanceStartupError):
         entry._require_redis()
     factory.assert_not_called()
+
+
+@pytest.mark.parametrize("route,payload,secret", [
+    ("/api/v1/auth/login", {"email": "fixture@example.invalid", "password": "x" * 129}, "x" * 129),
+    ("/api/v1/auth/activate", {"invitation_token": "synthetic-invalid-token", "password": "too-short"},
+     "synthetic-invalid-token"),
+])
+def test_invalid_auth_payload_redacted(isolated, route, payload, secret):
+    from fastapi.testclient import TestClient
+
+    with TestClient(entry.create_app()) as client:
+        result = client.post(route, json=payload)
+    assert result.status_code == 422
+    assert result.json() == {"detail": "Invalid authentication request"}
+    assert result.headers["Cache-Control"] == "no-store"
+    assert secret not in result.text
+
+
+def test_non_auth_validation_keeps_standard_response(isolated):
+    from fastapi.testclient import TestClient
+
+    app = entry.create_app()
+
+    @app.get("/fixture/validation")
+    def fixture_validation(value: int):
+        return {"value": value}
+
+    with TestClient(app) as client:
+        result = client.get("/fixture/validation", params={"value": "not-an-integer"})
+    assert result.status_code == 422
+    assert isinstance(result.json()["detail"], list)
+    assert result.json()["detail"][0]["loc"] == ["query", "value"]
