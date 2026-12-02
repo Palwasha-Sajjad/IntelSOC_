@@ -163,7 +163,7 @@ class ManagedIPRuntime:
     async def _recover_committed(self, stop) -> bool:
         """Retrieve only committed confirmation, even if new execution is ineligible."""
         self._stage = "pending_confirmation"
-        pending = self._journal.pending_primary_confirmation()
+        pending = self._journal.pending_primary_confirmation(action_type=ActionType.BLOCK_IP)
         if pending is not None:
             action, attempt, receipt = pending
             completion = await self._client.report_block(self._credential, action, attempt, receipt,

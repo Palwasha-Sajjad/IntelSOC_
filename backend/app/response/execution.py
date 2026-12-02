@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from uuid import UUID
 
 from app.response.agent_service import AgentPrincipal
@@ -15,6 +16,7 @@ from app.response.execution_persistence import (
     AttemptIdentity, AttemptState, ExecutionAttempt, ExecutionRepository, OutcomeCode,
 )
 from app.response.policy import ResponsePolicy
+from app.response.primary_completion import sign_primary_completion
 from app.response.service import (
     ResponseConflict, ResponseForbidden, ResponseNotFound, ResponseService, response_transaction,
 )
@@ -327,6 +329,28 @@ class ResponseExecutionService(ResponseService):
                 repo, action, attempt, target, Actor.AGENT_GATEWAY, "execution_outcome", now,
                 verified=True, outcome_code=outcome, completed_at=now,
             )
+
+    @staticmethod
+    def _committed_primary(repo, attempt, receipt, event_type):
+        identity = attempt.identity
+        exact = repo.cursor.execute("""SELECT metadata->>'primary_completion' AS completion
+            FROM public.response_audit_logs WHERE action_id=%s AND metadata->>'attempt_id'=%s
+            AND event_type=%s AND metadata->>'reason'=%s""",
+            (identity.action_id, str(identity.attempt_id), event_type, sha256(receipt).hexdigest())).fetchone()
+        if exact is None or exact["completion"] is None:
+            raise ResponseConflict("committed primary evidence differs or is unavailable")
+        return attempt, exact["completion"].encode("ascii")
+
+    def _commit_primary(self, repo, action, attempt, now, receipt, signing_key, event_type):
+        identity = attempt.identity
+        digest = sha256(receipt).hexdigest()
+        completion = sign_primary_completion(identity, attempt.authorization_digest, digest, signing_key)
+        finished = self._transition(repo, action, attempt, ExecutionState.SUCCEEDED, Actor.AGENT_GATEWAY,
+            "execution_outcome", now, verified=True, completed_at=now, outcome_code=OutcomeCode.POSTCONDITION_VERIFIED)
+        repo.append_audit(replace(action, execution_state=ExecutionState.SUCCEEDED), Actor.AGENT_GATEWAY, None,
+                          event_type, ExecutionState.SUCCEEDED, now, attempt_id=identity.attempt_id,
+                          reason=digest, primary_completion=completion.decode("ascii"))
+        return finished, completion
 
     def expire_lease(self, action_id: UUID, attempt_id: UUID) -> ExecutionAttempt:
         """Internal reconciliation. UNKNOWN remains unresolved and cannot obtain a new claim."""

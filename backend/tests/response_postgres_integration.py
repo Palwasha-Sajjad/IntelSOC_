@@ -3774,6 +3774,62 @@ def test_postgres_agent_communication_binds_wire_ack_and_results(agent_communica
     assert w.response.get_action(w.action.action_id, w.admin).execution_state is ExecutionState.UNKNOWN
 
 
+def test_postgres_process_exit_commits_exact_signed_confirmation(agent_communication_world, monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from app.api.routes.response_agents import get_execution_service
+    from app.response.domain import ActionType
+    from app.response.lab_scan_evidence import LabScanExecutionService
+    from app.response.primary_completion import PRIMARY_COMPLETION_HEADER, verify_primary_completion
+    from app.response.process_receipt import ProcessExitObservation, sign_process_exit
+    from test_response_execution import ephemeral_dispatch_key
+
+    w = agent_communication_world
+    with w.connect() as conn:
+        started = conn.execute("SELECT clock_timestamp() - interval '2 minutes'").fetchone()[0]
+    executable = "/opt/disposable/fixture"
+    request = replace(w.request, action_type=ActionType.KILL_PROCESS, idempotency_key="process-confirmation",
+                      parameters={"pid": 1932, "started_at": started.isoformat(), "executable": executable})
+    action = w.response.create_manual(request, w.admin, directly_authorized=True)
+    w.response.queue(action.action_id)
+    w.agents.heartbeat(w.principal, heartbeat_report("linux").model_copy(update={"reported_capabilities": ("kill_process",)}))
+    identity = replace(w.identity, action_id=action.action_id, attempt_id=uuid4())
+    w.api_dispatch.reserve(identity, lease_seconds=60)
+    wire = w.api_dispatch.dispatch(identity)
+    digest = sha256(wire).hexdigest()
+    observer, observer_trust = ephemeral_dispatch_key()
+    service = LabScanExecutionService.live_process(scope=(identity.action_id, identity.device_id, identity.credential_id),
+        authorization_trust=w.trusted_keys, observer_trust=observer_trust, observer_key_id=observer.key_id,
+        read_envelope=lambda attempt: wire if attempt == identity.attempt_id else None,
+        completion_signer=w.signing_key, connect=w.connect)
+    monkeypatch.setitem(w.client.app.dependency_overrides, get_execution_service, lambda: service)
+    endpoint = f"{_AGENT_API}/actions/{action.action_id}"
+    body = {"attempt_id": str(identity.attempt_id)}
+    assert w.client.post(endpoint + "/ack", json=body, headers=w.headers).status_code == 200
+    with w.connect() as conn:
+        exited = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    facts = ProcessExitObservation(identity.attempt_id, digest, 1932, started, executable, exited)
+    good = sign_process_exit(facts, observer)
+    report = body | {"outcome": "postcondition_verified", "observer_receipt": good.decode("ascii")}
+    recover = report | {"observer_confirmation_only": True}
+    assert w.client.post(endpoint + "/result", json=recover, headers=w.headers).status_code == 409
+    forged = sign_process_exit(facts, w.signing_key).decode("ascii")
+    assert w.client.post(endpoint + "/result", json=report | {"observer_receipt": forged}, headers=w.headers).status_code == 403
+    result = w.client.post(endpoint + "/result", json=report, headers=w.headers)
+    assert result.status_code == 200 and result.json() == body | {"state": "SUCCEEDED", "outcome_verified": True}
+    completion = result.headers[PRIMARY_COMPLETION_HEADER].encode("ascii")
+    replay = w.client.post(endpoint + "/result", json=recover, headers=w.headers)
+    assert replay.status_code == 200 and replay.headers[PRIMARY_COMPLETION_HEADER].encode("ascii") == completion
+    verify_primary_completion(completion, w.trusted_keys, authorization=SimpleNamespace(action_id=identity.action_id,
+        attempt_id=identity.attempt_id, credential_id=identity.credential_id, action=SimpleNamespace(device_id=identity.device_id)),
+        authorization_digest=digest, receipt_digest=sha256(good).hexdigest())
+    changed = sign_process_exit(replace(facts, exited_at=exited - timedelta(microseconds=1)), observer).decode("ascii")
+    assert w.client.post(endpoint + "/result", json=recover | {"observer_receipt": changed}, headers=w.headers).status_code == 409
+    _, audit = action_events(w.connect, action.action_id)
+    assert audit.count("execution_outcome") == audit.count("execution_process_exit_verified") == 1
+
+
 @pytest.mark.parametrize("different_actions", [False, True])
 def test_postgres_concurrent_agent_polls_serialize_per_device(agent_communication_world, monkeypatch, different_actions):
     w = agent_communication_world

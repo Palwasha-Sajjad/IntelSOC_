@@ -8,6 +8,7 @@ from .reversal_protocol import _read_signed
 
 PRIMARY_COMPLETION_HEADER = "X-IntelSOC-Primary-Completion"
 MAX_PRIMARY_COMPLETION = 1200
+MAX_PRIMARY_OBSERVATION = 1200  # Existing primary journal schema limit.
 _DOMAIN = b"IntelSOC:response-primary-completion:v1\x00"
 
 

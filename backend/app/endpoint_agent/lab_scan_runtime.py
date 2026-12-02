@@ -14,6 +14,7 @@ from app.response.agent_state import HeartbeatReport
 from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
 from app.response.defender_timing import TIMED_ACK_HEADER, parse_signed_acknowledgement
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
+from app.response.primary_completion import MAX_PRIMARY_COMPLETION, MAX_PRIMARY_OBSERVATION, PRIMARY_COMPLETION_HEADER
 
 from .client import AgentClient, CredentialRejected, RateLimited, ReconciliationRequired, RetryLater, _json_response, _timestamp
 from .config import AgentConfig, AgentCredential, AgentError, ConfigurationError
@@ -163,15 +164,27 @@ class LabScanClient(AgentClient):
                 or data["state"] != "UNKNOWN" or data["outcome_verified"] is not False):
             raise ProtocolError("lab scan result does not match the unresolved attempt")
 
-    async def report_observed(self, action: UUID, attempt: UUID, credential: AgentCredential, receipt: bytes) -> None:
-        if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_LIVE_RECEIPT or not receipt.isascii():
+    async def report_observed(self, action: UUID, attempt: UUID, credential: AgentCredential, receipt: bytes, *,
+                              signed_completion: bool = False, confirmation_only: bool = False) -> bytes | None:
+        maximum = MAX_PRIMARY_OBSERVATION if signed_completion else MAX_LIVE_RECEIPT
+        if (type(receipt) is not bytes or not 0 < len(receipt) <= maximum or not receipt.isascii()
+                or confirmation_only and not signed_completion):
             raise ProtocolError("invalid independent pilot receipt")
-        reply = await self._post(f"{_ACTION_ROOT}{action}/result", {
+        payload = {
             "attempt_id": str(attempt), "outcome": "postcondition_verified", "observer_receipt": receipt.decode("ascii"),
-        }, credential=credential)
+        }
+        if confirmation_only:
+            payload["observer_confirmation_only"] = True
+        reply = await self._post(f"{_ACTION_ROOT}{action}/result", payload, credential=credential)
         if (reply.status != 200 or _json_response(reply)
                 != {"attempt_id": str(attempt), "state": "SUCCEEDED", "outcome_verified": True}):
             raise ProtocolError("independent result requires reconciliation")
+        if not signed_completion:
+            return None
+        completion = reply.header(PRIMARY_COMPLETION_HEADER)
+        if type(completion) is not str or not 0 < len(completion) <= MAX_PRIMARY_COMPLETION or not completion.isascii():
+            raise ProtocolError("signed primary completion is unavailable")
+        return completion.encode("ascii")
 
 
 class LabScanRuntime:

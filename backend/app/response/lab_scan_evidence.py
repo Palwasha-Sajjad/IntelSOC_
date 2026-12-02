@@ -20,7 +20,7 @@ from .action_signing_keys import ActionSigningKey
 from .agent_wire import valid_timing_nonce
 from .defender_timing import DefenderAcknowledgement, signed_acknowledgement
 from .domain import ActionType, Actor, AuthorizationMode, ProtectedTargets, ScanParameters
-from .execution import OutcomeBinding, ResponseExecutionService
+from .execution import OutcomeBinding, ResponseExecutionService, _require_agent, _require_identity
 from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
 from .lab_defender_evidence import LabDefenderVerifier
 from .lab_defender_receipt import WINDOWS_PILOT_DEVICE
@@ -30,7 +30,8 @@ from .lab_scan_receipt import (
     observed_clean_file as _observed_clean_file,
 )
 from .process_verification import ProcessExitVerifier
-from .service import ResponseForbidden
+from .primary_completion import MAX_PRIMARY_OBSERVATION
+from .service import ResponseConflict, ResponseForbidden
 
 
 RECEIPT_DOMAIN = b"IntelSOC:lab-clamav-observation:v1\x00"
@@ -174,6 +175,7 @@ class LabScanExecutionService(ResponseExecutionService):
 
     requires_defender_timing = False
     _disposable_scope = None
+    _primary_completion_signer = None
 
     def __init__(self, verifier: LabClamAVVerifier | LabDefenderVerifier | ProcessExitVerifier, **kwargs):
         if type(verifier) not in (LabClamAVVerifier, LabDefenderVerifier, ProcessExitVerifier):
@@ -197,6 +199,11 @@ class LabScanExecutionService(ResponseExecutionService):
         action, attempt = super()._lock_attempt(repo, identity)
         if self._disposable_scope is not None:
             self._disposable_scope.require_scan(action)
+        if self.process_completion_enabled and (
+                (identity.action_id, identity.device_id, identity.credential_id) != self._process_scope
+                or action.action_type is not ActionType.KILL_PROCESS
+                or action.authorization_mode is not AuthorizationMode.MANUAL):
+            raise ResponseForbidden("attempt is outside the configured process scope")
         return action, attempt
 
     @classmethod
@@ -228,14 +235,61 @@ class LabScanExecutionService(ResponseExecutionService):
         return service
 
     @classmethod
-    def live_process(cls, *, scope, authorization_trust, observer_trust, observer_key_id, read_envelope, **kwargs):
+    def live_process(cls, *, scope, authorization_trust, observer_trust, observer_key_id, read_envelope,
+                     completion_signer=None, **kwargs):
         receipt = ContextVar("pilot_process_receipt", default=None)
         verifier = ProcessExitVerifier(scope=scope, authorization_trust=authorization_trust,
             observer_trust=observer_trust, observer_key_id=observer_key_id, read_envelope=read_envelope,
             read_receipt=lambda _: receipt.get())
         service = cls(verifier, **kwargs)
         service._live_receipt = receipt
+        if completion_signer is not None:
+            if (type(completion_signer) is not ActionSigningKey
+                    or authorization_trust.get(completion_signer.key_id) is None
+                    or observer_trust.get(completion_signer.key_id) is not None):
+                raise ValueError("process completion requires the pinned server signing identity")
+            service._primary_completion_signer = completion_signer
+            service._process_scope = scope
         return service
+
+    @property
+    def process_completion_enabled(self) -> bool:
+        return self._primary_completion_signer is not None
+
+    def finalize_process(self, identity, principal, wire: bytes, *, confirmation_only=False):
+        """Commit a separately observed process exit or read an exact committed confirmation."""
+        _require_identity(identity)
+        _require_agent(identity, principal)
+        if (not self.process_completion_enabled or type(confirmation_only) is not bool
+                or type(wire) is not bytes or not 0 < len(wire) <= MAX_PRIMARY_OBSERVATION):
+            raise ResponseForbidden("independent process completion is unavailable")
+        event = "execution_process_exit_verified"
+        with self._transaction() as (_, repo):
+            _, attempt = self._lock_attempt(repo, identity)
+            self._bound_device(repo, identity)
+            if attempt.state is AttemptState.SUCCEEDED:
+                return self._committed_primary(repo, attempt, wire, event)
+            if confirmation_only:
+                raise ResponseConflict("no committed process confirmation")
+
+        outcome = OutcomeCode.POSTCONDITION_VERIFIED
+        token = self._live_receipt.set(wire)
+        try:
+            verification = self.verify_reported_outcome(identity, principal, outcome)
+        finally:
+            self._live_receipt.reset(token)
+        with self._transaction() as (_, repo):
+            action, attempt = self._lock_attempt(repo, identity)
+            self._bound_device(repo, identity)
+            if attempt.state is AttemptState.SUCCEEDED:
+                return self._committed_primary(repo, attempt, wire, event)
+            now = repo.now()
+            self._require_live(attempt, now)
+            if (attempt.state is not AttemptState.EXECUTING
+                    or verification.binding != self._outcome_binding(attempt, outcome)
+                    or not verification.checked_at <= now < verification.expires_at):
+                raise ResponseConflict("independent process verification is no longer eligible")
+            return self._commit_primary(repo, action, attempt, now, wire, self._primary_completion_signer, event)
 
     def acknowledge_with_timing(self, identity, principal, nonce):
         if (not self.requires_defender_timing or not valid_timing_nonce(nonce)

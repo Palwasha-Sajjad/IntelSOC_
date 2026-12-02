@@ -20,4 +20,22 @@ A new acknowledgement must arrive before both the signed expiry and the attempt 
 
 The server uses INTELSOC_ACTION_SIGNING_PRIVATE_KEY and INTELSOC_ACTION_SIGNING_PUBLIC_KEY, using the same explicitly configured Ed25519 material as the signing foundation. Polling fails closed if this material or its signing dependencies are unavailable. Ordinary startup and the other agent operations still work without operational signing material. Future agent provisioning must supply a trusted public-key set independently of poll responses.
 
+## Scoped process result confirmation
+
+The disposable process composition can opt in to signed primary completion.
+It requires exact action, device and credential scope, a pinned server signer
+and a separate pinned process observer. It verifies the process incarnation
+and its exit against the original authorization and acknowledged interval.
+The agent submits the independent `observer_receipt` and keeps its exact bytes
+in the protected journal. Verified state, receipt digest and signed completion
+commit together. The result response carries `X-IntelSOC-Primary-Completion`.
+
+After a lost response, the same authenticated endpoint can resend the exact
+receipt with `observer_confirmation_only: true`. This retrieves an existing
+commit and never finalizes an uncommitted or uncertain attempt. The endpoint
+validates the signature against the attempt and stored receipt before closing
+the local record. The existing scan result contract continues to use its
+separate observer verification path. Deployment must configure a protected
+process observer and an authorized fixture before enabling process execution.
+
 The repository Caddyfile exposes these three exact POST operations on the endpoint listener with a 2048-byte limit. Enrollment and heartbeat keep their existing routes. Operator and agent administration stay on the private dashboard listener. A future deployment-kit update must add equivalent allowlists and limits and provision the trusted public keys. Actual delivery recovery, native execution and postcondition verification remain deferred.

@@ -119,6 +119,79 @@ def test_managed_process_intake_requires_exact_pilot_scope_and_ack(persisted, mo
     assert report.await_count == int(fault is None)
 
 
+@pytest.mark.parametrize("mode", ["verified", "lost_result", "forged_confirmation"])
+def test_process_closure_requires_signed_confirmation_and_never_reexecutes(persisted, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from app.endpoint_agent.transport import AgentReply
+    from app.response.action_protocol import _canonical_json
+    from app.response.primary_completion import PRIMARY_COMPLETION_HEADER, sign_primary_completion
+    from test_response_execution import ephemeral_dispatch_key
+
+    saved = persisted
+    spec = validate_action(saved.config.device_id, ActionType.KILL_PROCESS, AuthorizationMode.MANUAL,
+        {"pid": 1234, "started_at": (saved.at - timedelta(seconds=2)).isoformat(),
+         "executable": r"C:\Lab\fixture.exe" if os.name == "nt" else "/opt/lab/fixture"})
+    wire = saved.wire(candidate=replace(saved.signing.action, action_type=spec.action_type,
+                                      parameters=spec.parameters.model_dump(), target_key=spec.target_key))
+    action, attempt = saved.ids
+    credential = saved.credentials.current
+    journal = saved.journal
+    journal.enable_primary_completion()
+    assert journal.receive(wire)
+    assert journal.begin_acknowledgement(action, attempt) and journal.confirm_acknowledgement(action, attempt)
+    digest = sha256(wire).hexdigest()
+    receipt = b"independent fixture observation"
+    calls = []
+
+    def intercept(*args, **kwargs):
+        calls.append("claimed")
+        assert journal.claim_instruction(action, attempt, expected_digest=digest)
+        assert journal.record_outcome(action, attempt, LocalObservation.EFFECT_UNVERIFIED)
+        return LocalObservation.EFFECT_UNVERIFIED
+
+    monkeypatch.setattr(native_process, "run_journal_process", intercept)
+    signer = ephemeral_dispatch_key()[0] if mode == "forged_confirmation" else saved.signing.key
+    identity = SimpleNamespace(action_id=action, attempt_id=attempt, device_id=saved.config.device_id,
+                               credential_id=credential.identifier)
+    confirmation = sign_primary_completion(identity, digest, sha256(receipt).hexdigest(), signer)
+    client = object.__new__(LabScanClient)
+    client._config = saved.config
+
+    async def post(path, payload, **kwargs):
+        assert path.endswith(f"/{action}/result") and kwargs["credential"] == credential
+        assert journal.pending_primary_confirmation(action_type=ActionType.BLOCK_IP) is None
+        assert journal.pending_primary_confirmation(action_type=ActionType.KILL_PROCESS) == (action, attempt, receipt)
+        assert payload["observer_receipt"] == receipt.decode("ascii")
+        recovered = payload.get("observer_confirmation_only", False)
+        calls.append("confirmation_only" if recovered else "result")
+        headers = [("Content-Type", "application/json")]
+        if mode != "lost_result" or recovered:
+            headers.append((PRIMARY_COMPLETION_HEADER, confirmation.decode("ascii")))
+        return AgentReply(200, tuple(headers), _canonical_json({"attempt_id": str(attempt), "state": "SUCCEEDED",
+                                                                "outcome_verified": True}))
+
+    monkeypatch.setattr(client, "_post", post)
+    def report():
+        return run(native_process.report_disposable_process(journal, client, credential, action, attempt,
+            expected_digest=digest, target=object(), read_observer_receipt=AsyncMock(return_value=receipt)))
+
+    if mode == "verified":
+        assert report()
+    elif mode == "forged_confirmation":
+        with pytest.raises(JournalAuthorizationError):
+            report()
+        assert journal.has_unresolved_work()
+    else:
+        with pytest.raises(ProtocolError):
+            report()
+        assert journal.has_unresolved_work()
+        assert not run(native_process.confirm_disposable_process(saved.reopen(), client, credential, approved_action=uuid4()))
+        assert run(native_process.confirm_disposable_process(saved.reopen(), client, credential, approved_action=action))
+    assert calls == ["claimed", "result"] + (["confirmation_only"] if mode == "lost_result" else [])
+    assert journal.has_unresolved_work() is (mode == "forged_confirmation")
+
+
 @pytest.mark.skipif(os.getenv("INTELSOC_DISPOSABLE_PROCESS_TEST") != "1", reason="native child requires explicit opt-in")
 def test_signed_native_disposable_process_exits_once(persisted):
     saved = persisted

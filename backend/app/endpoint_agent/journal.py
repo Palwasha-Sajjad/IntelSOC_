@@ -19,7 +19,7 @@ from app.response.action_protocol import (
 )
 from app.response.domain import ActionSpec, ActionType, AuthorizationMode, ProtectedTargets
 from app.response.ip_block_receipt import MAX_IP_BLOCK_RECEIPT
-from app.response.primary_completion import MAX_PRIMARY_COMPLETION, verify_primary_completion
+from app.response.primary_completion import MAX_PRIMARY_COMPLETION, MAX_PRIMARY_OBSERVATION, verify_primary_completion
 from app.response.reversal_protocol import (
     ReversalBinding, ReversalObservation, read_reversal_authorization, verify_reversal_binding, verify_reversal_completion,
     verify_reversal_observation,
@@ -40,6 +40,7 @@ _REVERSAL_SCHEMA_VERSION = 3
 _REVERSAL_COMPLETION_VERSION = 4
 _PRIMARY_COMPLETION_VERSION = 5
 _MAX_HISTORY_BYTES = 2048
+_PRIMARY_OBSERVATION_LIMITS = {ActionType.BLOCK_IP: MAX_IP_BLOCK_RECEIPT, ActionType.KILL_PROCESS: MAX_PRIMARY_OBSERVATION}
 _SCHEMA = (
     """CREATE TABLE journal_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -538,8 +539,8 @@ class ExecutionJournal:
 
     def _check_primary_completion(self, entry, receipt, completion):
         try:
-            if (entry.authorization.action.action_type is not ActionType.BLOCK_IP or type(receipt) is not bytes
-                    or not 0 < len(receipt) <= MAX_IP_BLOCK_RECEIPT):
+            maximum = _PRIMARY_OBSERVATION_LIMITS.get(entry.authorization.action.action_type, 0)
+            if type(receipt) is not bytes or not 0 < len(receipt) <= maximum:
                 raise ValueError
             verify_primary_completion(completion, self._config.trusted_keys, authorization=entry.authorization,
                                       authorization_digest=entry.digest, receipt_digest=sha256(receipt).hexdigest())
@@ -561,7 +562,7 @@ class ExecutionJournal:
         return False
 
     def record_primary_observation(self, action_id: UUID, attempt_id: UUID, receipt: bytes) -> None:
-        if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_IP_BLOCK_RECEIPT or not receipt.isascii():
+        if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_PRIMARY_OBSERVATION or not receipt.isascii():
             raise JournalAuthorizationError("invalid primary observation size or encoding")
         with self._transaction() as db:
             if db.execute("PRAGMA user_version").fetchone() != (_PRIMARY_COMPLETION_VERSION,):
@@ -569,18 +570,29 @@ class ExecutionJournal:
             row = db.execute("SELECT * FROM receipts WHERE action_id=? AND attempt_id=?",
                              (_wire_uuid(action_id), _wire_uuid(attempt_id))).fetchone()
             entry = self._entry(row) if row is not None else None
-            if (entry is None or entry.state is not _STATE.EXECUTING
-                    or entry.authorization.action.action_type is not ActionType.BLOCK_IP):
+            if entry is None:
                 raise JournalConflict("primary observation requires an exact executing primary claim")
-            self._advance(db, entry, _STATE.OUTCOME_RECORDED, self._checked_now(), LocalObservation.EFFECT_UNVERIFIED)
+            action_type = entry.authorization.action.action_type
+            if len(receipt) > _PRIMARY_OBSERVATION_LIMITS.get(action_type, 0):
+                raise JournalAuthorizationError("invalid primary observation for action")
+            if action_type is ActionType.BLOCK_IP and entry.state is _STATE.EXECUTING:
+                self._advance(db, entry, _STATE.OUTCOME_RECORDED, self._checked_now(), LocalObservation.EFFECT_UNVERIFIED)
+            elif (action_type is not ActionType.KILL_PROCESS or entry.state is not _STATE.OUTCOME_RECORDED
+                  or entry.history[-1].code != LocalObservation.EFFECT_UNVERIFIED):
+                raise JournalConflict("primary observation requires an exact executing primary claim")
+            existing = db.execute("SELECT receipt FROM primary_observations WHERE attempt_id=?", (str(attempt_id),)).fetchone()
+            if existing is not None:
+                if existing == (receipt,):
+                    return
+                raise JournalConflict("conflicting primary observation")
             db.execute("INSERT INTO primary_observations VALUES (?, ?)", (str(attempt_id), receipt))
 
-    def pending_primary_confirmation(self) -> tuple[UUID, UUID, bytes] | None:
+    def pending_primary_confirmation(self, *, action_type: ActionType | None = None) -> tuple[UUID, UUID, bytes] | None:
         """Read durable evidence only. The backend must already have committed it."""
         with self._transaction(read_only=True) as db:
             if db.execute("PRAGMA user_version").fetchone() != (_PRIMARY_COMPLETION_VERSION,):
                 raise JournalConflict("primary confirmation requires an explicitly upgraded journal")
-            rows = db.execute("""SELECT saved.action_id, saved.attempt_id, observation.receipt
+            rows = db.execute("""SELECT saved.*, observation.receipt
                 FROM primary_observations observation JOIN receipts saved USING (attempt_id)
                 LEFT JOIN primary_completions result USING (attempt_id)
                 WHERE result.attempt_id IS NULL AND saved.state='OUTCOME_RECORDED' LIMIT 2""").fetchall()
@@ -588,8 +600,12 @@ class ExecutionJournal:
                 return None
             if len(rows) != 1:
                 raise JournalConflict("multiple unresolved primary observations")
-            action, attempt, receipt = rows[0]
-            return _parse_uuid(action), _parse_uuid(attempt), receipt
+            row = rows[0]
+            entry = self._entry(row[:-1])
+            authorization = entry.authorization
+            if action_type is not None and authorization.action.action_type is not action_type:
+                return None
+            return authorization.action_id, authorization.attempt_id, row[-1]
 
     def mark_primary_completed(self, action_id: UUID, attempt_id: UUID, completion: bytes) -> bool:
         with self._transaction() as db:
