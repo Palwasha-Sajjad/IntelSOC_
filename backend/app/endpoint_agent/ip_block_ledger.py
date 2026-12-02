@@ -147,6 +147,20 @@ class NativeIPLedger:
             return db.execute("""UPDATE mitigations SET restored=1 WHERE action=?
                 AND removal_started=1 AND restored=0""", (_wire_uuid(action),)).rowcount == 1
 
+    def pending_mitigation(self, target: str) -> NativeIPMitigation | None:
+        """Read the active obligation even after a cleanup was started."""
+        with self._transaction() as db:
+            row = db.execute("""SELECT attempt,action,target,expires,authorization,permit FROM mitigations
+                WHERE target=? AND restored=0""", (target,)).fetchone()
+        return NativeIPMitigation(*row) if row is not None else None
+
+    def arm_recovery(self, record: NativeIPMitigation) -> bool:
+        """Persist recovery before an idempotent native removal of the exact recorded scope."""
+        with self._transaction() as db:
+            return db.execute("""UPDATE mitigations SET removal_started=1 WHERE attempt=? AND action=?
+                AND target=? AND authorization=? AND permit=? AND expires=? AND restored=0""",
+                (record.attempt, record.action, record.target, record.authorization, record.permit, record.expires)).rowcount == 1
+
     def arm(self, *, attempt: UUID, action: UUID, target: str, expires: datetime, wire: bytes, permit: str) -> bool:
         """Commit the expiry obligation and unique claim before the first native write."""
         attempt_id = _wire_uuid(attempt)

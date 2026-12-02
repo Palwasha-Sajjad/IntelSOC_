@@ -53,9 +53,9 @@ def _system_directory():
     return Path(buffer.value)
 
 
-def _read_events(system: Path, query: str, limit: int) -> tuple[ElementTree.Element, ...]:
+def _read_events(system: Path, query: str, limit: int, *, channel=DEFENDER_CHANNEL) -> tuple[ElementTree.Element, ...]:
     result = subprocess.run(
-        (str(system / "wevtutil.exe"), "qe", DEFENDER_CHANNEL, f"/q:{query}", "/rd:true", f"/c:{limit}",
+        (str(system / "wevtutil.exe"), "qe", channel, f"/q:{query}", "/rd:true", f"/c:{limit}",
          "/f:xml", "/e:Events", "/uni:true"),
         cwd=system, env={"SystemRoot": str(system.parent)}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, check=True, timeout=_LOG_QUERY_TIMEOUT, shell=False,

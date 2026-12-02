@@ -62,8 +62,8 @@ protected `operator_scope_reader` only for independently accepted action pairs. 
 Caddy route accepts only POST and limits the request to 24 KB.
 
 The catalog includes host isolation and restoration. Isolation refuses execution
-reservation and issuance. Restoration refuses an offer or claim grant until the
-native recovery path is implemented and accepted.
+reservation and issuance. Restoration refuses an offer or claim grant pending
+native acceptance of the protected recovery path.
 
 ## Action request and response
 

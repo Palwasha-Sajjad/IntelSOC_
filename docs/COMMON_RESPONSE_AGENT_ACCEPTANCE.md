@@ -196,10 +196,8 @@ confirmation recovery leaves the original execution history intact.
 | `isolate_host` | Require a platform-native owned isolation policy, continuously verified HTTPS and management reachability, an independently reachable recovery console, and restart-safe local restoration tested with HTTPS disconnected. Verify new and existing flows in both address families. |
 | `unisolate_host` | Require an immutable baseline and exact policy ownership. Verify only the owned isolation policy is removed and that expected traffic, management, and any unrelated firewall policy survive manual reversal and crash recovery. |
 
-Host isolation and restoration are blocked at reservation or grant issuance
-while their native executors and recovery supervisors are missing. For the
-account and domain pairs, the next deployment gate is protected actuator and
-observer composition. Keep privileged changes and recovery state under the
+Normal host isolation reservation and reversal grant issuance remain blocked
+pending native acceptance. Keep privileged changes and recovery state under the
 actuator identity, independent evidence under the observer identity, and
 credentials and the execution journal under the enrolled agent identity.
 
@@ -227,3 +225,31 @@ non-root UIDs for the agent and observer. Give the observer a narrowly scoped
 read-only source of account evidence, with no credential-store or shadow-file
 access. On Windows verify the dedicated SCM identities, effective token access,
 and named-pipe DACLs before starting a fixture action.
+
+### Host isolation fixture
+
+The protected peer supports `pilot-isolation` on a disposable host with three
+separate interfaces for data, management, and recovery. Bind the two protected
+destinations to those management and recovery interfaces, disable forwarding,
+and make sure the recovery console works with agent HTTPS disconnected. A
+separately pinned witness must establish protected-path availability and
+positive IPv4 and IPv6 packet dispositions in both data directions. The local
+observer also checks the effective native Windows rule stores or Linux nftables
+inventory. An unavailable route, witness, or ownership observation fails closed.
+
+The actuator durably arms recovery before adding the owned rules. It removes
+only exact owned rules on path loss, expiry, shutdown, or restart. A rebooted
+actuator can release the old policy using its ledger and historical public
+signing pins without connecting to the server. Unknown rule changes remain
+recorded for local reconciliation. Verify native behavior on both OSes,
+including Windows partial rule creation, before wiring host dispatch.
+
+`DomainCollector` reads the native hosts file and the client resolver for a
+configured `.test` target and a separate control name. `WindowsAccountAuditCollector`
+queries the exact local SID in Security audit records and requires the protected
+pre-change cursor and signed start permit. `AccountCollector` also checks native
+account state. `LinuxAccountAuditCollector` reads a bounded audit tail and
+matches the shadow-utils expiry event against a protected boot and cursor.
+Provision scoped read access to the audit stream and an independent read-only
+account-state source. Missing or ambiguous audit generations and a boot change
+require reconciliation before account restoration.

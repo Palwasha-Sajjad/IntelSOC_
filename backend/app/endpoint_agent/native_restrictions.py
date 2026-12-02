@@ -6,10 +6,11 @@ from threading import Lock
 from uuid import UUID
 
 from app.response.action_protocol import TrustedActionKeys
-from app.response.domain import AccountParameters, ActionType, AuthorizationMode, DomainParameters
+from app.response.domain import AccountParameters, ActionType, AuthorizationMode, DomainParameters, IsolationParameters
 from app.response.reversal_protocol import domain_effect_digest, read_reversal_authorization, verify_reversal_ownership
 
 from .config import AgentError
+from .host_isolation import NativeHostIsolation
 from .journal import ClaimedInstruction, ExecutionJournal, JournalError, JournalState, LocalObservation
 from .native_account import NativeAccountError, NativeTestAccount
 from .native_domain import NativeDomainError, NativeTestDomain
@@ -19,7 +20,7 @@ class NativeRestrictionError(AgentError):
     """The exact fixture, claim or native restriction could not be established."""
 
 
-def restriction_fixture(action, account, domain):
+def restriction_fixture(action, account, domain, host=None):
     if action.mode is AuthorizationMode.MANUAL:
         params = action.parameters
         if (action.action_type in {ActionType.LOCK_USER, ActionType.UNLOCK_USER}
@@ -30,6 +31,10 @@ def restriction_fixture(action, account, domain):
                 and type(params) is DomainParameters and type(domain) is NativeTestDomain
                 and params.domain == domain.domain and params.profile == "pilot-hosts"):
             return domain
+        if (action.action_type in {ActionType.ISOLATE_HOST, ActionType.UNISOLATE_HOST}
+                and type(params) is IsolationParameters and type(host) is NativeHostIsolation
+                and params.profile == "pilot-isolation"):
+            return host
     raise NativeRestrictionError("outside the configured native test fixture")
 
 
@@ -59,7 +64,7 @@ class NativeTestRestrictions:
     @staticmethod
     def _change(fixture, action_id, *, restricted):
         try:
-            if type(fixture) is NativeTestDomain:
+            if type(fixture) in {NativeTestDomain, NativeHostIsolation}:
                 fixture.change(action_id, restricted=restricted)
             else:
                 fixture.change(restricted=restricted)

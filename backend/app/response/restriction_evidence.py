@@ -25,6 +25,7 @@ from .reversal_protocol import (
 _DOMAIN = b"IntelSOC:restriction-readback:v1\x00"
 _BASELINE_DOMAIN = b"IntelSOC:restriction-baseline:v1\x00"
 RESTRICTION_PRIMARIES = frozenset({ActionType.LOCK_USER, ActionType.SINKHOLE_DOMAIN})
+PROTECTED_PRIMARIES = RESTRICTION_PRIMARIES | {ActionType.ISOLATE_HOST}
 _LOOPBACK = ("127.0.0.1", "::1")
 _FRESHNESS = timedelta(seconds=30)
 
@@ -61,8 +62,8 @@ class RestrictionReadback:
                     or not self.restricted and any(value.is_loopback or value.is_unspecified or value.is_multicast
                                                    or getattr(value, "ipv4_mapped", None) is not None for value in ips)):
                 raise ValueError("unexpected independent resolver result")
-        elif action_type is not ActionType.LOCK_USER or addresses is not None:
-            raise ValueError("invalid account or domain readback")
+        elif action_type not in {ActionType.LOCK_USER, ActionType.ISOLATE_HOST} or addresses is not None:
+            raise ValueError("invalid protected restriction readback")
         owner = _wire_uuid(self.owner_attempt_id) if self.restricted else None
         return [_wire_time(self.captured_at), self.target_key, self.restricted, self.state_digest, self.controls_digest,
                 self.owned_effect_digest, owner, list(addresses) if addresses is not None else None]
@@ -96,7 +97,7 @@ def _authorization(binding, wire, trust):
         expected_credential_id=identity.credential_id, now=dispatched, protected_targets=ProtectedTargets())
     if ((signed.action_id, signed.attempt_id, signed.issued_at, signed.expires_at) !=
             (identity.action_id, identity.attempt_id, dispatched, expires)
-            or signed.action.mode is not AuthorizationMode.MANUAL or signed.action.action_type not in RESTRICTION_PRIMARIES):
+            or signed.action.mode is not AuthorizationMode.MANUAL or signed.action.action_type not in PROTECTED_PRIMARIES):
         raise ValueError("invalid restriction authorization")
     if type(binding) is ExecutionAcknowledgement and not binding.matches(signed, wire):
         raise ValueError("start permit does not match restriction authorization")
@@ -106,6 +107,8 @@ def _authorization(binding, wire, trust):
     if signed.action.action_type is ActionType.SINKHOLE_DOMAIN and (
             parameters.profile != "pilot-hosts" or not parameters.domain.endswith(".test")):
         raise ValueError("unsupported domain restriction profile")
+    if signed.action.action_type is ActionType.ISOLATE_HOST and parameters.profile != "pilot-isolation":
+        raise ValueError("unsupported host isolation profile")
     return signed
 
 

@@ -22,10 +22,10 @@ class NativeDomainError(RuntimeError):
     """A local test-domain override could not be safely established or removed."""
 
 
-def _hosts_file(windows):
+def _hosts_file(windows, *, write=True):
     path = _system_directory() / "drivers" / "etc" / "hosts" if windows else Path("/etc/hosts")
     location, info = _protected_path(str(path), windows=windows)
-    if info.st_nlink != 1 or (not windows and (os.geteuid() != 0 or os.listxattr(location))):
+    if info.st_nlink != 1 or not windows and write and (os.geteuid() != 0 or os.listxattr(location)):
         raise NativeDomainError("unsupported hosts file ownership or metadata")
     return location, info
 
@@ -110,6 +110,21 @@ class NativeTestDomain:
 
     def restricted(self, action_id: UUID) -> bool:
         return self._access(action_id)
+
+    def observe_hosts(self, action_id: UUID):
+        """Read exact ownership and unrelated hosts bytes under a read-only identity."""
+        platform = detect_platform()
+        if platform not in {"windows", "linux"}:
+            raise NativeDomainError("unsupported native domain platform")
+        path, before = _hosts_file(platform == "windows", write=False)
+        contents = _read_hosts(path)
+        _, after = _hosts_file(platform == "windows", write=False)
+        if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns):
+            raise NativeDomainError("hosts inventory changed during readback")
+        present, rules = self._mapping(action_id, contents)
+        unrelated = b"".join(line for line in contents.splitlines(keepends=True) if line not in rules)
+        return present, unrelated
 
     def change(self, action_id: UUID, *, restricted: bool) -> None:
         if type(restricted) is not bool or self._access(action_id, restricted) is not restricted:
