@@ -93,6 +93,9 @@ class ExecutionRepository(AgentRepository):
             WHERE device_id=%s AND execution_state='QUEUED' AND execution_deadline > clock_timestamp()
               AND created_at < %s
             AND NOT EXISTS (
+                SELECT 1 FROM public.response_ssh_jobs AS job WHERE job.action_id=response_actions.action_id
+            )
+            AND NOT EXISTS (
                 SELECT 1 FROM public.response_execution_attempts AS a
                 WHERE a.action_id=response_actions.action_id
                   AND a.state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
@@ -106,14 +109,26 @@ class ExecutionRepository(AgentRepository):
             query + " ORDER BY created_at, action_id LIMIT %s", (*parameters, limit),
         ).fetchall()
 
+    def ssh_blocks_legacy_execution(self, action_id: UUID, device_id: UUID) -> bool:
+        # The action lock protects the assignment and the device lock serializes
+        # the unresolved-work check against a concurrent SSH worker claim.
+        return self._one("""
+            SELECT EXISTS (
+                SELECT 1 FROM public.response_ssh_jobs
+                WHERE action_id=%s OR (device_id=%s AND state IN ('CLAIMED','UNKNOWN'))
+            ) AS busy
+        """, (action_id, device_id))["busy"]
+
     def device_has_unresolved_attempt(self, device_id: UUID) -> bool:
         # Caller holds the device row exclusively for on-demand issuance.
         return self._one("""
             SELECT EXISTS (
                 SELECT 1 FROM public.response_execution_attempts
                 WHERE device_id=%s AND state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
+                UNION ALL
+                SELECT 1 FROM public.response_ssh_jobs WHERE device_id=%s AND state IN ('CLAIMED','UNKNOWN')
             ) AS busy
-        """, (device_id,))["busy"]
+        """, (device_id, device_id))["busy"]
 
     def device_has_unresolved_except(self, device_id: UUID, reviewed_attempt: UUID) -> bool:
         """For a successor that has already passed admission for one expired UNKNOWN row."""
@@ -122,8 +137,10 @@ class ExecutionRepository(AgentRepository):
                 SELECT 1 FROM public.response_execution_attempts
                 WHERE device_id=%s AND state IN ('RESERVED', 'DISPATCHED', 'EXECUTING', 'UNKNOWN')
                   AND NOT (attempt_id=%s AND state='UNKNOWN' AND outcome_code='lease_expired')
+                UNION ALL
+                SELECT 1 FROM public.response_ssh_jobs WHERE device_id=%s AND state IN ('CLAIMED','UNKNOWN')
             ) AS busy
-        """, (device_id, reviewed_attempt))["busy"]
+        """, (device_id, reviewed_attempt, device_id))["busy"]
 
     def agent_attempt_identity(
         self, action_id: UUID, attempt_id: UUID, device_id: UUID, credential_id: UUID,

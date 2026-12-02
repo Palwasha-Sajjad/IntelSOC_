@@ -119,6 +119,8 @@ class ResponseExecutionService(ResponseService):
         approval = self._require_execution_approval(repo, action)
         device = (self._bound_device(repo, identity, exclusive=True) if exclusive_device
                   else self._bound_device(repo, identity))
+        if repo.ssh_blocks_legacy_execution(identity.action_id, identity.device_id):
+            raise ResponseConflict("SSH execution owns the action or has unresolved work on the device")
         ready = repo.execution_readiness(identity.device_id, identity.credential_id)
         spec = self._validate_execution_authority(repo, action, approval, device, policy)
         now = repo.now()

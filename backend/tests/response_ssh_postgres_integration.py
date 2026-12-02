@@ -1,0 +1,213 @@
+"""Inert SSH integration against the marked disposable PostgreSQL fixture."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from app.response.domain import ActionType, ExecutionState
+from app.response.service import ResponseConflict, ResponseForbidden
+from app.response.ssh_execution import SSHExecutionService
+from app.response.ssh_transport import ProbeResult, ProbeStatus
+from app.workers.response_ssh_worker import SSHActionHandler, SSHResponseWorker, SSHVerifiedResult
+
+from response_postgres_integration import agent_world, execution_world, verified_connection, world
+from test_response_ssh_transport import _key
+from test_response_ssh_worker import fixture_config, fixture_identity
+
+
+@pytest.fixture
+def ssh_world(world, tmp_path):
+    response, request, admin, analyst, connect = world
+    with connect() as conn:
+        conn.execute("UPDATE public.registered_devices SET platform='windows' WHERE device_id=%s", (request.device_id,))
+    config = fixture_config()
+    ssh = SSHExecutionService(connect=connect)
+    device = ssh.configure(admin, request.device_id, config, expected_revision=0)
+    (tmp_path / "fixture.pub").write_bytes(_key(b"b")[0])
+    transport = Mock()
+    transport.probe_windows.return_value = ProbeResult(ProbeStatus.VERIFIED, 0, fixture_identity(config))
+
+    def verify(claim, deadline):
+        job = claim.job
+        return SSHVerifiedResult(job.job_id, job.action_id, job.device_id, ExecutionState.SUCCEEDED, uuid4())
+
+    execute = Mock(return_value=None)
+    verifier = Mock(side_effect=verify)
+
+    def make_worker():
+        return SSHResponseWorker(ssh, tmp_path,
+                                 handlers={ActionType.SCAN_ENDPOINT: SSHActionHandler(execute, verifier)},
+                                 transport=transport)
+
+    worker = make_worker()
+
+    def make_action():
+        entry = response.create_manual(replace(request, idempotency_key=uuid4().hex), admin, directly_authorized=True)
+        return response.queue(entry.action_id)
+
+    return SimpleNamespace(**locals())
+
+
+def test_admin_configuration_revision_and_empty_registry(ssh_world):
+    s = ssh_world
+    changed = replace(s.config, host="192.0.2.29")
+    with pytest.raises(ResponseForbidden):
+        s.ssh.configure(s.analyst, s.device.device_id, changed, expected_revision=1)
+    with pytest.raises(ResponseConflict):
+        s.ssh.configure(s.admin, s.device.device_id, changed, expected_revision=0)
+    updated = s.ssh.configure(s.admin, s.device.device_id, changed, expected_revision=1)
+    assert s.ssh.probe_configuration(s.device.device_id) == updated
+    assert updated.revision == 2 and updated.configuration.host_fingerprint == s.config.host_fingerprint
+    empty = SSHResponseWorker(s.ssh, s.tmp_path, transport=s.transport)
+    with pytest.raises(ResponseForbidden):
+        empty.enqueue(s.admin, s.make_action().action_id)
+    assert empty.process_once() is None
+    s.transport.probe_windows.assert_not_called()
+
+
+def test_requires_approval_and_admin_assignment(ssh_world):
+    s = ssh_world
+    pending = s.response.create_manual(s.request, s.analyst)
+    with pytest.raises(ResponseForbidden):
+        s.worker.enqueue(s.admin, pending.action_id)
+    approved = s.make_action()
+    with pytest.raises(ResponseForbidden):
+        s.worker.enqueue(s.analyst, approved.action_id)
+    with s.connect() as conn:
+        conn.execute("DELETE FROM public.response_approvals WHERE action_id=%s", (approved.action_id,))
+    with pytest.raises(ResponseForbidden):
+        s.worker.enqueue(s.admin, approved.action_id)
+    s.execute.assert_not_called()
+
+
+def test_two_workers_claim_an_action_once_without_legacy_agent(ssh_world):
+    s = ssh_world
+    action = s.make_action()
+    queued = s.worker.enqueue(s.admin, action.action_id)
+    with pytest.raises(ResponseConflict):
+        s.worker.enqueue(s.admin, action.action_id)
+    start = Barrier(2, timeout=10)
+
+    def cycle():
+        worker = s.make_worker()
+        start.wait()
+        return worker.process_once()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = [job for job in executor.map(lambda _: cycle(), range(2)) if job is not None]
+    assert len(outcomes) == 1
+    result = outcomes[0]
+    assert (result.job_id, result.state, result.outcome_code) == (queued.job_id, "SUCCEEDED", "postcondition_verified")
+    assert result.evidence_id is not None and s.worker.process_once() is None
+    s.execute.assert_called_once()
+    s.verifier.assert_called_once()
+    assert s.response.get_action(action.action_id, s.admin).execution_state is ExecutionState.SUCCEEDED
+    with s.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM public.response_agent_credentials WHERE device_id=%s",
+                            (s.device.device_id,)).fetchone() == (0,)
+        assert conn.execute("""SELECT event_type FROM public.response_audit_logs WHERE action_id=%s
+                             AND metadata->>'attempt_id'=%s ORDER BY created_at""",
+                            (action.action_id, str(queued.job_id))).fetchall() == [
+            ("ssh_execution_queued",), ("ssh_execution_claimed",), ("ssh_execution_postcondition_verified",),
+        ]
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("identity", "identity_mismatch"), ("unavailable", "verification_unavailable"),
+    ("wrong_binding", "verification_rejected"), ("exception", "executor_unavailable"),
+])
+def test_denial_and_uncertainty_are_persistent(ssh_world, case, expected):
+    s = ssh_world
+    if case == "identity":
+        s.transport.probe_windows.return_value = ProbeResult(ProbeStatus.VERIFIED, 0,
+                                                            replace(fixture_identity(s.config), administrator=False))
+    elif case == "unavailable":
+        s.verifier.side_effect = lambda *_: None
+    elif case == "wrong_binding":
+        s.verifier.side_effect = lambda _, __: SSHVerifiedResult(
+            uuid4(), uuid4(), s.device.device_id, ExecutionState.SUCCEEDED, uuid4(),
+        )
+    else:
+        s.execute.side_effect = TimeoutError("synthetic failure")
+    action = s.make_action()
+    s.worker.enqueue(s.admin, action.action_id)
+    result = s.worker.process_once()
+    assert result.outcome_code == expected and result.evidence_id is None
+    assert s.make_worker().process_once() is None
+    if case == "identity":
+        assert result.state == "DENIED"
+        s.execute.assert_not_called()
+    else:
+        assert result.state == "UNKNOWN"
+        other_action = s.make_action()
+        s.worker.enqueue(s.admin, other_action.action_id)
+        assert s.make_worker().process_once() is None
+
+
+@pytest.mark.parametrize("change", ["config", "cancel", "deadline"])
+def test_change_after_assignment_prevents_execution(ssh_world, change):
+    s = ssh_world
+    action = s.make_action()
+    s.worker.enqueue(s.admin, action.action_id)
+    if change == "config":
+        s.ssh.configure(s.admin, s.device.device_id, replace(s.config, host="192.0.2.30"), expected_revision=1)
+    elif change == "cancel":
+        s.response.cancel(action.action_id, s.admin, reason="Synthetic cancellation")
+    else:
+        with s.connect() as conn:
+            conn.execute("""UPDATE public.response_actions SET created_at=clock_timestamp()-interval '1 second',
+                          execution_deadline=clock_timestamp() WHERE action_id=%s""", (action.action_id,))
+    assert s.worker.process_once() is None
+    with s.connect() as conn:
+        assert conn.execute("SELECT state, outcome_code FROM public.response_ssh_jobs WHERE action_id=%s",
+                            (action.action_id,)).fetchone() == ("DENIED", "ineligible")
+    s.transport.probe_windows.assert_not_called()
+    s.execute.assert_not_called()
+
+
+def test_restart_reconciles_expired_claim_once(ssh_world):
+    s = ssh_world
+    action = s.make_action()
+    s.worker.enqueue(s.admin, action.action_id)
+    claim = s.ssh._claim(frozenset({ActionType.SCAN_ENDPOINT}), uuid4())
+    with s.connect() as conn:
+        conn.execute("""UPDATE public.response_ssh_jobs SET queued_at=clock_timestamp()-interval '3 seconds',
+                       claimed_at=clock_timestamp()-interval '2 seconds',
+                       claim_expires_at=clock_timestamp()-interval '1 second' WHERE job_id=%s""", (claim.job.job_id,))
+    restarted = s.make_worker()
+    assert restarted.process_once().outcome_code == "claim_expired"
+    assert restarted.process_once() is None
+    assert s.response.get_action(action.action_id, s.admin).execution_state is ExecutionState.UNKNOWN
+    s.execute.assert_not_called()
+
+
+def test_legacy_reservation_and_ssh_assignment_have_one_winner(execution_world, tmp_path):
+    legacy = execution_world
+    with legacy.connect() as conn:
+        conn.execute("UPDATE public.registered_devices SET platform='windows' WHERE device_id=%s", (legacy.device,))
+    ssh = SSHExecutionService(connect=legacy.connect)
+    ssh.configure(legacy.admin, legacy.device, fixture_config(), expected_revision=0)
+    worker = SSHResponseWorker(ssh, tmp_path, handlers={ActionType.SCAN_ENDPOINT: SSHActionHandler(Mock(), Mock())})
+    start = Barrier(2, timeout=10)
+
+    def compete(operation):
+        start.wait()
+        try:
+            return operation()
+        except ResponseConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(compete, (legacy.reserve, lambda: worker.enqueue(legacy.admin, legacy.action.action_id))))
+    assert sum(outcome is not None for outcome in outcomes) == 1
+    with legacy.connect() as conn:
+        assert conn.execute("""
+            SELECT (SELECT count(*) FROM public.response_execution_attempts WHERE action_id=%s)
+                 + (SELECT count(*) FROM public.response_ssh_jobs WHERE action_id=%s)
+            """, (legacy.action.action_id, legacy.action.action_id)).fetchone() == (1,)

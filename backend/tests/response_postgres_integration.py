@@ -4,7 +4,7 @@ Run explicitly from backend with RE007_INTEGRATION=1. Supply the separately
 verified container's RE007_DISPOSABLE_HOST (127.0.0.1), RE007_DISPOSABLE_PORT,
 RE007_DISPOSABLE_SERVER_IP, RE007_DISPOSABLE_ID, and RE007_DISPOSABLE_PASSWORD.
 The disposable database must be re007_<id>, with role re007, SCRAM authentication
-and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-023
+and server setting intelsoc.re007_disposable=<id>. Apply migrations 001-024
 before running. Also create the empty database re008_upgrade_<id> in the
 same instance. Windows can instead use a temporary, loopback-only PostgreSQL 18
 cluster by providing its marked RE007_DISPOSABLE_NATIVE_DATA directory.

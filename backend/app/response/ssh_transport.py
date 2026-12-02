@@ -84,7 +84,7 @@ class WindowsSSHTarget:
     port: int
     username: str
     expected_hostname: str
-    host_public_key: Path
+    host_public_key: Path | bytes
     host_fingerprint: str
     identity_public_key: Path
     connect_timeout: int = 5
@@ -108,8 +108,14 @@ def _public_key(path: Path) -> tuple[bytes, bytes]:
         raise ValueError("a local public key file is required")
     with path.open("rb") as stream:
         data = stream.read(_KEY_LIMIT + 1)
+    return decode_public_key(data)
+
+
+def decode_public_key(data: bytes) -> tuple[bytes, bytes]:
+    if type(data) is not bytes or len(data) > _KEY_LIMIT:
+        raise ValueError("invalid SSH public key")
     lines = data.splitlines()
-    if len(data) > _KEY_LIMIT or len(lines) != 1:
+    if len(lines) != 1:
         raise ValueError("invalid SSH public key")
     fields = lines[0].split(maxsplit=2)
     if len(fields) < 2 or fields[0] != b"ssh-ed25519":
@@ -118,6 +124,10 @@ def _public_key(path: Path) -> tuple[bytes, bytes]:
     if len(binary) != len(_ED25519_PREFIX) + 32 or not binary.startswith(_ED25519_PREFIX):
         raise ValueError("invalid Ed25519 key encoding")
     return b"ssh-ed25519 " + base64.b64encode(binary), binary
+
+
+def public_key_fingerprint(raw: bytes) -> str:
+    return "SHA256:" + base64.b64encode(sha256(raw).digest()).decode("ascii").rstrip("=")
 
 
 def _ssh_program() -> Path:
@@ -167,7 +177,7 @@ class _Capture:
     limited: bool
 
 
-def _execute(arguments: list[str], timeout: int) -> _Capture:
+def _execute(arguments: list[str], timeout: float) -> _Capture:
     with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           shell=False, close_fds=True) as child, ThreadPoolExecutor(max_workers=2) as readers:
         def read_bounded(stream):
@@ -221,10 +231,14 @@ def _identity(stdout: bytes) -> WindowsIdentity:
 class SSHTransport:
     """Run a fixed probe using public identity selection through the local SSH agent."""
 
-    def probe_windows(self, target: WindowsSSHTarget) -> ProbeResult:
+    def probe_windows(self, target: WindowsSSHTarget, *, budget_seconds: float | None = None) -> ProbeResult:
+        timeout = target.probe_timeout if budget_seconds is None else min(target.probe_timeout, budget_seconds)
+        if timeout <= 0:
+            return ProbeResult(ProbeStatus.PROBE_TIMEOUT)
         try:
-            host_key, raw = _public_key(target.host_public_key)
-            fingerprint = "SHA256:" + base64.b64encode(sha256(raw).digest()).decode("ascii").rstrip("=")
+            source = target.host_public_key
+            host_key, raw = _public_key(source) if isinstance(source, Path) else decode_public_key(source)
+            fingerprint = public_key_fingerprint(raw)
             if not compare_digest(fingerprint, target.host_fingerprint):
                 return ProbeResult(ProbeStatus.HOST_KEY_REJECTED)
             identity, _ = _public_key(target.identity_public_key)
@@ -235,7 +249,7 @@ class SSHTransport:
                 (directory / "identity.pub").write_bytes(identity + b"\n")
                 arguments = _openssh_arguments(target, directory)
                 try:
-                    capture = _execute(arguments, target.probe_timeout)
+                    capture = _execute(arguments, timeout)
                 except OSError:
                     return ProbeResult(ProbeStatus.CLIENT_UNAVAILABLE)
         except (OSError, ValueError):

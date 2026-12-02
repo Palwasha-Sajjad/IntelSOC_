@@ -37,8 +37,12 @@ def _temporary(path, **opts):
     return TemporaryDirectory(dir=path, **opts)
 
 
-def test_probe_uses_only_pinned_host_and_selected_public_identity(target, monkeypatch):
+@pytest.mark.parametrize("embedded_host_key", [False, True])
+def test_probe_uses_only_pinned_host_and_selected_public_identity(target, monkeypatch, embedded_host_key):
     captured_dirs = []
+    budget = 4.5 if embedded_host_key else None
+    if embedded_host_key:
+        target = replace(target, host_public_key=_key(b"a")[0])
 
     def invoke(args, timeout):
         identity = Path(args[args.index("-i") + 1])
@@ -58,13 +62,13 @@ def test_probe_uses_only_pinned_host_and_selected_public_identity(target, monkey
         assert command == "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand"
         script = base64.b64decode(encoded).decode("utf-16-le")
         assert "WindowsIdentity]::GetCurrent()" in script and target.host not in script
-        assert timeout == target.probe_timeout
+        assert timeout == (budget or target.probe_timeout)
         output = {"hostname": "TEST-WIN", "account": "TEST-WIN\\lab-user",
                   "sid": "S-1-5-21-1-2-3-1234", "administrator": True}
         return ssh._Capture(0, json.dumps(output).encode(), b"", False, False)
 
     monkeypatch.setattr(ssh, "_execute", invoke)
-    result = ssh.SSHTransport().probe_windows(target)
+    result = ssh.SSHTransport().probe_windows(target, budget_seconds=budget)
     assert result == ssh.ProbeResult(ssh.ProbeStatus.VERIFIED, 0,
                                     ssh.WindowsIdentity("TEST-WIN", "TEST-WIN\\lab-user", "S-1-5-21-1-2-3-1234", True))
     assert not captured_dirs[0].exists()

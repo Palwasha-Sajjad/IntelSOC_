@@ -51,6 +51,7 @@ def execution(setup, agent, monkeypatch):
         "actor_user_id": setup.principal.user_id, "decided_at": NOW, "authorization_policy_revision": 1,
     }
     repo.execution_readiness.return_value = {"last_heartbeat_at": NOW, "reported_capabilities": ["scan_endpoint"]}
+    repo.ssh_blocks_legacy_execution.return_value = False
     repo.credential.return_value = {"status": "active"}
 
     def insert(ref, now, expiry):

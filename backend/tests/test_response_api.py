@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -16,9 +16,11 @@ from app.response.agent_secrets import CREDENTIAL_PREFIX, ENROLLMENT_PREFIX, gen
 from app.response.domain import ActionType, ExecutionState
 from app.response.persistence import RegisteredDevice
 from app.response.service import ResponseStorageError
+from app.response.ssh_execution import SSHExecutionService
 from app.services import auth_rate_limit_service as rate_limit
 
 from test_response_service import NOW, default_policy, setup, to_result
+from test_response_ssh_worker import fixture_config
 
 
 BASE = "/api/v1/response"
@@ -630,6 +632,7 @@ def test_safe_error_and_router_inventory(api):
         for method in methods
     }
     assert routes_in_app == {
+        ("PUT", "/ssh/devices/{device_id}"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reversal"),
         ("GET", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
@@ -638,6 +641,30 @@ def test_safe_error_and_router_inventory(api):
         ("POST", "/actions/{action_id}/approve"), ("POST", "/actions/{action_id}/reject"),
         ("POST", "/actions/{action_id}/cancel"), ("GET", "/policies"), ("PATCH", "/policies"), ("GET", "/audit"),
     }
+
+
+def test_ssh_configuration_api_reuses_session_origin_quota_and_admin_permissions(api, monkeypatch):
+    service = SSHExecutionService()
+    repo = api.repo
+    repo.device.return_value = RegisteredDevice("windows", "active", "normal")
+    repo.configuration.return_value = repo._one.return_value = None
+    monkeypatch.setattr(service, "_transaction", api.setup.service._transaction)
+    monkeypatch.setitem(app.dependency_overrides, routes.get_ssh_execution_service, lambda: service)
+    device = api.setup.request.device_id
+    path = f"/ssh/devices/{device}"
+    request = {"expected_revision": 0, **asdict(fixture_config())}
+    assert api.send("PUT", path, token=None, json=request).status_code == 401
+    assert api.send("PUT", path, origin=None, json=request).status_code == 403
+    assert api.charged == []
+    assert api.send("PUT", path, json=request).status_code == 403
+    repo.save_configuration.assert_not_called()
+    api.user["role"] = "administrator"
+    rejected = api.send("PUT", path, json={**request, "private_key": "SYNTHETIC-SECRET"})
+    assert rejected.status_code == 422 and "SYNTHETIC-SECRET" not in rejected.text
+    result = api.send("PUT", path, json=request)
+    assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+    assert result.json() == {"device_id": str(device), "revision": 1, "enabled": True}
+    repo.save_configuration.assert_called_once()
 
 
 @pytest.mark.parametrize("unavailable", [False, True])

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import UUID4, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, UUID4, ValidationError
 
 from app.api.response_schemas import (
     ActionQuery, ActionView, AttemptHistoryQuery, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
@@ -22,6 +22,7 @@ from app.response.service import (
     ActionRequest, IdempotencyConflict, ResponseAttemptNotFound, ResponseConflict, ResponseForbidden, ResponseNotFound,
     ResponseService, ResponseStorageError,
 )
+from app.response.ssh_execution import SSHConfiguration, SSHExecutionService
 from app.services.auth_rate_limit_service import (
     RateLimitUnavailable, ResponseMutationRateLimitExceeded, enforce_response_mutation_rate_limit,
 )
@@ -79,6 +80,10 @@ def get_response_service() -> ResponseService:
     return ResponseService()
 
 
+def get_ssh_execution_service() -> SSHExecutionService:
+    return SSHExecutionService()
+
+
 def get_reversal_exchange(request: Request):
     from app.response.reversal_exchange import ReversalExchangeService
 
@@ -122,6 +127,40 @@ def _invoke(operation: Callable, *args, conflict_code: str = "response_conflict"
         raise _error(409, conflict_code, "Response state or revision has changed") from None
     except ValueError:
         raise _error(422, "invalid_response_input", "Response input violates validation or safety policy") from None
+
+
+class SSHConfigurationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_revision: int = Field(ge=0, lt=2147483647)
+    host: str = Field(max_length=253)
+    port: int = Field(ge=1, le=65535)
+    username: str = Field(max_length=64)
+    expected_hostname: str = Field(max_length=63)
+    expected_sid: str = Field(max_length=96)
+    host_public_key: str = Field(max_length=80)
+    host_fingerprint: str = Field(max_length=50)
+    identity_ref: str = Field(max_length=48)
+    enabled: bool = False
+
+
+class SSHConfigurationRevision(BaseModel):
+    device_id: UUID
+    revision: int
+    enabled: bool
+
+
+@router.put("/ssh/devices/{device_id}", response_model=SSHConfigurationRevision)
+def configure_ssh_device(
+    device_id: UUID, body: SSHConfigurationRequest, operator: MutationOperator,
+    service: Annotated[SSHExecutionService, Depends(get_ssh_execution_service)],
+):
+    fields = body.model_dump(exclude={"expected_revision"})
+    configuration = _invoke(SSHConfiguration, **fields)
+    result = _invoke(service.configure, operator, device_id, configuration, expected_revision=body.expected_revision)
+    return JSONResponse({
+        "device_id": str(result.device_id), "revision": result.revision, "enabled": result.configuration.enabled,
+    }, headers=NO_STORE)
 
 
 @router.get("/actions", response_model=list[ActionView])
