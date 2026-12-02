@@ -263,3 +263,26 @@ def test_transport_rejects_non_lab_origin_and_noncanonical_routes(scan):
             run(lab.LabScanTransport(scan.saved.config).post(route, b"{}", bearer=scan.credential.value,
                                                              response_limit=lab.MAX_METADATA_BYTES))
     assert scan.posts == []
+
+
+@pytest.mark.parametrize("cleanup_failed", [False, True])
+def test_empty_poll_requires_successful_capability_withdrawal(scan, monkeypatch, cleanup_failed):
+    action, _ = scan.saved.ids
+    monkeypatch.setattr(lab, "PILOT_DEVICE", scan.saved.config.device_id)
+    monkeypatch.setattr(lab, "PILOT_CREDENTIAL", scan.credential.identifier)
+    monkeypatch.setattr(lab, "require_observer_ready", Mock())
+    monkeypatch.setattr(lab, "_clock_delays", lambda *_: (0, 0))
+    monkeypatch.setattr(HttpsTransport, "_send", lab.LabScanTransport._send)
+    runtime = lab.LabScanRuntime(scan.saved.config, scan.saved.journal, scan.adapter,
+                                 observer_uid=1001, approved_action=action)
+    heartbeat = reply(200, {"last_heartbeat_at": scan.saved.clock().isoformat(), "heartbeat_interval_seconds": 30})
+    scan.responses.extend([
+        heartbeat, heartbeat, AgentReply(204, (), b""),
+        NetworkError("synthetic cleanup failure") if cleanup_failed else heartbeat,
+    ])
+    expected = lab.ScanStep.RECONCILIATION_REQUIRED if cleanup_failed else lab.ScanStep.NO_DELIVERY
+    assert run(runtime.run_once(scan.credential)) is expected
+    assert [path for path, _ in scan.posts] == [HEARTBEAT, HEARTBEAT, POLL, HEARTBEAT]
+    assert scan.posts[-1][1]["reported_capabilities"] == []
+    assert scan.saved.journal.get(action) is None
+    scan.native.assert_not_called()
