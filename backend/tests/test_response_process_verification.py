@@ -17,13 +17,14 @@ from test_response_signed_actions import setup, signing
 
 @pytest.mark.parametrize("executable", ["/opt/intelsoc-test/fixture", r"C:\Lab\fixture.exe"])
 @pytest.mark.parametrize("fault", [None, "missing", "reused_pid", "wrong_executable", "wrong_attempt",
-                                   "wrong_digest", "before_ack", "future", "expired", "naive"])
+                                   "wrong_digest", "before_ack", "future", "expired", "naive", "nonmanual"])
 def test_process_exit_requires_positive_signed_attempt_bound_evidence(signing, executable, fault):
     issued = signing.opts["now"]
     start = issued - timedelta(minutes=4)
-    spec = validate_action(signing.action.device_id, ActionType.KILL_PROCESS, AuthorizationMode.MANUAL,
+    mode = AuthorizationMode.APPROVAL_BASED if fault == "nonmanual" else AuthorizationMode.MANUAL
+    spec = validate_action(signing.action.device_id, ActionType.KILL_PROCESS, mode,
                            {"pid": 1234, "started_at": start.isoformat(), "executable": executable})
-    action = replace(signing.action, action_type=spec.action_type, parameters=spec.parameters.model_dump(),
+    action = replace(signing.action, action_type=spec.action_type, authorization_mode=mode, parameters=spec.parameters.model_dump(),
                      target_key=spec.target_key)
     wire = signing.sign(candidate=action)
     identity = AttemptIdentity(action.action_id, signing.opts["attempt_id"], action.device_id,

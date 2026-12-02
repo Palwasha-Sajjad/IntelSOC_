@@ -18,10 +18,11 @@ from .journal import ClaimedInstruction, ExecutionJournal, JournalError
 from .reversal_runtime import ManagedReversalRuntime
 from .runtime import AgentRuntime, RetrySchedule
 from .timing import TimingTracker, execution_window_wait
-from .transport import AGENT_ROOT, ManagedExecutionTransport, ProtocolError
+from .transport import AGENT_ROOT, ManagedExecutionTransport, NetworkError, ProtocolError
 
 
 log = logging.getLogger(__name__)
+_CONFIRMATION_STAGES = {"pending_confirmation", "reversal_confirmation"}
 
 
 class ManagedPrimaryAdapter(Protocol):
@@ -159,6 +160,21 @@ class ManagedIPRuntime:
         except (AgentError, OSError):
             log.warning("Managed IP capability withdrawal was not confirmed")
 
+    async def _recover_committed(self, stop) -> bool:
+        """Retrieve only committed confirmation, even if new execution is ineligible."""
+        self._stage = "pending_confirmation"
+        pending = self._journal.pending_primary_confirmation()
+        if pending is not None:
+            action, attempt, receipt = pending
+            completion = await self._client.report_block(self._credential, action, attempt, receipt,
+                                                         confirmation_only=True)
+            self._journal.mark_primary_completed(action, attempt, completion)
+            return True
+        if self._reversals is not None and self._journal.has_unresolved_work():
+            self._stage = "reversal_confirmation"
+            return await self._reversals.process_once(stop, confirmation_only=True)
+        return False
+
     async def _run_enabled(self, stop) -> None:
         if not self._journal.primary_completion_enabled():
             log.warning("Managed response paused stage=journal_readiness reason=upgrade_required")
@@ -171,6 +187,7 @@ class ManagedIPRuntime:
         next_heartbeat = next_poll = clock()
         ready = False
         paused = False
+        confirmation_rejected = False
         while not stop.is_set():
             if clock() >= next_heartbeat:
                 ready = False
@@ -206,38 +223,29 @@ class ManagedIPRuntime:
                     return
             if clock() >= next_poll:
                 delay = polling.interval
-                if not paused and self._timing.bounds() is not None:
-                    self._stage = "pending_confirmation"
+                if not confirmation_rejected:
                     try:
-                        pending = self._journal.pending_primary_confirmation()
-                        if pending is not None:
-                            action, attempt, receipt = pending
-                            completion = await self._client.report_block(
-                                self._credential, action, attempt, receipt, confirmation_only=True)
-                            self._stage = "primary_completion"
-                            self._journal.mark_primary_completed(action, attempt, completion)
-                        else:
-                            unresolved = self._journal.has_unresolved_work()
-                            if unresolved and self._reversals is not None:
-                                self._stage = "reversal_confirmation"
-                                await self._reversals.process_once(stop, confirmation_only=True)
-                            elif ready and not unresolved:
-                                self._stage = "preflight"
-                                ready = await self._preflight() is True
-                                if ready and not stop.is_set():
-                                    self._stage = "reversal"
-                                    if self._reversals is None or not await self._reversals.process_once(stop):
-                                        await self._once(stop)
+                        recovered = await self._recover_committed(stop)
+                        if self._timing.bounds() is None:
+                            ready = False
+                        if not recovered and not paused and ready and not self._journal.has_unresolved_work():
+                            self._stage = "preflight"
+                            ready = await self._preflight() is True
+                            if ready and not stop.is_set():
+                                self._stage = "reversal"
+                                if self._reversals is None or not await self._reversals.process_once(stop):
+                                    await self._once(stop)
                         delay = polling.success()
                         if self._journal.has_unresolved_work():
                             ready = False
                     except CredentialRejected:
                         self._advertised = False
                         return
-                    except RetryLater as error:
-                        if self._stage not in {"primary_poll", "pending_confirmation", "primary_result"}:
+                    except (RetryLater, NetworkError) as error:
+                        if self._stage not in _CONFIRMATION_STAGES | {"primary_poll", "primary_result"}:
                             paused = True
-                        delay = polling.failure(error.retry_after)
+                        delay = polling.failure(error.retry_after if isinstance(error, RetryLater) else None)
+                        ready = False
                         log.warning("Managed response deferred stage=%s", self._stage)
                     except NativeIPChangeError as error:
                         paused = True
@@ -245,7 +253,8 @@ class ManagedIPRuntime:
                                     self._stage, error.stage, error.exit_code)
                     except (AgentError, OSError, ValueError) as error:
                         # A failed result response may be recovered only by reading committed confirmation.
-                        paused = self._stage not in {"primary_result", "primary_completion"}
+                        confirmation_rejected = self._stage in _CONFIRMATION_STAGES
+                        paused |= self._stage not in {"primary_result", "primary_completion"}
                         reason = "journal_rejected" if isinstance(error, JournalError) else "operation_unconfirmed"
                         log.warning("Managed response deferred stage=%s reason=%s", self._stage, reason)
                         ready = False

@@ -116,7 +116,7 @@ def test_protected_claims_for_expiry_and_reversal_are_mutually_exclusive(reversa
 
 
 @pytest.mark.parametrize("mode", ["enabled", "delayed_window", "disabled", "no_readiness", "lost_result",
-                                  "uncommitted", "separate_schedules"])
+                                  "lost_result_no_timing", "uncommitted", "separate_schedules"])
 def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypatch, mode):
     from asyncio import Event, run
     from types import SimpleNamespace
@@ -198,7 +198,7 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
             assert "ip_block_receipt" in payload
             assert journal.get(primary.action_id).state is JournalState.OUTCOME_RECORDED
             recovering = payload.get("ip_block_confirmation_only", False)
-            if mode in {"lost_result", "uncommitted"} and not recovering:
+            if mode in {"lost_result", "lost_result_no_timing", "uncommitted"} and not recovering:
                 return AgentReply(503, media, b"{}")
             if mode == "uncommitted" and recovering:
                 return AgentReply(409, media, b"{}")
@@ -242,16 +242,21 @@ def test_managed_primary_ip_lifecycle_preserves_uncertainty(persisted, monkeypat
     assert seen == ["poll", "ack", "result"]
     assert wait.await_count == (1 if mode == "delayed_window" else 0)
     assert [entry.kwargs["capabilities"] for entry in client._heartbeat_report.await_args_list] == [("block_ip",), ()]
-    uncertain = mode in {"lost_result", "uncommitted"}
+    uncertain = mode in {"lost_result", "lost_result_no_timing", "uncommitted"}
     status = JournalState.OUTCOME_RECORDED if uncertain else JournalState.REPORTED
     assert journal.get(primary.action_id).state is status
     assert journal.has_unresolved_work() is uncertain
+    if mode == "lost_result_no_timing":
+        saved.at = primary.expires_at + timedelta(minutes=1)
+        bounds = None
     stop.clear()
     run(runtime.run(stop))
     assert seen == ["poll", "ack", "result", "result" if uncertain else "poll"]
     assert executions == [primary.action_id]
     assert journal.get(primary.action_id).state is (JournalState.OUTCOME_RECORDED if mode == "uncommitted" else JournalState.REPORTED)
     assert journal.has_unresolved_work() is (mode == "uncommitted")
+    if mode == "lost_result_no_timing":
+        assert client._heartbeat_report.await_args.kwargs["capabilities"] == ()
 
 
 def test_primary_completion_preserves_other_unknown_and_rejects_mismatches(persisted):
@@ -288,12 +293,19 @@ def test_primary_completion_preserves_other_unknown_and_rejects_mismatches(persi
         journal.mark_primary_completed(action, attempt, b"forged")
     assert journal.has_unresolved_work()
     completion = sign_primary_completion(scope, authorization_digest, receipt_digest, saved.signing.key)
-    reopened = saved.reopen()
+    recorded = saved.at
+    reopened = saved.reopen(timing=lambda: None)
+    saved.at -= timedelta(seconds=1)
+    with pytest.raises(JournalConflict):
+        reopened.mark_primary_completed(action, attempt, completion)
+    assert reopened.get(action).state is JournalState.OUTCOME_RECORDED
+    saved.at = recorded
     assert reopened.mark_primary_completed(action, attempt, completion)
     assert not reopened.mark_primary_completed(action, attempt, completion)
     assert reopened.pending_primary_confirmation() is None
     assert not reopened.has_unresolved_work()
 
+    reopened = saved.reopen()
     other = uuid4()
     assert reopened.receive(saved.wire(candidate=replace(saved.signing.action, action_id=other), attempt_id=uuid4()))
     interrupted = reopened.get(other).authorization.attempt_id

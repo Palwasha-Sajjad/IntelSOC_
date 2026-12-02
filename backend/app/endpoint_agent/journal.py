@@ -610,7 +610,12 @@ class ExecutionJournal:
                 raise JournalConflict("conflicting primary completion")
             if entry.state is not _STATE.OUTCOME_RECORDED:
                 raise JournalConflict("primary observation is not pending confirmation")
-            self._advance(db, entry, _STATE.REPORTED, self._checked_now())
+            # The signature establishes server closure. This timestamp records local receipt.
+            try:
+                received_at = self._checked_now()
+            except JournalAuthorizationError:
+                received_at = self._local_now()
+            self._advance(db, entry, _STATE.REPORTED, received_at)
             db.execute("INSERT INTO primary_completions VALUES (?, ?)", (str(attempt_id), completion))
         return True
 
@@ -860,6 +865,12 @@ class ExecutionJournal:
         try:
             if self._timing is not None:
                 return self._authenticated_bounds().latest
+            return self._local_now()
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            raise JournalError("invalid execution journal clock") from None
+
+    def _local_now(self):
+        try:
             return _parse_time(_wire_time(self._clock()))
         except (ValueError, TypeError, OverflowError, AttributeError):
             raise JournalError("invalid execution journal clock") from None

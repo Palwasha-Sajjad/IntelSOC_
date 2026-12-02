@@ -6,7 +6,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidSignature
 
 from .action_protocol import MAX_ENVELOPE_BYTES, TrustedActionKeys, _utc, verify_action_envelope
-from .domain import ActionType, ProcessParameters, ProtectedTargets, executable_identity
+from .domain import ActionType, AuthorizationMode, ProcessParameters, ProtectedTargets, executable_identity
 from .execution import OutcomeBinding
 from .execution_persistence import OutcomeCode
 from .process_receipt import ProcessExitObservation, read_process_exit
@@ -27,7 +27,8 @@ def verify_process_exit(binding: OutcomeBinding, wire: bytes, observation: Proce
         verified = verify_action_envelope(wire, trusted_keys=trust, expected_device_id=identity.device_id,
             expected_credential_id=identity.credential_id, now=binding.dispatched_at, protected_targets=ProtectedTargets())
         spec = verified.action
-        if (spec.action_type is not ActionType.KILL_PROCESS or type(spec.parameters) is not ProcessParameters
+        if (spec.action_type is not ActionType.KILL_PROCESS or spec.mode is not AuthorizationMode.MANUAL
+                or type(spec.parameters) is not ProcessParameters
                 or (verified.action_id, verified.attempt_id, verified.issued_at, verified.expires_at)
                     != (identity.action_id, identity.attempt_id, binding.dispatched_at, binding.authorization_expires_at)):
             return None

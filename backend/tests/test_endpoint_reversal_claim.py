@@ -112,7 +112,7 @@ def test_reversal_offer_is_read_only_and_cannot_authorize_execution(reversal):
         require_linked_reversal_grant(offer, read_reversal_authorization(grant_wire, saved.config.trusted_keys))
 
 
-@pytest.mark.parametrize("failure", [None, "lost_completion", "forged_completion", "observer_failed", "journal_upgrade",
+@pytest.mark.parametrize("failure", [None, "lost_completion", "managed_timing_lost", "forged_completion", "observer_failed", "journal_upgrade",
                                      "forged_ownership", "stale_ownership", "unconfigured_action"])
 def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal, monkeypatch, failure):
     import asyncio
@@ -120,6 +120,7 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
     from unittest.mock import AsyncMock
 
     from app.endpoint_agent.client import AgentClient
+    from app.endpoint_agent.ip_block_runtime import ManagedIPClient, ManagedIPRuntime
     from app.endpoint_agent.reversal_runtime import ManagedReversalRuntime, ReversalClient
     from app.endpoint_agent.runtime import AgentRuntime
     from app.endpoint_agent.timing import TimingTracker
@@ -139,7 +140,9 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
     observer, observer_trust = ephemeral_dispatch_key()
     credential = saved.credentials.current
     timing = TimingTracker()
-    monkeypatch.setattr(TimingTracker, "bounds", lambda self: TimeBounds(saved.at, saved.at + timedelta(milliseconds=1)))
+    timing_ready = True
+    monkeypatch.setattr(TimingTracker, "bounds", lambda self: (
+        TimeBounds(saved.at, saved.at + timedelta(milliseconds=1)) if timing_ready else None))
     journal = saved.reopen(timing=timing.bounds)
     offer = sign_reversal_offer(binding, saved.signing.key)
     grant = sign_reversal_binding(binding, saved.signing.key)
@@ -168,7 +171,7 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
                 return AgentReply(200, headers, grant)
             assert path == api + "/result" and request["reversal_receipt"] == receipt.decode("ascii")
             assert request.get("reversal_confirmation_only", False) == (saved.at > binding.expires_at)
-            if failure != "lost_completion":
+            if failure not in {"lost_completion", "managed_timing_lost"}:
                 headers += ((REVERSAL_COMPLETION_HEADER, completion.decode("ascii")),)
             return AgentReply(200, headers, _canonical_json({"attempt_id": str(binding.reversal_attempt_id),
                                                            "state": "SUCCEEDED", "outcome_verified": True}))
@@ -221,11 +224,34 @@ def test_managed_reversal_enforces_durable_claim_and_signed_completion(reversal,
         assert persisted_completion == []
     assert journal.has_unresolved_work()  # The original observation is still historical.
 
-    if failure == "lost_completion":
+    if failure in {"lost_completion", "managed_timing_lost"}:
+        coordinated = failure == "managed_timing_lost"
         saved.at = binding.expires_at + timedelta(minutes=1)
         failure = None
         seen.clear()
-        asyncio.run(run())
+        if coordinated:
+            timing_ready = False
+            journal.enable_primary_completion()
+            stop = asyncio.Event()
+            managed_client = ManagedIPClient.__new__(ManagedIPClient)
+            AgentClient.__init__(managed_client, saved.config, Transport())
+            managed_client._heartbeat_report = AsyncMock()
+            preflight = AsyncMock(return_value=True)
+
+            async def end_iteration(waiter, *, timeout):
+                stop.set()
+                await waiter
+
+            monkeypatch.setattr("app.endpoint_agent.ip_block_runtime.wait_for", end_iteration)
+            managed = ManagedIPRuntime(managed_client, AgentRuntime(managed_client, credential), journal,
+                credential, timing, enabled=True, preflight=preflight, begin=AsyncMock(), execute=native,
+                observe=observer_call, reversals=runtime)
+            asyncio.run(managed.run(stop))
+            managed_client._heartbeat_report.assert_awaited_once_with(credential, timing=timing, capabilities=())
+            preflight.assert_not_awaited()
+            assert journal.has_unresolved_work()  # The unrelated original journal barrier still applies.
+        else:
+            asyncio.run(run())
         assert seen == [api + "/result"]
         native.assert_awaited_once()
         observer_call.assert_awaited_once()
