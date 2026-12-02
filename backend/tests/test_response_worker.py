@@ -358,3 +358,43 @@ def test_already_explicit_connection_parameters_take_precedence(explicit_environ
     assert worker._configured_connection()() is opening.return_value
     opening.assert_called_once_with(host="fixture.invalid", port=15433, dbname="synthetic",
                                     user="synthetic", password="test-only", connect_timeout=5)
+
+
+@pytest.mark.parametrize("error", [TypeError("bad row"), ValueError("bad row"), OverflowError("bad row")])
+def test_invalid_discovery_does_not_starve_expiry_lanes(orchestration, monkeypatch, error):
+    job, service = orchestration
+    old = item()
+    due, lease = item(), item(attempt=True)
+    job._positions[worker.WorkLane.QUEUE] = old.position
+    job._cutoffs[worker.WorkLane.QUEUE] = NOW
+    monkeypatch.setattr(job, "_discover", Mock(side_effect=[error, [due], [lease]]))
+    result = job.process_cycle()
+    assert result == worker.CycleResult(expired_actions=1, reconciled_leases=1, invalid_records=1)
+    assert job._positions[worker.WorkLane.QUEUE] == old.position
+    assert job._cutoffs[worker.WorkLane.QUEUE] == NOW
+    service.queue.assert_not_called()
+    service.expire_action.assert_called_once_with(due.action_id)
+    service.expire_lease.assert_called_once_with(lease.action_id, lease.attempt_id)
+
+
+def test_discovery_bounds_lock_and_statement_waits(monkeypatch):
+    from contextlib import contextmanager
+
+    job = worker.ResponseWorker(connect=unexpected_connect)
+    repo = Mock()
+    repo.now.return_value = NOW
+    repo.candidates.return_value = []
+
+    @contextmanager
+    def transaction(connect, repository):
+        assert connect is unexpected_connect
+        assert repository is worker.WorkerRepository
+        yield None, repo
+
+    monkeypatch.setattr(worker, "response_transaction", transaction)
+    assert job._discover(worker.WorkLane.QUEUE) == []
+    assert [call.args[0] for call in repo.cursor.execute.call_args_list] == [
+        "SET LOCAL lock_timeout = '5s'",
+        "SET LOCAL statement_timeout = '10s'",
+    ]
+    repo.candidates.assert_called_once_with(worker.WorkLane.QUEUE, NOW, None, job.settings.batch_size)
