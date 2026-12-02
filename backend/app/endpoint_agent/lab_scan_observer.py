@@ -253,6 +253,24 @@ def _preflight() -> None:
     _verify_fixture()
 
 
+def inspect_observer(private_dir: Path, agent_uid: int, trust: TrustedActionKeys) -> str:
+    """Check the existing observer key and scanner inputs without serving or creating a key."""
+    directory = _private_directory(private_dir, agent_uid)
+    try:
+        pin = _observer_pin(_key_at(directory), trust)
+        _preflight()
+        return pin
+    finally:
+        os.close(directory)
+
+
+def _observer_pin(key: Ed25519PrivateKey, trust: TrustedActionKeys) -> str:
+    pin = sha256(key.public_key().public_bytes_raw()).hexdigest()
+    if trust.get(pin) is not None:
+        raise ScanUnavailable("observer key must be separate from the dispatch signer")
+    return pin
+
+
 def initialize_observer(private_dir: Path, agent_uid: int) -> tuple[str, str]:
     """Check the fixture as the observer, then provision a key or reuse the existing one."""
     directory = _private_directory(private_dir, agent_uid)
@@ -285,8 +303,7 @@ def serve_once(action_id: UUID, agent_uid: int, trust: TrustedActionKeys, privat
     directory = _private_directory(private_dir, agent_uid)
     try:
         key = _key_at(directory)
-        if trust.get(sha256(key.public_key().public_bytes_raw()).hexdigest()) is not None:
-            raise ScanUnavailable("observer key must be separate from the dispatch signer")
+        _observer_pin(key, trust)
         _preflight()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(_address(action_id))

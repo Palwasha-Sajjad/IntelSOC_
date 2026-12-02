@@ -48,7 +48,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("mode", choices=("observer-pin", "observer", "initialize-journal", "timing-check", "scan",
-                                        "managed-scan-service", "managed-observer-service"))
+                                        "managed-scan-service", "managed-observer-service", "observer-check", "agent-check"))
     parser.add_argument("--observer-sid")
     parser.add_argument("--agent-sid")
     parser.add_argument("--defender")
@@ -66,6 +66,9 @@ def main() -> int:
         parser.error("--authenticated-timing requires coordinated observer and scan modes")
     stage = "local identity"
     try:
+        readonly_check = args.mode in {"observer-check", "agent-check"}
+        if readonly_check and os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") == "1":
+            raise ValueError
         if args.mode == "managed-scan-service" and os.environ.get("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT") != "1":
             from app.endpoint_agent.runtime import AgentRuntime
             from app.endpoint_agent.windows_service import MANAGED_SCAN_SERVICE_NAME, run_windows_service
@@ -83,13 +86,18 @@ def main() -> int:
 
         system = _system_directory()
         active_sid = _process_sid(system)
-        is_observer = args.mode in {"observer", "observer-pin", "managed-observer-service"}
+        is_observer = args.mode in {"observer", "observer-pin", "managed-observer-service", "observer-check"}
         if args.mode != "timing-check" and (
             not _SID.fullmatch(args.observer_sid or "") or not _SID.fullmatch(args.agent_sid or "")
             or args.observer_sid == args.agent_sid or not args.defender
             or active_sid != (args.observer_sid if is_observer else args.agent_sid)
         ):
             raise ValueError
+        if readonly_check:
+            stage = "provisioned lab configuration"
+            config = _configuration(os.environ)
+            if config.server_url != LAB_ORIGIN or config.device_id != WINDOWS_PILOT_DEVICE:
+                raise ValueError
         adapter = DefenderScan(args.defender, str(FIXTURE))
         if is_observer:
             stage = "protected observer directory"
@@ -119,13 +127,20 @@ def main() -> int:
                     os.fsync(handle.fileno())
             stage = "protected observer key read and DPAPI unseal"
             _protected_path(str(key_file), windows=True)
+            if args.mode == "observer-check":
+                from app.endpoint_agent.protected_storage import verify_windows_private_storage
+
+                verify_windows_private_storage(directory, directory=True)
+                verify_windows_private_storage(key_file)
             with key_file.open("rb") as handle:
                 blob = handle.read(8193)
             if not 0 < len(blob) <= 8192:
                 raise ValueError
             key = Ed25519PrivateKey.from_private_bytes(dpapi(blob, False))
-            if args.mode == "observer-pin":
+            if args.mode in {"observer-pin", "observer-check"}:
                 public = key.public_key().public_bytes_raw()
+                if args.mode == "observer-check" and config.trusted_keys.get(sha256(public).hexdigest()) is not None:
+                    raise ValueError
                 print(json.dumps({"observer_key_id": sha256(public).hexdigest(), "observer_public_key": _encode_base64url(public),
                                   "fixture_sha256": FIXTURE_SHA256}))
                 return 0
@@ -169,6 +184,12 @@ def main() -> int:
             return 0
 
         stage = "existing agent credential and journal"
+        if args.mode == "agent-check":
+            from app.endpoint_agent.windows_service import _validate_identity
+
+            _validate_identity()
+            if not args.journal_instance or not args.action:
+                raise ValueError
         store, credential = _load_credential(config)
         if credential is None or args.credential_id != credential.identifier:
             raise ValueError
@@ -186,6 +207,21 @@ def main() -> int:
             return 0
         if not args.journal_instance or not args.action:
             raise ValueError
+        if args.mode == "agent-check":
+            from app.endpoint_agent.preflight import PreflightStatus, execution_preflight
+
+            stage = "agent execution preflight"
+            adapter.command()
+            client = AgentClient(config, HttpsTransport(config))
+            checked = run(execution_preflight(client, store, credential, str(JOURNAL), args.journal_instance))
+            if checked.status is not PreflightStatus.CHECKS_PASSED:
+                print(f"Agent preflight status={checked.status} timing={checked.timing}", file=sys.stderr)
+                return 2
+            stage = "SID-restricted observer readiness"
+            DefenderObserverPipe(args.action, args.observer_sid).ready(authenticated_timing=True)
+            print(json.dumps({"status": checked.status, "timing": checked.timing,
+                              "uncertainty_ms": checked.uncertainty_ms, "observer_ready": True}))
+            return 0
         timing = TimingTracker() if args.authenticated_timing else None
         journal = ExecutionJournal.reopen(JOURNAL, config, store, expected_instance_id=args.journal_instance,
                                           timing=timing.bounds if timing is not None else None)

@@ -10,7 +10,7 @@ def main() -> int:
     if sys.platform != "linux" or not sys.flags.isolated or not sys.dont_write_bytecode or len(sys.argv) != 2:
         return 2
     role = sys.argv[1]
-    if role not in {"agent", "observer", "observer-pin"}:
+    if role not in {"agent", "observer", "observer-pin", "observer-check", "agent-check"}:
         return 2
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pwd
@@ -19,10 +19,13 @@ def main() -> int:
     from app.endpoint_agent.client import AgentClient
     from app.endpoint_agent.config import AgentError
     from app.endpoint_agent.journal import ExecutionJournal
-    from app.endpoint_agent.lab_scan_observer import PILOT_CREDENTIAL, PILOT_DEVICE, initialize_observer, serve_once
+    from app.endpoint_agent.lab_scan_observer import (
+        PILOT_CREDENTIAL, PILOT_DEVICE, _preflight, initialize_observer, inspect_observer, require_observer_ready, serve_once,
+    )
     from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN, LabScanRuntime
     from app.endpoint_agent.managed_scan import ManagedObserverRuntime, ManagedScanRuntime
     from app.endpoint_agent.native_scan import ClamAVScan, ScanUnavailable, _protected_path
+    from app.endpoint_agent.preflight import PreflightStatus, execution_preflight
     from app.endpoint_agent.runtime import AgentRuntime
     from app.endpoint_agent.transport import HttpsTransport
     from app.response.action_protocol import _parse_uuid
@@ -56,6 +59,37 @@ def main() -> int:
         observer_uid = pwd.getpwnam("intelsoc-scan-observer").pw_uid
         if min(agent_uid, observer_uid) <= 0 or agent_uid == observer_uid:
             raise ValueError
+        if role in {"observer-check", "agent-check"}:
+            if not explicit_scope or enabled or any(os.environ.get(name) for name in (
+                "INTELSOC_RESPONSE_SCAN_RELEASE_FILE", "INTELSOC_RESPONSE_SCAN_RECONCILIATION_FILE",
+            )):
+                raise ValueError
+            if role == "observer-check":
+                stage = "observer_preflight"
+                if os.geteuid() != observer_uid:
+                    raise ValueError
+                pin = inspect_observer(Path("/var/lib/intelsoc-scan-observer"), agent_uid, config.trusted_keys)
+                print(f"Observer static preflight passed. Public pin {pin}")
+                return 0
+            stage = "agent_preflight"
+            if os.geteuid() != agent_uid:
+                raise ValueError
+            _preflight()
+            store, credential = _load_credential(config)
+            if credential is None or credential.identifier != pinned_credential:
+                raise ValueError
+            instance = _parse_uuid(os.environ["INTELSOC_RESPONSE_JOURNAL_INSTANCE"])
+            journal_path = os.environ["INTELSOC_RESPONSE_JOURNAL_PATH"]
+            action = _parse_uuid(os.environ["INTELSOC_RESPONSE_PILOT_ACTION"])
+            client = AgentClient(config, HttpsTransport(config))
+            result = asyncio.run(execution_preflight(client, store, credential, journal_path, instance))
+            if result.status is not PreflightStatus.CHECKS_PASSED:
+                print(f"Agent preflight status={result.status} timing={result.timing}", file=sys.stderr)
+                return 2
+            stage = "observer_readiness"
+            require_observer_ready(action, observer_uid)
+            print(f"Agent preflight passed. Timing uncertainty {result.uncertainty_ms} ms. Observer UID matched.")
+            return 0
         if role == "observer-pin":
             # Explicit disposable provisioning only; never poll or start an observer here.
             stage = "observer_provisioning"

@@ -173,6 +173,49 @@ flag only after an operator authorizes the controlled native test. If a receipt
 is unavailable or the lease expires, retain both the attempt and the journal;
 this disposable mode offers no recovery-grant bypass.
 
+### Before starting a disposable scan
+
+Run the new check modes with the existing protected service configuration and
+`INTELSOC_RESPONSE_MANAGED_SCAN_PILOT` unset in the check process. Use the
+service identity for each check. Linux uses
+`python -I -B launch-managed-linux.py observer-check` and then
+`python -I -B launch-managed-linux.py agent-check`. The observer check reads the
+existing private key and checks the protected scan inputs. It never creates a
+key or opens the listener. The agent check requires the exact configured
+credential, action and existing journal path and instance. It reads the journal,
+sends an empty-capability timing heartbeat and authenticates the already
+listening observer via a readiness-only connection.
+
+The Windows pilot launcher accepts `observer-check` and `agent-check` with
+its existing `-I -S -B` invocation, pinned lab identity, two SIDs and Defender
+path. Supply the existing action, credential UUID and journal instance to the
+agent check. The observer check reads the existing DPAPI key, validates private
+storage and confirms read access to the Defender Operational event channel.
+These checks neither invoke a scanner nor send an authorization. Run the agent
+check only once the approved observer service is listening. An observer check
+pass establishes static prerequisites. Independent scan completion still
+requires the protected observer and backend verification lifecycle.
+
+After a separately approved run, read the persisted result from the disposable
+acceptance PostgreSQL database with the exact UUIDs from the acceptance run.
+Use the existing protected database role and connection credentials.
+
+```text
+psql -X -h 127.0.0.1 -p 25433 -d intelsoc_response_acceptance -U READ_ONLY_ROLE -v action_id=ACTION_UUID -v attempt_id=ATTEMPT_UUID -v device_id=DEVICE_UUID -v credential_id=CREDENTIAL_UUID -f deployment/response/verify-disposable-attempt.sql
+```
+
+The report checks persisted approval, correlated audit transitions and
+reversal lineage. Retain independent endpoint evidence for acceptance. A
+database row alone cannot establish that the target action ran on the host.
+For other actions, keep acceptance fixtures disposable and exact. Use a single
+held child process for `kill_process`, a test-peer address with independent
+management connectivity for the IP pair, a dedicated local fixture account
+with an unaffected control account for the account pair, and one reserved
+`.test` name with an unaffected control lookup for the domain pair. Test
+reversals against the exact original fixture and recorded ownership. Keep
+isolation and restoration gated pending positive owned-drop attribution and
+independent recovery-path validation.
+
 The Common Response Agent packages have separate execution-disabled service
 entrypoints for Windows SCM and Linux systemd. See
 [Common Response Agent acceptance](../../docs/COMMON_RESPONSE_AGENT_ACCEPTANCE.md)

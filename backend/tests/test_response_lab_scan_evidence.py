@@ -282,3 +282,32 @@ def test_lab_dispatch_scope_requires_pinned_key_action_and_administrator(observa
         dispatch._issue_locked(repo, replace(action, parameters={"profile": "other-file"}), attempt, binding.dispatched_at)
     assert dispatch._issue_locked(repo, action, attempt, binding.dispatched_at) is issue.return_value
     issue.assert_called_once()
+@pytest.mark.parametrize("fault", [None, "missing_key", "shared_key", "fixture_changed"])
+def test_observer_static_preflight_reads_existing_key_and_refuses_unsafe_inputs(monkeypatch, fault):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.endpoint_agent import lab_scan_observer as observer
+    from app.response.action_protocol import TrustedActionKeys, _encode_base64url
+
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key().public_bytes_raw()
+    pin = sha256(public).hexdigest()
+    trust = TrustedActionKeys({pin: _encode_base64url(public)} if fault == "shared_key" else {})
+    folder = Path("/private-fixture")
+    monkeypatch.setattr(observer, "_private_directory", Mock(return_value=50))
+    monkeypatch.setattr(observer, "_key_at",
+                        Mock(side_effect=FileNotFoundError() if fault == "missing_key" else None, return_value=key))
+    monkeypatch.setattr(observer, "_preflight", Mock(
+        side_effect=observer.ScanUnavailable("fixture mismatch") if fault == "fixture_changed" else None))
+    close = Mock()
+    with monkeypatch.context() as isolated:
+        isolated.setattr(observer, "os", SimpleNamespace(close=close))
+        if fault is None:
+            assert observer.inspect_observer(folder, 1001, trust) == pin
+        else:
+            with pytest.raises((FileNotFoundError, observer.ScanUnavailable)):
+                observer.inspect_observer(folder, 1001, trust)
+    close.assert_called_once_with(50)
