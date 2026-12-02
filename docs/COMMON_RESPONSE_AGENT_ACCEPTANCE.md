@@ -11,6 +11,18 @@ Run these procedures on an authorized disposable host with the pilot agent
 services already stopped. Keep telemetry running. Both packages are overlays
 and leave the previous release in place.
 
+## Build and verify the archives
+
+From the repository root, run `python deployment/response/build-heartbeat-bundles.py --managed --output <new-directory>`.
+The output contains the Windows and Linux ZIPs and an outer `SHA256SUMS`
+file for transfer verification. Each ZIP has an internal file manifest,
+the matching launcher, journal inspection and preflight modules, pinned
+dependency versions and this procedure. The Linux ZIP includes the systemd
+unit. The Windows ZIP includes the SCM launcher and an empty `dependencies/`
+directory for the separately verified dependencies. Provision the existing
+device credential, CA, signing trust, and journal path and instance through
+the platform's protected configuration before starting the service.
+
 ## Windows
 
 Use elevated PowerShell on the disposable Windows host. Compare the archive
