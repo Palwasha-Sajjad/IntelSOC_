@@ -37,6 +37,8 @@ python3.12 -I -B ./verify-final-acceptance.py ./intelsoc-response-linux-final-ac
 
 Use a fresh administrator-controlled release directory and reject files with hash failures or pre-existing destinations. The packages contain isolated launchers, managed and native endpoint source, observers and collectors, protected IPC and storage, recovery and ledger code, a Linux unit where applicable, dependency pins, the journal settings template, internal manifest and deployment instructions. Supply the previously verified dependency set separately. Keep all credential, trust and journal files outside the archive.
 
+The supplemental Linux archive also includes the existing `launch-managed-linux.py` and the separate scan agent and observer service templates as optional acceptance sources. Their presence does not register, start or authorize either service. They are not the default common service and must not be installed on an accepted main-system identity. The isolated scan composition and all authorization, independent evidence, journal and recovery prerequisites in the deployment README still apply. Rebuild into a fresh output directory and verify new archive hashes; previously verified archives remain unchanged.
+
 ## 3. Install and verify disabled startup
 
 Use the included [Common Response Agent acceptance procedure](COMMON_RESPONSE_AGENT_ACCEPTANCE.md) for the exact SCM registration block and Linux installation commands. Substitute the **verified supplemental ZIP** at the extraction step. Use the actual authorized lab identity and protected configuration belonging to that identity. Never overwrite an enrolled device's protected files.
