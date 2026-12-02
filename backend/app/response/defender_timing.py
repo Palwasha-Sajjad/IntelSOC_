@@ -17,9 +17,11 @@ from .agent_wire import valid_timing_nonce
 
 TIMED_ACK_HEADER = "X-IntelSOC-Defender-Ack-V2"
 IP_BLOCK_ACK_HEADER = "X-IntelSOC-IP-Block-Ack-V1"
+RESTRICTION_ACK_HEADER = "X-IntelSOC-Restriction-Ack-V1"
 MAX_TIMED_ACK_BYTES = 1200
 _DOMAIN = b"IntelSOC:lab-defender-ack:v2\x00"
 _IP_BLOCK_DOMAIN = b"IntelSOC:ip-block-ack:v1\x00"
+_RESTRICTION_DOMAIN = b"IntelSOC:restriction-ack:v1\x00"
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,14 @@ def signed_acknowledgement(ack: ExecutionAcknowledgement, signing_key) -> str:
 
 def signed_ip_block_acknowledgement(ack: ExecutionAcknowledgement, signing_key) -> str:
     return _sign(ack, signing_key, _IP_BLOCK_DOMAIN)
+
+
+def signed_restriction_acknowledgement(ack: ExecutionAcknowledgement, signing_key) -> str:
+    return _sign(ack, signing_key, _RESTRICTION_DOMAIN)
+
+
+def parse_signed_restriction_acknowledgement(encoded: str, trust: TrustedActionKeys) -> ExecutionAcknowledgement:
+    return _parse(encoded, trust, _RESTRICTION_DOMAIN)[0]
 
 
 def _verify(ack: ExecutionAcknowledgement, signature: str, trust: TrustedActionKeys, domain: bytes) -> None:

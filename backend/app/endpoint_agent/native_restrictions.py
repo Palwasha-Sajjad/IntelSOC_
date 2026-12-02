@@ -19,6 +19,20 @@ class NativeRestrictionError(AgentError):
     """The exact fixture, claim or native restriction could not be established."""
 
 
+def restriction_fixture(action, account, domain):
+    if action.mode is AuthorizationMode.MANUAL:
+        params = action.parameters
+        if (action.action_type in {ActionType.LOCK_USER, ActionType.UNLOCK_USER}
+                and type(params) is AccountParameters and type(account) is NativeTestAccount
+                and params.account_id == account.account_id and params.restriction == "pilot-account"):
+            return account
+        if (action.action_type in {ActionType.SINKHOLE_DOMAIN, ActionType.UNSINKHOLE_DOMAIN}
+                and type(params) is DomainParameters and type(domain) is NativeTestDomain
+                and params.domain == domain.domain and params.profile == "pilot-hosts"):
+            return domain
+    raise NativeRestrictionError("outside the configured native test fixture")
+
+
 class NativeTestRestrictions:
     """Native callbacks for a protected caller. Nothing registers these as capabilities."""
 
@@ -40,17 +54,7 @@ class NativeTestRestrictions:
         self._account_ownership, self._observer_trust, self._observer_key_id = account_ownership, observer_trust, observer_key_id
 
     def _fixture(self, action):
-        if action.mode is AuthorizationMode.MANUAL:
-            parameters = action.parameters
-            if (action.action_type in {ActionType.LOCK_USER, ActionType.UNLOCK_USER}
-                    and type(parameters) is AccountParameters and self._account is not None
-                    and parameters.account_id == self._account.account_id and parameters.restriction == "pilot-account"):
-                return self._account
-            if (action.action_type in {ActionType.SINKHOLE_DOMAIN, ActionType.UNSINKHOLE_DOMAIN}
-                    and type(parameters) is DomainParameters and self._domain is not None
-                    and parameters.domain == self._domain.domain and parameters.profile == "pilot-hosts"):
-                return self._domain
-        raise NativeRestrictionError("outside the configured native test fixture")
+        return restriction_fixture(action, self._account, self._domain)
 
     @staticmethod
     def _change(fixture, action_id, *, restricted):

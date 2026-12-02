@@ -17,6 +17,7 @@ from .client import AgentClient, _json_response
 from .config import AgentCredential, AgentError, ConfigurationError
 from .ip_block_actuator import NativeIPChangeError
 from .journal import ExecutionJournal, JournalError
+from .restriction_peers import RestrictionPeerAdapter
 from .runtime import AgentRuntime
 from .timing import TimingTracker
 from .transport import AGENT_ROOT, ManagedExecutionTransport, POLL, ProtocolError
@@ -86,9 +87,19 @@ class ManagedReversalRuntime:
     """Run a reversal only after fresh independent ownership and a new durable journal claim."""
 
     def __init__(self, client: ReversalClient, heartbeat: AgentRuntime, journal: ExecutionJournal,
-                 credential: AgentCredential, timing: TimingTracker, *, inspect_ownership, execute, observe_outcome,
+                 credential: AgentCredential, timing: TimingTracker, *, inspect_ownership=None, execute=None, observe_outcome=None,
                  observer_trust: TrustedActionKeys, observer_key_id: str,
-                 accepted_actions: frozenset[ActionType] = frozenset({ActionType.UNBLOCK_IP}), enabled=False):
+                 accepted_actions: frozenset[ActionType] = frozenset({ActionType.UNBLOCK_IP}), enabled=False,
+                 restriction_peer: RestrictionPeerAdapter | None = None):
+        if restriction_peer is not None:
+            if (type(restriction_peer) is not RestrictionPeerAdapter or type(journal) is not ExecutionJournal
+                    or restriction_peer.journal_id != journal.instance_id
+                    or any(fn is not None for fn in (inspect_ownership, execute, observe_outcome))
+                    or type(accepted_actions) is not frozenset
+                    or not accepted_actions <= {ActionType.UNLOCK_USER, ActionType.UNSINKHOLE_DOMAIN}):
+                raise ConfigurationError("restriction reversal peer does not match its scope")
+            inspect_ownership = restriction_peer.inspect_ownership
+            execute, observe_outcome = restriction_peer.restore, restriction_peer.observe_restoration
         if (type(client) is not ReversalClient or type(heartbeat) is not AgentRuntime or type(journal) is not ExecutionJournal
                 or type(credential) is not AgentCredential or type(timing) is not TimingTracker or journal._timing != timing.bounds
                 or client.config is not heartbeat._client.config or client.config is not journal._config
@@ -105,6 +116,7 @@ class ManagedReversalRuntime:
         self._inspect_ownership, self._execute, self._observe_outcome = inspect_ownership, execute, observe_outcome
         self._observer_trust, self._observer_key_id, self._enabled = observer_trust, observer_key_id, enabled
         self._accepted_actions = accepted_actions
+        self._restriction_peer = restriction_peer
 
     async def _wait_window(self, binding):
         bounds = self._timing.bounds()
@@ -143,7 +155,7 @@ class ManagedReversalRuntime:
         if offer.action.action_type not in self._accepted_actions:
             raise ProtocolError("reversal offer has no configured native handler")
         await self._wait_window(offer)
-        ownership_wire = await self._inspect_ownership(offer)
+        ownership_wire = await self._inspect_ownership(offer, wire) if self._restriction_peer else await self._inspect_ownership(offer)
         checked_at = verify_reversal_ownership(ownership_wire, self._observer_trust, binding=offer,
                                                observer_key_id=self._observer_key_id)
         latest = await self._wait_window(offer)
@@ -159,8 +171,9 @@ class ManagedReversalRuntime:
         claim = self._journal.claim_reversal(authorization, grant, observed_effect_digest=offer.owned_effect_digest)
         if claim is None:
             raise ProtocolError("reversal claim already exists")
-        await self._execute(claim, grant, authorization)
-        receipt = await self._observe_outcome(grant, authorization)
+        preparation = await self._execute(claim, grant, authorization)
+        receipt = (await self._observe_outcome(grant, authorization, preparation) if self._restriction_peer
+                   else await self._observe_outcome(grant, authorization))
         await self._wait_window(grant)
         observed = self._journal.record_reversal_observation(grant.reversal_attempt_id, receipt,
             observer_trust=self._observer_trust, observer_key_id=self._observer_key_id)

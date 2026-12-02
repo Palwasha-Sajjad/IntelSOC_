@@ -25,7 +25,7 @@ from app.response.agent_state import (
     HEARTBEAT_BODY_LIMIT, HEARTBEAT_INTERVAL, Availability, Capability, HeartbeatReport, Platform,
 )
 from app.response.domain import normalize_device_id
-from app.response.defender_timing import IP_BLOCK_ACK_HEADER, TIMED_ACK_HEADER
+from app.response.defender_timing import IP_BLOCK_ACK_HEADER, RESTRICTION_ACK_HEADER, TIMED_ACK_HEADER
 from app.response.execution import ResponseExecutionService
 from app.response.execution_persistence import AttemptState, OutcomeCode
 from app.response.ip_block_receipt import MAX_IP_BLOCK_RECEIPT
@@ -290,6 +290,7 @@ class AcknowledgeRequest(ResponseRequest):
 class TimedAcknowledgeRequest(AcknowledgeRequest):
     observer_timing_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
     ip_block_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
+    restriction_nonce: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")] | None = None
     reversal_offer_digest: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")] | None = None
 
 
@@ -427,14 +428,23 @@ def acknowledge(action_id: AgentIdentifier, body: TimedAcknowledgeRequest, respo
                 agent: CommunicationAgent, service: ExecutionService, reversal=Depends(get_reversal_exchange)):
     response.headers.update(NO_STORE)
     if body.reversal_offer_digest is not None:
-        if body.observer_timing_nonce is not None or body.ip_block_nonce is not None:
+        if any(nonce is not None for nonce in (body.observer_timing_nonce, body.ip_block_nonce, body.restriction_nonce)):
             raise _error(422, "invalid_request", "Invalid reversal acknowledgement")
         exchange = _require_reversal_exchange(reversal)
         identity = _invoke(exchange.agent_attempt_identity, action_id, body.attempt_id, agent)
         wire = _invoke(exchange.acknowledge_delivery, identity, agent, body.reversal_offer_digest)
         return Response(content=wire, media_type="application/json", headers=NO_STORE)
     identity = _invoke(service.agent_attempt_identity, action_id, body.attempt_id, agent)
-    if body.ip_block_nonce is not None:
+    if body.restriction_nonce is not None or getattr(service, "requires_restriction_start", False) is True:
+        from app.response.lab_scan_evidence import LabScanExecutionService
+
+        if body.observer_timing_nonce is not None or body.ip_block_nonce is not None:
+            raise _error(422, "invalid_request", "Conflicting restriction acknowledgement")
+        if type(service) is not LabScanExecutionService or not valid_timing_nonce(body.restriction_nonce):
+            raise _error(403, "response_forbidden", "Protected restriction acknowledgement required")
+        attempt, proof = _invoke(service.acknowledge_restriction, identity, agent, body.restriction_nonce)
+        response.headers[RESTRICTION_ACK_HEADER] = proof
+    elif body.ip_block_nonce is not None:
         from app.response.dispatch import ResponseDispatchService
 
         if body.observer_timing_nonce is not None:

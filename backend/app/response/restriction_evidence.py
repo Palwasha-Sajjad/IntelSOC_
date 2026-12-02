@@ -13,9 +13,8 @@ from .action_protocol import (
     verify_action_envelope,
 )
 from .action_signing_keys import ActionSigningKey
+from .defender_timing import ExecutionAcknowledgement
 from .domain import ActionType, AuthorizationMode, ProtectedTargets, ROLLBACK_TYPES
-from .execution import OutcomeBinding
-from .execution_persistence import OutcomeCode
 from .primary_completion import MAX_PRIMARY_OBSERVATION, verify_primary_completion
 from .reversal_protocol import (
     ReversalObservation, _read_signed, domain_effect_digest, read_reversal_authorization, sign_reversal_observation,
@@ -24,6 +23,7 @@ from .reversal_protocol import (
 
 
 _DOMAIN = b"IntelSOC:restriction-readback:v1\x00"
+_BASELINE_DOMAIN = b"IntelSOC:restriction-baseline:v1\x00"
 RESTRICTION_PRIMARIES = frozenset({ActionType.LOCK_USER, ActionType.SINKHOLE_DOMAIN})
 _LOOPBACK = ("127.0.0.1", "::1")
 _FRESHNESS = timedelta(seconds=30)
@@ -81,16 +81,25 @@ def _readback(value, action_type):
 
 
 def _authorization(binding, wire, trust):
-    if (type(binding) is not OutcomeBinding or binding.outcome is not OutcomeCode.POSTCONDITION_VERIFIED
-            or type(wire) is not bytes or sha256(wire).hexdigest() != binding.authorization_digest):
+    if type(binding) is ExecutionAcknowledgement:
+        identity, dispatched, expires = binding, binding.issued_at, binding.expires_at
+    else:
+        from .execution import OutcomeBinding
+        from .execution_persistence import OutcomeCode
+
+        if type(binding) is not OutcomeBinding or binding.outcome is not OutcomeCode.POSTCONDITION_VERIFIED:
+            raise ValueError("invalid restriction outcome binding")
+        identity, dispatched, expires = binding.identity, binding.dispatched_at, binding.authorization_expires_at
+    if type(wire) is not bytes or sha256(wire).hexdigest() != binding.authorization_digest:
         raise ValueError("independent restriction evidence has no exact authorization")
-    identity = binding.identity
     signed = verify_action_envelope(wire, trusted_keys=trust, expected_device_id=identity.device_id,
-        expected_credential_id=identity.credential_id, now=binding.dispatched_at, protected_targets=ProtectedTargets())
+        expected_credential_id=identity.credential_id, now=dispatched, protected_targets=ProtectedTargets())
     if ((signed.action_id, signed.attempt_id, signed.issued_at, signed.expires_at) !=
-            (identity.action_id, identity.attempt_id, binding.dispatched_at, binding.authorization_expires_at)
+            (identity.action_id, identity.attempt_id, dispatched, expires)
             or signed.action.mode is not AuthorizationMode.MANUAL or signed.action.action_type not in RESTRICTION_PRIMARIES):
         raise ValueError("invalid restriction authorization")
+    if type(binding) is ExecutionAcknowledgement and not binding.matches(signed, wire):
+        raise ValueError("start permit does not match restriction authorization")
     parameters = signed.action.parameters
     if signed.action.action_type is ActionType.LOCK_USER and parameters.restriction != "pilot-account":
         raise ValueError("unsupported account restriction profile")
@@ -100,6 +109,33 @@ def _authorization(binding, wire, trust):
     return signed
 
 
+def _baseline_payload(signed, wire, baseline, key_id):
+    if (type(baseline) is not RestrictionReadback or baseline.target_key != signed.action.target_key
+            or baseline.restricted or not signed.issued_at <= _utc(baseline.captured_at) < signed.expires_at):
+        raise ValueError("protected baseline is outside the original restriction scope")
+    return {"key_id": key_id, "authorization_digest": sha256(wire).hexdigest(),
+            "baseline": baseline.payload(signed.action.action_type)}
+
+
+def sign_restriction_baseline(signed, wire, baseline, observer_key):
+    payload = _baseline_payload(signed, wire, baseline, observer_key.key_id)
+    sig = observer_key._private_key.sign(_BASELINE_DOMAIN + _canonical_json(payload))
+    return _canonical_json({"payload": payload, "signature": _encode_base64url(sig)})
+
+
+def verify_restriction_baseline(receipt, signed, wire, *, observer_trust, observer_key_id):
+    try:
+        if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_PRIMARY_OBSERVATION:
+            raise ValueError
+        seen = _read_signed(receipt, observer_trust, _BASELINE_DOMAIN)
+        baseline = _readback(seen["baseline"], signed.action.action_type)
+        if seen != _baseline_payload(signed, wire, baseline, observer_key_id):
+            raise ValueError
+        return baseline
+    except (AttributeError, InvalidSignature, KeyError, OverflowError, RecursionError, TypeError, ValueError):
+        raise ValueError("independent restriction baseline did not verify") from None
+
+
 def _primary_payload(binding, signed, before, after, key_id):
     if type(before) is not RestrictionReadback or type(after) is not RestrictionReadback:
         raise ValueError("independent snapshots are required")
@@ -107,8 +143,8 @@ def _primary_payload(binding, signed, before, after, key_id):
             or before.controls_digest != after.controls_digest
             or before.target_key != signed.action.target_key or after.target_key != signed.action.target_key
             or after.owner_attempt_id != signed.attempt_id
-            or not _utc(binding.dispatched_at) <= _utc(before.captured_at) < _utc(binding.acknowledged_at)
-                <= _utc(after.captured_at) < _utc(binding.authorization_expires_at)):
+            or not _utc(signed.issued_at) <= _utc(before.captured_at) < _utc(binding.acknowledged_at)
+                <= _utc(after.captured_at) < _utc(signed.expires_at)):
         raise ValueError("positive restriction transition or control continuity is unproven")
     kind = signed.action.action_type
     if kind is ActionType.SINKHOLE_DOMAIN and after.owned_effect_digest != domain_effect_digest(
@@ -144,7 +180,7 @@ def verify_restriction_outcome(binding, authorization, receipt, *, authorization
         before, after = (_readback(seen[field], kind) for field in ("before", "after"))
         checked = _utc(now)
         if (seen != _primary_payload(binding, signed, before, after, observer_key_id)
-                or not _utc(after.captured_at) <= checked < _utc(binding.authorization_expires_at)
+                or not _utc(after.captured_at) <= checked < _utc(signed.expires_at)
                 or checked - _utc(after.captured_at) > _FRESHNESS):
             raise ValueError
         return before, after
@@ -167,6 +203,8 @@ class RestrictionVerifier:
         self._read_envelope, self._read_receipt = read_envelope, read_receipt
 
     def verify_at(self, binding, now):
+        from .execution_persistence import OutcomeCode
+
         identity = binding.identity
         if (identity.action_id, identity.device_id, identity.credential_id) != self._scope:
             return None

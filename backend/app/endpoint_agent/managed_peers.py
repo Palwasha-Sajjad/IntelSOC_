@@ -43,9 +43,10 @@ class ManagedPeer:
     identity: int | str
 
     def __post_init__(self):
+        linux_identity = (sys.platform == "linux" and type(self.identity) is int
+                          and (self.identity > 0 or self.identity == 0 and self.role == "actuator"))
         if (type(self.journal) is not UUID or not self.journal.int or self.role not in {"actuator", "observer"}
-                or not ((sys.platform == "linux" and type(self.identity) is int and self.identity > 0)
-                        or (sys.platform == "win32" and _valid_sid(self.identity)))):
+                or not (linux_identity or (sys.platform == "win32" and _valid_sid(self.identity)))):
             raise ValueError("invalid protected peer scope")
 
     @property
@@ -136,7 +137,7 @@ def _action_request(operation, wire, permit):
     return request
 
 
-class IPPeerAdapter:
+class ProtectedPeerAdapter:
     """Connect the enrolled runtime to separately authenticated actuator and observer services."""
 
     def __init__(self, actuator: ManagedPeer, observer: ManagedPeer):
@@ -159,6 +160,8 @@ class IPPeerAdapter:
             raise ProtectedPeerError("invalid protected actuator challenge")
         return nonce
 
+
+class IPPeerAdapter(ProtectedPeerAdapter):
     async def execute(self, claim: ClaimedInstruction, wire: bytes, permit: str) -> None:
         if type(claim) is not ClaimedInstruction or type(wire) is not bytes or claim.digest != sha256(wire).hexdigest():
             raise ProtectedPeerError("protected request differs from the journal claim")
@@ -181,6 +184,13 @@ class IPPeerHandler:
             raise ValueError("invalid protected peer provider")
         self._ready, self._actuator, self._observer = readiness, actuator, observer
         self._observer_key_path = observer_key_path
+
+    @property
+    def role(self) -> str:
+        return "actuator" if self._actuator is not None else "observer"
+
+    async def supervise_expiry(self, stop):
+        await self._actuator.supervise_expiry(stop)
 
     def __call__(self, raw: bytes) -> bytes:
         if self._actuator is not None:
@@ -226,8 +236,9 @@ class IPPeerHandler:
 class ProtectedPeerRuntime:
     """Supervise one authenticated peer and its persistent expiry obligations."""
 
-    def __init__(self, peer: ManagedPeer, agent_identity, handler: IPPeerHandler):
-        if type(handler) is not IPPeerHandler or (peer.role == "actuator") != (handler._actuator is not None):
+    def __init__(self, peer: ManagedPeer, agent_identity, handler):
+        if (not callable(handler) or peer.role != getattr(handler, "role", None)
+                or peer.role == "actuator" and not callable(getattr(handler, "supervise_expiry", None))):
             raise ValueError("protected runtime role does not match its provider")
         self._peer, self._agent_identity, self._handler = peer, agent_identity, handler
 
@@ -238,8 +249,8 @@ class ProtectedPeerRuntime:
         listener = create_task(to_thread(self._peer.serve, self._agent_identity, self._handler, peer_stop))
         service_stop = create_task(stop.wait())
         tasks = {listener, service_stop}
-        if self._handler._actuator is not None:
-            tasks.add(create_task(self._handler._actuator.supervise_expiry(stop)))
+        if self._peer.role == "actuator":
+            tasks.add(create_task(self._handler.supervise_expiry(stop)))
         try:
             completed, _ = await wait(tasks, return_when=FIRST_COMPLETED)
             for task in completed:

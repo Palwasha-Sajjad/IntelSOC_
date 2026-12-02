@@ -577,7 +577,7 @@ class ExecutionJournal:
             action_type = entry.authorization.action.action_type
             if len(receipt) > _PRIMARY_OBSERVATION_LIMITS.get(action_type, 0):
                 raise JournalAuthorizationError("invalid primary observation for action")
-            if action_type is ActionType.BLOCK_IP and entry.state is _STATE.EXECUTING:
+            if entry.state is _STATE.EXECUTING:
                 self._advance(db, entry, _STATE.OUTCOME_RECORDED, self._checked_now(), LocalObservation.EFFECT_UNVERIFIED)
             elif (action_type not in _OBSERVED_PRIMARY_TYPES or entry.state is not _STATE.OUTCOME_RECORDED
                   or entry.history[-1].code != LocalObservation.EFFECT_UNVERIFIED):

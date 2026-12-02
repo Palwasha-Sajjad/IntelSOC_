@@ -3836,6 +3836,7 @@ def test_postgres_restriction_and_restoration_require_independent_readback(agent
     from hashlib import sha256
 
     from app.api.routes.response_agents import get_execution_service
+    from app.response.defender_timing import RESTRICTION_ACK_HEADER, parse_signed_restriction_acknowledgement
     from app.response.domain import ActionType
     from app.response.execution import OutcomeBinding
     from app.response.execution_persistence import OutcomeCode
@@ -3875,11 +3876,16 @@ def test_postgres_restriction_and_restoration_require_independent_readback(agent
     service = LabScanExecutionService.live_restriction(action_type=kind, scope=(original.action_id, w.device, w.issued.credential_id),
         authorization_trust=w.trusted_keys, observer_trust=observer_trust, observer_key_id=observer.key_id,
         read_envelope=lambda attempt: wire if attempt == identity.attempt_id else None,
-        completion_signer=w.signing_key, connect=w.connect)
+        completion_signer=w.signing_key, protected_start=True, connect=w.connect)
     monkeypatch.setitem(w.client.app.dependency_overrides, get_execution_service, lambda: service)
     purl = f"{_AGENT_API}/actions/{original.action_id}"
     body = {"attempt_id": str(identity.attempt_id)}
-    assert w.client.post(purl + "/ack", json=body, headers=w.headers).status_code == 200
+    assert w.client.post(purl + "/ack", json=body, headers=w.headers).status_code == 403
+    nonce = "f" * 32
+    reply = w.client.post(purl + "/ack", json=body | {"restriction_nonce": nonce}, headers=w.headers)
+    assert reply.status_code == 200
+    permit = parse_signed_restriction_acknowledgement(reply.headers[RESTRICTION_ACK_HEADER], w.trusted_keys)
+    assert permit.nonce == nonce and permit.matches(signed, wire)
     with w.connect() as connection:
         acknowledged = connection.execute("SELECT acknowledged_at FROM public.response_execution_attempts WHERE attempt_id=%s",
                                           (identity.attempt_id,)).fetchone()[0]

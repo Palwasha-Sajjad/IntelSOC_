@@ -18,8 +18,8 @@ from .action_protocol import (
 )
 from .action_signing_keys import ActionSigningKey
 from .agent_wire import valid_timing_nonce
-from .defender_timing import DefenderAcknowledgement, signed_acknowledgement
-from .domain import ActionType, Actor, AuthorizationMode, ProtectedTargets, ScanParameters
+from .defender_timing import DefenderAcknowledgement, signed_acknowledgement, signed_restriction_acknowledgement
+from .domain import ActionType, Actor, AuthorizationMode, ExecutionState, ProtectedTargets, ScanParameters
 from .execution import OutcomeBinding, ResponseExecutionService, _require_agent, _require_identity
 from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
 from .lab_defender_evidence import LabDefenderVerifier
@@ -256,9 +256,9 @@ class LabScanExecutionService(ResponseExecutionService):
 
     @classmethod
     def live_restriction(cls, *, action_type, scope, authorization_trust, observer_trust, observer_key_id,
-                         read_envelope, completion_signer, **kwargs):
+                         read_envelope, completion_signer, protected_start=False, **kwargs):
         """Explicit composition for one observed disposable account or domain primary action."""
-        if type(action_type) is not ActionType or action_type not in RESTRICTION_PRIMARIES:
+        if type(action_type) is not ActionType or action_type not in RESTRICTION_PRIMARIES or type(protected_start) is not bool:
             raise ValueError("unsupported restriction action scope")
         receipt = ContextVar("pilot_restriction_receipt", default=None)
         verifier = RestrictionVerifier(scope=scope, authorization_trust=authorization_trust, observer_trust=observer_trust,
@@ -266,7 +266,38 @@ class LabScanExecutionService(ResponseExecutionService):
         service = cls(verifier, **kwargs)
         service._live_receipt = receipt
         service._configure_primary_completion(action_type, scope, completion_signer, authorization_trust, observer_trust)
+        service.requires_restriction_start = protected_start
         return service
+
+    requires_restriction_start = False
+
+    def acknowledge_restriction(self, identity, principal, nonce):
+        if not self.requires_restriction_start or not valid_timing_nonce(nonce):
+            raise ResponseForbidden("protected restriction start permit is unavailable")
+        _require_identity(identity)
+        _require_agent(identity, principal)
+        with self._transaction() as (_, repo):
+            policy = self._current_policy(repo)
+            action, attempt = self._lock_attempt(repo, identity)
+            device = self._bound_device(repo, identity)
+            now = repo.now()
+            self._require_live(attempt, now)
+            if (attempt.state not in {AttemptState.DISPATCHED, AttemptState.EXECUTING}
+                    or attempt.authorization_expires_at is None or now >= attempt.authorization_expires_at):
+                raise ResponseForbidden("restriction start is outside its original window")
+            approval = self._require_execution_approval(repo, action)
+            self._validate_execution_authority(repo, action, approval, device, policy)
+            self._require_approval_time(action, approval, now)
+            if attempt.state is AttemptState.DISPATCHED:
+                attempt = self._transition(repo, action, attempt, ExecutionState.EXECUTING, Actor.AGENT_GATEWAY,
+                                           "execution_acknowledged", now, acknowledged_at=now)
+            binding = self._outcome_binding(attempt, OutcomeCode.POSTCONDITION_VERIFIED)
+            signer = self._primary_completion_signer
+            proof = signed_restriction_acknowledgement(DefenderAcknowledgement(
+                identity.action_id, identity.attempt_id, identity.device_id, identity.credential_id,
+                binding.authorization_digest, binding.dispatched_at, binding.authorization_expires_at,
+                binding.acknowledged_at, now, nonce, signer.key_id), signer)
+        return attempt, proof
 
     def _configure_primary_completion(self, action_type, scope, signer, authorization_trust, observer_trust):
         if (type(signer) is not ActionSigningKey or authorization_trust.get(signer.key_id) is None

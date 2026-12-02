@@ -59,6 +59,17 @@ def test_linux_server_authenticates_agent_before_request(monkeypatch, actual):
         receive.assert_not_called()
 
 
+def test_linux_root_can_only_be_the_protected_actuator(monkeypatch):
+    monkeypatch.setattr(managed_peers, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(managed_peers, "os", SimpleNamespace(geteuid=lambda: 0))
+    journal = uuid4()
+    actuator = managed_peers.ManagedPeer(journal, "actuator", 0)
+    with pytest.raises(ValueError, match="scope"):
+        managed_peers.ManagedPeer(journal, "observer", 0)
+    with pytest.raises(ValueError, match="separate"):
+        actuator.serve(0, Mock(), Event())
+
+
 @pytest.mark.parametrize("wrong_identity", [False, True])
 def test_windows_client_uses_identification_and_does_not_send_on_owner_mismatch(monkeypatch, wrong_identity):
     from contextlib import contextmanager

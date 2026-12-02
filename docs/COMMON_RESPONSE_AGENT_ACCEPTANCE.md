@@ -202,3 +202,28 @@ account and domain pairs, the next deployment gate is protected actuator and
 observer composition. Keep privileged changes and recovery state under the
 actuator identity, independent evidence under the observer identity, and
 credentials and the execution journal under the enrolled agent identity.
+
+For account and domain actions, compose `RestrictionPeerHandler` with
+`ProtectedPeerRuntime` under each protected identity. Configure one disposable
+SID or UID, or one owned `.test` domain. Use separate actuator and observer
+directories. Pin the observation and server signing keys separately. Compose
+the backend with `live_restriction(..., protected_start=True)` and use the same
+`RestrictionPeerAdapter` for the managed primary and reversal runtimes. The
+actuator verifies a nonce-bound start permit and independent signed baseline
+before consuming a claim and arming expiry in its private ledger. The observer
+checks the exact committed primary receipt and native ownership before signing
+restoration evidence.
+
+Before native acceptance, provision independent collectors for account change
+generation or client resolver results, a protected source for the committed
+primary evidence, and authenticated timing refresh for both peers. Exercise
+expiry after an actuator restart. A recorded cleanup claim with an uncertain
+native result stays blocked for review. The execution-disabled packages can
+continue to serve as the deployment foundation for the disposable services.
+
+The Linux native fixture operations require UID 0. The peer transport permits
+that UID only for the pinned actuator role and continues to require separate,
+non-root UIDs for the agent and observer. Give the observer a narrowly scoped
+read-only source of account evidence, with no credential-store or shadow-file
+access. On Windows verify the dedicated SCM identities, effective token access,
+and named-pipe DACLs before starting a fixture action.

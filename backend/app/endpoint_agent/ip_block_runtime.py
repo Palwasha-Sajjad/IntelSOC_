@@ -1,20 +1,25 @@
 """Managed primary IP action wired to the shared signed dispatch and reversal lifecycle."""
 
 from asyncio import get_running_loop, sleep, wait_for
+from functools import partial
 import logging
 from random import uniform
 from typing import Protocol
 from uuid import UUID
 
-from app.response.defender_timing import IP_BLOCK_ACK_HEADER, parse_signed_ip_block_acknowledgement
+from app.response.defender_timing import (
+    IP_BLOCK_ACK_HEADER, RESTRICTION_ACK_HEADER, parse_signed_ip_block_acknowledgement, parse_signed_restriction_acknowledgement,
+)
 from app.response.domain import ActionType, AuthorizationMode
 from app.response.ip_block_receipt import MAX_IP_BLOCK_RECEIPT
-from app.response.primary_completion import MAX_PRIMARY_COMPLETION, PRIMARY_COMPLETION_HEADER
+from app.response.primary_completion import MAX_PRIMARY_COMPLETION, MAX_PRIMARY_OBSERVATION, PRIMARY_COMPLETION_HEADER
+from app.response.restriction_evidence import RESTRICTION_PRIMARIES
 
 from .client import AgentClient, CredentialRejected, RetryLater, _json_response
 from .config import AgentCredential, AgentError, ConfigurationError
 from .ip_block_actuator import NativeIPChangeError
 from .journal import ClaimedInstruction, ExecutionJournal, JournalError
+from .restriction_peers import RestrictionPeerAdapter
 from .reversal_runtime import ManagedReversalRuntime
 from .runtime import AgentRuntime, RetrySchedule
 from .timing import TimingTracker, execution_window_wait
@@ -40,30 +45,34 @@ class ManagedIPClient(AgentClient):
     def __init__(self, config):
         super().__init__(config, ManagedExecutionTransport(config))
 
-    async def acknowledge_block(self, credential, action, attempt, nonce):
+    async def acknowledge_block(self, credential, action, attempt, nonce, *, restriction=False):
+        nonce_key, header = ("restriction_nonce", RESTRICTION_ACK_HEADER) if restriction else ("ip_block_nonce", IP_BLOCK_ACK_HEADER)
         reply = await self._post(f"{AGENT_ROOT}/actions/{action}/ack", {
-            "attempt_id": str(attempt), "ip_block_nonce": nonce,
+            "attempt_id": str(attempt), nonce_key: nonce,
         }, credential=credential)
-        permit = reply.header(IP_BLOCK_ACK_HEADER)
+        permit = reply.header(header)
         if reply.status != 200 or permit is None or _json_response(reply) != {
             "attempt_id": str(attempt), "state": "EXECUTING",
         }:
-            raise ProtocolError("IP block acknowledgement requires reconciliation")
+            raise ProtocolError("protected primary acknowledgement requires reconciliation")
         return permit
 
-    async def report_block(self, credential, action, attempt, receipt, *, confirmation_only=False):
-        if type(receipt) is not bytes or not 0 < len(receipt) <= MAX_IP_BLOCK_RECEIPT or not receipt.isascii():
-            raise ProtocolError("invalid independent IP block receipt")
+    async def report_block(self, credential, action, attempt, receipt, *, confirmation_only=False, restriction=False):
+        limit = MAX_PRIMARY_OBSERVATION if restriction else MAX_IP_BLOCK_RECEIPT
+        receipt_key, recover_key = (("observer_receipt", "observer_confirmation_only") if restriction
+                                    else ("ip_block_receipt", "ip_block_confirmation_only"))
+        if type(receipt) is not bytes or not 0 < len(receipt) <= limit or not receipt.isascii():
+            raise ProtocolError("invalid independent primary receipt")
         body = {
-            "attempt_id": str(attempt), "outcome": "postcondition_verified", "ip_block_receipt": receipt.decode("ascii"),
+            "attempt_id": str(attempt), "outcome": "postcondition_verified", receipt_key: receipt.decode("ascii"),
         }
         if confirmation_only:
-            body["ip_block_confirmation_only"] = True
+            body[recover_key] = True
         reply = await self._post(f"{AGENT_ROOT}/actions/{action}/result", body, credential=credential)
         if reply.status != 200 or _json_response(reply) != {
             "attempt_id": str(attempt), "state": "SUCCEEDED", "outcome_verified": True,
         }:
-            raise ProtocolError("IP block result requires reconciliation")
+            raise ProtocolError("protected primary result requires reconciliation")
         completion = reply.header(PRIMARY_COMPLETION_HEADER)
         if type(completion) is not str or not 0 < len(completion) <= MAX_PRIMARY_COMPLETION or not completion.isascii():
             raise ProtocolError("signed primary completion is unavailable")
@@ -75,8 +84,13 @@ class ManagedIPRuntime:
 
     def __init__(self, client: ManagedIPClient, heartbeat: AgentRuntime, journal: ExecutionJournal,
                  credential: AgentCredential, timing: TimingTracker, *, preflight=None, begin=None, execute=None,
-                 observe=None, adapter: ManagedPrimaryAdapter | None = None,
-                 reversals: ManagedReversalRuntime | None = None, enabled: bool = False):
+                 observe=None, adapter: ManagedPrimaryAdapter | RestrictionPeerAdapter | None = None,
+                 reversals: ManagedReversalRuntime | None = None, enabled: bool = False,
+                 primary_action: ActionType = ActionType.BLOCK_IP):
+        restriction = type(adapter) is RestrictionPeerAdapter
+        if (type(primary_action) is not ActionType or restriction and primary_action not in RESTRICTION_PRIMARIES
+                or not restriction and primary_action is not ActionType.BLOCK_IP):
+            raise ConfigurationError("managed action does not match its protected adapter")
         if adapter is not None:
             if (type(journal) is not ExecutionJournal or adapter.journal_id != journal.instance_id
                     or any(provider is not None for provider in (preflight, begin, execute, observe))):
@@ -94,6 +108,10 @@ class ManagedIPRuntime:
         self._client, self._heartbeat, self._journal = client, heartbeat, journal
         self._credential, self._timing, self._reversals = credential, timing, reversals
         self._preflight, self._begin, self._execute, self._observe = preflight, begin, execute, observe
+        self._restriction = adapter if restriction else None
+        self._primary_action = primary_action
+        self._ack = partial(client.acknowledge_block, restriction=True) if restriction else client.acknowledge_block
+        self._report = partial(client.report_block, restriction=True) if restriction else client.report_block
         self._enabled = enabled
         self._advertised = False
         self._stage = "startup"
@@ -109,8 +127,9 @@ class ManagedIPRuntime:
         if delivery is None:
             return False
         signed = delivery.authorization
-        if (signed.action.action_type is not ActionType.BLOCK_IP or signed.action.mode is AuthorizationMode.AUTOMATIC):
-            raise ProtocolError("managed IP delivery has an invalid action scope")
+        if (signed.action.action_type is not self._primary_action or signed.action.mode is AuthorizationMode.AUTOMATIC
+                or self._restriction is not None and signed.action.mode is not AuthorizationMode.MANUAL):
+            raise ProtocolError("managed delivery has an invalid action scope")
         scope = signed.action_id, signed.attempt_id
         delay = execution_window_wait(self._timing.bounds(), signed.issued_at, signed.expires_at)
         if delay:
@@ -121,13 +140,18 @@ class ManagedIPRuntime:
         digest = self._journal.begin_delivered_acknowledgement(delivery.wire, signed)
         if digest is None:
             raise ProtocolError("managed IP delivery conflicts with existing work")
+        baseline = ()
+        if self._restriction is not None:
+            self._stage = "independent_baseline"
+            baseline = (await self._restriction.baseline(delivery.wire),)
         self._stage = "actuator_start"
         nonce = await self._begin()
         if stop.is_set():
             return False
         self._stage = "primary_acknowledgement"
-        permit = await self._client.acknowledge_block(self._credential, *scope, nonce)
-        ack = parse_signed_ip_block_acknowledgement(permit, self._client.config.trusted_keys)
+        permit = await self._ack(self._credential, *scope, nonce)
+        parse = parse_signed_restriction_acknowledgement if self._restriction is not None else parse_signed_ip_block_acknowledgement
+        ack = parse(permit, self._client.config.trusted_keys)
         if not ack.matches(signed, delivery.wire) or ack.nonce != nonce:
             raise ProtocolError("IP block start permit differs from delivery")
         if stop.is_set():
@@ -141,12 +165,12 @@ class ManagedIPRuntime:
         if stop.is_set():
             return False
         self._stage = "native_primary"
-        await self._execute(claim, delivery.wire, permit)
+        await self._execute(claim, delivery.wire, permit, *baseline)
         self._stage = "independent_observation"
-        receipt = await self._observe(delivery.wire, permit)
+        receipt = await self._observe(delivery.wire, permit, *baseline)
         self._journal.record_primary_observation(*scope, receipt)
         self._stage = "primary_result"
-        completion = await self._client.report_block(self._credential, *scope, receipt)
+        completion = await self._report(self._credential, *scope, receipt)
         self._stage = "primary_completion"
         self._journal.mark_primary_completed(*scope, completion)
         return True
@@ -163,11 +187,10 @@ class ManagedIPRuntime:
     async def _recover_committed(self, stop) -> bool:
         """Retrieve only committed confirmation, even if new execution is ineligible."""
         self._stage = "pending_confirmation"
-        pending = self._journal.pending_primary_confirmation(action_type=ActionType.BLOCK_IP)
+        pending = self._journal.pending_primary_confirmation(action_type=self._primary_action)
         if pending is not None:
             action, attempt, receipt = pending
-            completion = await self._client.report_block(self._credential, action, attempt, receipt,
-                                                         confirmation_only=True)
+            completion = await self._report(self._credential, action, attempt, receipt, confirmation_only=True)
             self._journal.mark_primary_completed(action, attempt, completion)
             return True
         if self._reversals is not None and self._journal.has_unresolved_work():
@@ -202,7 +225,7 @@ class ManagedIPRuntime:
                 self._advertised |= ready  # The backend may commit even if the heartbeat response is lost.
                 try:
                     await self._client._heartbeat_report(self._credential, timing=self._timing,
-                                                         capabilities=("block_ip",) if ready else ())
+                                                         capabilities=(self._primary_action.value,) if ready else ())
                     self._advertised = ready
                     delay = heartbeat.success()
                     log.info("Managed response readiness status=%s timing=%s",
