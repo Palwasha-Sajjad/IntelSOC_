@@ -14,10 +14,11 @@ from .action_protocol import (
 )
 from .domain import ActionType, AuthorizationMode, ProtectedTargets, ScanParameters
 from .defender_timing import DefenderAcknowledgement, verify_ack_signature
+from .lab_scan_receipt import WINDOWS_PILOT_DEVICE as WINDOWS_PILOT_DEVICE
 
 
 DEFENDER_CHANNEL = "Microsoft-Windows-Windows Defender/Operational"
-WINDOWS_PILOT_DEVICE = UUID("1817f810-748d-4a04-8e8a-0c2a76541e4c")
+WINDOWS_PILOT_FIXTURE_DIGEST = sha256(b"IntelSOC Windows Defender pilot fixture.\r\n").hexdigest()
 _PROVIDER = "Microsoft-Windows-Windows Defender"
 _NAMESPACE = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 _DOMAIN = b"IntelSOC:lab-defender-observation:v1\x00"

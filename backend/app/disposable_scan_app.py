@@ -16,9 +16,8 @@ from redis import Redis, RedisError
 
 from app.response.action_protocol import TrustedActionKeys
 from app.response.action_signing_keys import load_action_signing_key
-from app.response.lab_scan_evidence import configure_disposable_linux_scan
-from app.response.lab_scan_receipt import LINUX_PILOT_DEVICE
-from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
+from app.response.lab_scan_evidence import configure_disposable_scan
+from app.response.lab_scan_receipt import DISPOSABLE_SCAN_DENIED_DEVICES
 from app.workers.response_worker import _configured_connection, WorkerConnectionConfigurationError
 
 
@@ -30,11 +29,6 @@ _ISOLATED_SETTINGS = {
     "REDIS_HOST": "127.0.0.1",
     "REDIS_PORT": "26380",
 }
-_DENIED_DEVICES = frozenset({
-    LINUX_PILOT_DEVICE, WINDOWS_PILOT_DEVICE,
-    UUID("d4b0f148-9e0a-4e19-8397-07bd7dc298f4"),
-    UUID("bd4e32bb-274a-48c4-9379-ae430391cfc7"),
-})
 
 
 class AcceptanceStartupError(RuntimeError):
@@ -63,21 +57,23 @@ def _configuration():
         raise ValueError("separate private dashboard origin required")
     ids = {name: _identifier("INTELSOC_ACCEPTANCE_" + name.upper())
            for name in ("action_id", "device_id", "credential_id", "approver_id")}
-    if ids["device_id"] in _DENIED_DEVICES or len(set(ids.values())) != len(ids):
+    platform = os.environ.get("INTELSOC_ACCEPTANCE_PLATFORM", "linux")
+    if (platform not in {"linux", "windows"} or ids["device_id"] in DISPOSABLE_SCAN_DENIED_DEVICES
+            or len(set(ids.values())) != len(ids)):
         raise ValueError("dedicated acceptance identifiers required")
     signer = load_action_signing_key()
     pin = os.environ["INTELSOC_ACCEPTANCE_SIGNING_PIN"]
     observer_pin = os.environ["INTELSOC_ACCEPTANCE_OBSERVER_PIN"]
     if pin != signer.key_id or pin == observer_pin:
         raise ValueError("independent trust pins required")
-    return dict(ids, signing_key=signer, signing_key_id=pin,
+    return dict(ids, platform=platform, signing_key=signer, signing_key_id=pin,
                 authorization_trust=TrustedActionKeys({pin: os.environ["INTELSOC_ACTION_SIGNING_PUBLIC_KEY"]}),
                 observer_key_id=observer_pin, observer_trust=TrustedActionKeys({
                     observer_pin: os.environ["INTELSOC_ACCEPTANCE_OBSERVER_PUBLIC_KEY"],
                 }))
 
 
-def _require_fresh_scope(connect, *, action_id, device_id, credential_id, approver_id):
+def _require_fresh_scope(connect, *, action_id, device_id, credential_id, approver_id, platform="linux"):
     """Read-only preflight; never create or clear records to make a scope eligible."""
     with connect() as connection, connection.cursor() as cursor:
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -85,7 +81,7 @@ def _require_fresh_scope(connect, *, action_id, device_id, credential_id, approv
             SELECT current_database() = %s
               AND (SELECT count(*) FROM public.registered_devices) = 1
               AND EXISTS (SELECT 1 FROM public.registered_devices
-                          WHERE device_id=%s AND platform='linux' AND status='active')
+                          WHERE device_id=%s AND platform=%s AND status='active')
               AND EXISTS (SELECT 1 FROM public.response_agent_credentials
                           WHERE device_id=%s AND credential_id=%s AND status='active')
               AND EXISTS (SELECT 1 FROM public.users
@@ -102,7 +98,7 @@ def _require_fresh_scope(connect, *, action_id, device_id, credential_id, approv
                             AND execution_state IN ('PENDING_APPROVAL','APPROVED','QUEUED')
                             AND execution_deadline>clock_timestamp())
               AND NOT EXISTS (SELECT 1 FROM public.response_execution_attempts)
-            """, (_DB_NAME, device_id, device_id, credential_id, approver_id,
+            """, (_DB_NAME, device_id, platform, device_id, credential_id, approver_id,
                   action_id, device_id, approver_id)).fetchone()
         if result != (True,):
             raise AcceptanceStartupError("disposable database scope is not eligible")
@@ -136,7 +132,7 @@ def create_app():
         scope = _configuration()
         connect = _configured_connection()
         _require_fresh_scope(connect, **{name: scope[name] for name in
-                                       ("action_id", "device_id", "credential_id", "approver_id")})
+                                       ("action_id", "device_id", "credential_id", "approver_id", "platform")})
         _require_redis()
         from app.api.routes import auth, response, response_agents
         from app.api.routes.health import router as health_router
@@ -146,7 +142,7 @@ def create_app():
         application.add_exception_handler(RequestValidationError, _secure_validation_error_handler)
         for router in (health_router, auth.router, response.router, response_agents.router):
             application.include_router(router, prefix="/api/v1")
-        configure_disposable_linux_scan(application, connect=connect, **scope)
+        configure_disposable_scan(application, connect=connect, **scope)
         return application
     except (KeyError, ValueError, OSError, PostgresError, RedisError, WorkerConnectionConfigurationError,
             AcceptanceStartupError):

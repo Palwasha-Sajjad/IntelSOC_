@@ -15,6 +15,7 @@ from app.response.domain import ActionType
 from app.response.lab_defender_receipt import WINDOWS_PILOT_DEVICE
 from app.response.defender_timing import TIMED_ACK_HEADER, parse_signed_acknowledgement
 from app.response.lab_scan_receipt import MAX_LIVE_RECEIPT
+from app.response.lab_scan_receipt import DISPOSABLE_SCAN_DENIED_DEVICES
 from app.response.primary_completion import MAX_PRIMARY_COMPLETION, MAX_PRIMARY_OBSERVATION, PRIMARY_COMPLETION_HEADER
 
 from .client import AgentClient, CredentialRejected, RateLimited, ReconciliationRequired, RetryLater, _json_response, _timestamp
@@ -223,7 +224,12 @@ class LabScanRuntime:
                  observer_uid: int | None = None, approved_action: UUID | None = None,
                  defender_observer: DefenderObserverPipe | None = None, defender_credential_id: UUID | None = None,
                  timing: TimingTracker | None = None, linux_credential_id: UUID | None = None,
-                 lab_origin: str = LAB_ORIGIN):
+                 lab_origin: str = LAB_ORIGIN, disposable_windows: bool = False):
+        if type(disposable_windows) is not bool or disposable_windows and (
+            defender_observer is None or timing is None or config.device_id in DISPOSABLE_SCAN_DENIED_DEVICES
+            or config.server_url != lab_origin or lab_origin == LAB_ORIGIN
+        ):
+            raise ConfigurationError("fresh Windows scan requires isolated provisioning and authenticated timing")
         if linux_credential_id is not None and (
             observer_uid is None or defender_observer is not None or type(linux_credential_id) is not UUID
             or not linux_credential_id.int or linux_credential_id == PILOT_CREDENTIAL
@@ -231,14 +237,14 @@ class LabScanRuntime:
             or type(journal) is not ExecutionJournal or journal._config is not config
         ):
             raise ConfigurationError("alternate Linux pilot requires a dedicated observer and credential")
-        if lab_origin != LAB_ORIGIN and linux_credential_id is None:
-            raise ConfigurationError("alternate lab origin requires explicit Linux pilot provisioning")
+        if lab_origin != LAB_ORIGIN and linux_credential_id is None and not disposable_windows:
+            raise ConfigurationError("alternate lab origin requires explicit pilot provisioning")
         if timing is not None and (type(timing) is not TimingTracker or defender_observer is None
                                    or type(journal) is not ExecutionJournal or journal._timing != timing.bounds):
             raise ConfigurationError("authenticated timing requires the independent Windows observer")
         if defender_observer is not None:
             if (type(defender_observer) is not DefenderObserverPipe or observer_uid is not None
-                    or config.device_id != WINDOWS_PILOT_DEVICE or type(adapter) is not DefenderScan
+                    or (not disposable_windows and config.device_id != WINDOWS_PILOT_DEVICE) or type(adapter) is not DefenderScan
                     or defender_observer.action_id != approved_action
                     or type(defender_credential_id) is not UUID or not defender_credential_id.int):
                 raise ConfigurationError("invalid Windows pilot observer configuration")

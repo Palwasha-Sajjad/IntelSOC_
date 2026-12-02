@@ -23,9 +23,9 @@ from .domain import ActionType, Actor, AuthorizationMode, ExecutionState, Protec
 from .execution import OutcomeBinding, ResponseExecutionService, _require_agent, _require_identity
 from .execution_persistence import AttemptIdentity, AttemptState, OutcomeCode
 from .lab_defender_evidence import LabDefenderVerifier
-from .lab_defender_receipt import WINDOWS_PILOT_DEVICE
+from .lab_defender_receipt import WINDOWS_PILOT_DEVICE, WINDOWS_PILOT_FIXTURE_DIGEST
 from .lab_scan_receipt import (
-    LINUX_PILOT_CREDENTIAL, LINUX_PILOT_DEVICE, LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT,
+    DISPOSABLE_SCAN_DENIED_DEVICES, LINUX_PILOT_CREDENTIAL, LINUX_PILOT_DEVICE, LIVE_RECEIPT_DOMAIN, MAX_LIVE_RECEIPT,
     PILOT_FIXTURE as PILOT_FIXTURE, PILOT_FIXTURE_DIGEST,
     observed_clean_file as _observed_clean_file,
 )
@@ -195,8 +195,8 @@ class LabScanExecutionService(ResponseExecutionService):
 
     def _bound_device(self, repo, identity, *, exclusive=False):
         device = super()._bound_device(repo, identity, exclusive=exclusive)
-        if self._disposable_scope is not None and device.platform != "linux":
-            raise ResponseForbidden("disposable scan requires a Linux device")
+        if self._disposable_scope is not None:
+            self._disposable_scope.require_platform(device.platform)
         return device
 
     def _lock_attempt(self, repo, identity):
@@ -214,10 +214,13 @@ class LabScanExecutionService(ResponseExecutionService):
 
     @classmethod
     def live_pilot(cls, trust, key_id, action_id, device_id, credential_id, *, defender_fixture_digest=None,
-                   defender_timing_signer=None, **kwargs):
+                   defender_timing_signer=None, disposable_windows=False, **kwargs):
         receipt = ContextVar("pilot_scan_receipt", default=None)
         read = lambda _: receipt.get()
-        if device_id == WINDOWS_PILOT_DEVICE:
+        if disposable_windows and (device_id in DISPOSABLE_SCAN_DENIED_DEVICES or defender_timing_signer is None
+                                   or defender_fixture_digest != WINDOWS_PILOT_FIXTURE_DIGEST):
+            raise ValueError("a fresh Defender scope requires the pinned fixture and authenticated timing")
+        if device_id == WINDOWS_PILOT_DEVICE or disposable_windows:
             verifier_kwargs = {}
             if defender_timing_signer is not None:
                 if type(defender_timing_signer) is not ActionSigningKey or defender_timing_signer.key_id == key_id:
@@ -420,6 +423,11 @@ class _DisposableScanScope:
     device_id: UUID
     credential_id: UUID
     approver_id: UUID
+    platform: str
+
+    def require_platform(self, platform):
+        if self.platform != platform:
+            raise ResponseForbidden("device platform does not match the disposable scan")
 
     def require_identity(self, action_id, identity):
         if (action_id, identity.device_id, identity.credential_id) != (self.action_id, self.device_id, self.credential_id):
@@ -432,14 +440,16 @@ class _DisposableScanScope:
             raise ResponseForbidden("action is outside the disposable scan scope")
 
 
-def configure_disposable_linux_scan(app, *, observer_trust, observer_key_id, signing_key, authorization_trust,
-                                   signing_key_id, action_id, device_id, credential_id, approver_id, connect):
+def configure_disposable_scan(app, *, observer_trust, observer_key_id, signing_key, authorization_trust,
+                              signing_key_id, action_id, device_id, credential_id, approver_id, connect,
+                              platform="linux"):
     """Explicitly compose one independently pinned scan on a disposable app and database."""
     from app.api.routes.response import get_response_service
     from app.api.routes.response_agents import get_agent_service, get_execution_service, get_poll_service, get_reversal_exchange
 
     if (any(type(value) is not UUID or not value.int for value in (action_id, device_id, credential_id, approver_id))
-            or device_id in {LINUX_PILOT_DEVICE, WINDOWS_PILOT_DEVICE} or credential_id == LINUX_PILOT_CREDENTIAL
+            or platform not in {"linux", "windows"} or device_id in DISPOSABLE_SCAN_DENIED_DEVICES
+            or credential_id == LINUX_PILOT_CREDENTIAL
             or not callable(connect) or type(signing_key) is not ActionSigningKey
             or signing_key_id != signing_key.key_id or signing_key_id == _PILOT_SIGNING_PIN
             or type(authorization_trust) is not TrustedActionKeys or authorization_trust.get(signing_key_id) is None
@@ -449,10 +459,17 @@ def configure_disposable_linux_scan(app, *, observer_trust, observer_key_id, sig
                    for key in (get_response_service, get_agent_service, get_poll_service, get_execution_service,
                                get_reversal_exchange))):
         raise ValueError("invalid disposable scan trust, scope or database configuration")
+    windows = platform == "windows"
     _configure_scan_routes(app, observer_trust=observer_trust, observer_key_id=observer_key_id, signing_key=signing_key,
                            action_id=action_id, device_id=device_id, credential_id=credential_id,
-                           disposable_scope=_DisposableScanScope(action_id, device_id, credential_id, approver_id),
+                           disposable_scope=_DisposableScanScope(action_id, device_id, credential_id, approver_id, platform),
+                           authenticated_defender_timing=windows,
+                           defender_fixture_digest=WINDOWS_PILOT_FIXTURE_DIGEST if windows else None,
                            connect=connect)
+
+
+def configure_disposable_linux_scan(app, **scope):
+    return configure_disposable_scan(app, platform="linux", **scope)
 
 
 def configure_live_scan_pilot(app, *, observer_trust, observer_key_id, signing_key, action_id, device_id, credential_id,
@@ -509,8 +526,8 @@ def _configure_scan_routes(app, *, observer_trust, observer_key_id, signing_key,
             if disposable_scope is not None:
                 disposable_scope.require_identity(action_id, identity)
             device = super()._bound_device(repo, identity, exclusive=exclusive)
-            if disposable_scope is not None and device.platform != "linux":
-                raise ResponseForbidden("disposable scan requires a Linux device")
+            if disposable_scope is not None:
+                disposable_scope.require_platform(device.platform)
             return device
 
         def dispatch(self, identity):
@@ -566,6 +583,7 @@ def _configure_scan_routes(app, *, observer_trust, observer_key_id, signing_key,
     service = LabScanExecutionService.live_pilot(observer_trust, observer_key_id, action_id, device_id, credential_id,
                                                defender_fixture_digest=defender_fixture_digest,
                                                defender_timing_signer=signing_key if authenticated_defender_timing else None,
+                                               disposable_windows=disposable_scope is not None and disposable_scope.platform == "windows",
                                                **connections)
     service._disposable_scope = disposable_scope
     app.dependency_overrides[get_execution_service] = lambda: service

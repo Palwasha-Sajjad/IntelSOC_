@@ -283,13 +283,14 @@ def test_linux_agent_check_checks_existing_journal_and_observer_without_polling(
     assert persisted.path.read_bytes() == before
 
 
-@pytest.mark.parametrize("fault", [None, "missing_key", "wrong_identity", "enabled"])
+@pytest.mark.parametrize("fault", [None, "missing_key", "wrong_identity", "enabled", "fresh", "fresh_mismatched_action"])
 def test_windows_observer_check_does_not_initialize_keys_or_start_service(tmp_path, monkeypatch, fault):
     import runpy
     import sys
     from hashlib import sha256
     from pathlib import Path
     from unittest.mock import Mock
+    from uuid import uuid4
 
     from app.endpoint_agent import __main__ as cli, lab_defender_observer as observer, native_scan, protected_storage
     from app.endpoint_agent.lab_scan_runtime import LAB_ORIGIN, WINDOWS_PILOT_DEVICE
@@ -299,13 +300,20 @@ def test_windows_observer_check_does_not_initialize_keys_or_start_service(tmp_pa
     (tmp_path / "dependencies").mkdir()
     interpreter = str(tmp_path / "python.exe")
     observer_sid, agent_sid = "S-1-5-21-100-200-300-1001", "S-1-5-21-100-200-300-1002"
+    fresh = fault in {"fresh", "fresh_mismatched_action"}
+    device, action, credential_id = (uuid4() for _ in range(3))
+    url = "https://disposable.fixture.invalid" if fresh else LAB_ORIGIN
+    monkeypatch.setenv("INTELSOC_RESPONSE_DISPOSABLE_WINDOWS_SCAN", "1" if fresh else "0")
+    monkeypatch.setenv("INTELSOC_RESPONSE_PILOT_ORIGIN", url)
+    monkeypatch.setenv("INTELSOC_RESPONSE_PILOT_ACTION", str(uuid4() if fault == "fresh_mismatched_action" else action))
+    monkeypatch.setenv("INTELSOC_RESPONSE_PILOT_CREDENTIAL_ID", str(credential_id))
     monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / launcher.name))
     monkeypatch.setitem(main.__globals__, "CLAIMS", tmp_path)
     monkeypatch.setitem(main.__globals__, "sys", SimpleNamespace(
         platform="win32", flags=SimpleNamespace(isolated=True, no_site=True), dont_write_bytecode=True,
         executable=interpreter, _base_executable=interpreter, path=[], stderr=sys.stderr, argv=[
             launcher.name, "observer-check", "--observer-sid", observer_sid, "--agent-sid", agent_sid,
-            "--defender", str(tmp_path / "inert-defender.exe"),
+            "--defender", str(tmp_path / "inert-defender.exe"), "--action", str(action), "--credential-id", str(credential_id),
         ],
     ))
     monkeypatch.setenv("INTELSOC_RESPONSE_MANAGED_SCAN_PILOT", "1" if fault == "enabled" else "0")
@@ -317,7 +325,7 @@ def test_windows_observer_check_does_not_initialize_keys_or_start_service(tmp_pa
         key.write_bytes(b"fixture protected data")
     monkeypatch.setattr(runpy, "run_path", Mock(return_value={"dpapi": lambda *args: b"k" * 32}))
     monkeypatch.setattr(cli, "_configuration", Mock(return_value=SimpleNamespace(
-        server_url=LAB_ORIGIN, device_id=WINDOWS_PILOT_DEVICE, trusted_keys=SimpleNamespace(get=lambda _: None))))
+        server_url=url, device_id=device if fresh else WINDOWS_PILOT_DEVICE, trusted_keys=SimpleNamespace(get=lambda _: None))))
     load = Mock(side_effect=AssertionError("observer must not access the endpoint credential store"))
     monkeypatch.setattr(cli, "_load_credential", load)
     monkeypatch.setattr(observer, "_system_directory", Mock(return_value=tmp_path))
@@ -328,9 +336,9 @@ def test_windows_observer_check_does_not_initialize_keys_or_start_service(tmp_pa
     monkeypatch.setattr(native_scan, "_protected_path", lambda path, **opts: (path, None))
     acl = Mock()
     monkeypatch.setattr(protected_storage, "verify_windows_private_storage", acl)
-    assert main() == (0 if fault is None else 2)
+    assert main() == (0 if fault in {None, "fresh"} else 2)
     assert key.exists() is (fault != "missing_key")
-    assert acl.call_count == (2 if fault in {None, "missing_key"} else 0)
+    assert acl.call_count == (2 if fault in {None, "missing_key", "fresh"} else 0)
     load.assert_not_called()
 
 

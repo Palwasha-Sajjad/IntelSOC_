@@ -4,6 +4,12 @@ from uuid import UUID
 
 
 LINUX_PILOT_DEVICE = UUID("fe9b9333-3c20-4812-9ea7-6dbed4b2bfbd")
+WINDOWS_PILOT_DEVICE = UUID("1817f810-748d-4a04-8e8a-0c2a76541e4c")
+DISPOSABLE_SCAN_DENIED_DEVICES = frozenset({
+    LINUX_PILOT_DEVICE, WINDOWS_PILOT_DEVICE,
+    UUID("d4b0f148-9e0a-4e19-8397-07bd7dc298f4"),
+    UUID("bd4e32bb-274a-48c4-9379-ae430391cfc7"),
+})
 LINUX_PILOT_CREDENTIAL = UUID("38bfae5f-bfaf-41e5-9b07-dae5574c6ec5")
 LIVE_RECEIPT_DOMAIN = b"IntelSOC:lab-clamav-observation:v2\x00"
 PILOT_FIXTURE = "/opt/intelsoc-scan-pilot/fixture.txt"

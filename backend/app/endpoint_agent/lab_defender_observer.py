@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.response.action_protocol import TrustedActionKeys, _is_digest, verify_action_envelope
 from app.response.defender_timing import MAX_TIMED_ACK_BYTES, parse_signed_acknowledgement
 from app.response.domain import ProtectedTargets
+from app.response.lab_scan_receipt import DISPOSABLE_SCAN_DENIED_DEVICES
 from app.response.lab_defender_receipt import (
     DEFENDER_CHANNEL, WINDOWS_PILOT_DEVICE, DefenderReceiptRejected, _NAMESPACE, _SID, issue_defender_receipt,
 )
@@ -133,7 +134,8 @@ class DefenderObserverTiming:
 
 def observe_defender_scan(wire: bytes, *, action_id: UUID, credential_id: UUID, action_trust, observer_key,
                           observer_sid: str, agent_sid: str, adapter: DefenderScan, fixture_sha256: str,
-                          claim_once, timing: DefenderObserverTiming | None = None) -> bytes:
+                          claim_once, timing: DefenderObserverTiming | None = None,
+                          device_id: UUID = WINDOWS_PILOT_DEVICE) -> bytes:
     """Run one scan after the caller's durable, observer-owned claim succeeds.
 
     The trusted host supplies pins and the key from protected storage and calls this only after the agent's
@@ -146,6 +148,10 @@ def observe_defender_scan(wire: bytes, *, action_id: UUID, credential_id: UUID, 
                 or type(agent_sid) is not str or not _SID.fullmatch(agent_sid) or agent_sid == observer_sid
                 or type(action_trust) is not TrustedActionKeys or not isinstance(observer_key, Ed25519PrivateKey)
                 or action_trust.get(sha256(observer_key.public_key().public_bytes_raw()).hexdigest()) is not None
+                or type(device_id) is not UUID or not device_id.int
+                or device_id != WINDOWS_PILOT_DEVICE and (
+                    device_id in DISPOSABLE_SCAN_DENIED_DEVICES or type(timing) is not DefenderObserverTiming
+                )
                 or not callable(claim_once)):
             raise ValueError
         ack = signature = start_bounds = None
@@ -153,7 +159,7 @@ def observe_defender_scan(wire: bytes, *, action_id: UUID, credential_id: UUID, 
             stage = "acknowledgement_timing"
             wire, ack, signature, initial_bounds = timing.accept(wire, action_trust)
         stage = "signed_authorization"
-        command = verify_action_envelope(wire, trusted_keys=action_trust, expected_device_id=WINDOWS_PILOT_DEVICE,
+        command = verify_action_envelope(wire, trusted_keys=action_trust, expected_device_id=device_id,
                                          expected_credential_id=credential_id,
                                          now=initial_bounds.latest if timing is not None else _now(),
                                          protected_targets=ProtectedTargets())
@@ -228,7 +234,7 @@ def observe_defender_scan(wire: bytes, *, action_id: UUID, credential_id: UUID, 
         stage = "receipt_generation"
         return issue_defender_receipt(
             wire, action_trust=action_trust, observer_key=observer_key, action_id=action_id,
-            device_id=WINDOWS_PILOT_DEVICE, credential_id=credential_id, fixture=str(fixture),
+            device_id=device_id, credential_id=credential_id, fixture=str(fixture),
             fixture_digest=fixture_sha256, fixture_digest_before=digest_before, fixture_digest_after=digest_after,
             scanner_sid=actual_sid, launched_at=launched, observed_at=_now(), launch_record_id=baseline,
             event_xml=tuple(ElementTree.tostring(event, encoding="unicode") for event in records),

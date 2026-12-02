@@ -42,11 +42,19 @@ def staged_ack(binding, signing, *, nonce=NONCE):
     return encoded
 
 
-@pytest.mark.parametrize("case", ["valid", "nonce", "signature", "cross_attempt", "late", "clock_step"])
+@pytest.mark.parametrize("case", ["valid", "nonce", "signature", "cross_attempt", "late", "clock_step",
+                                  "fresh_windows", "wrong_windows_device"])
 def test_independent_observer_executes_only_with_fresh_signed_ack_and_signs_bounded_receipt(
     observation, signing, monkeypatch, case,
 ):
     wire, params, _, _, binding, legacy, trust, key_id, now = observation
+    device = WINDOWS_PILOT_DEVICE
+    if case in {"fresh_windows", "wrong_windows_device"}:
+        device = uuid4()
+        wire = signing.sign(candidate=replace(signing.action, device_id=device, target_key="scan:pilot-file",
+                    parameters={"profile": "pilot-file"}))
+        binding = replace(binding, identity=replace(binding.identity, device_id=device),
+                          authorization_digest=sha256(wire).hexdigest())
     clock = FakeClock(wall_offset=-3600)
     tracker = TimingTracker(clock=clock, nonce_factory=lambda: NONCE)
     timing = observer.DefenderObserverTiming(binding.identity.credential_id, tracker=tracker)
@@ -90,9 +98,10 @@ def test_independent_observer_executes_only_with_fresh_signed_ack_and_signs_boun
             proof.encode("ascii") + b"\n" + wire, action_id=params["action_id"], credential_id=params["credential_id"],
             action_trust=params["action_trust"], observer_key=params["observer_key"], observer_sid=SID,
             agent_sid=SID + "5", adapter=adapter, fixture_sha256=DIGEST, claim_once=claim, timing=timing,
+            device_id=uuid4() if case == "wrong_windows_device" else device,
         )
 
-    if case != "valid":
+    if case not in {"valid", "fresh_windows"}:
         with pytest.raises(ScanUnavailable):
             execute()
         if case != "clock_step":

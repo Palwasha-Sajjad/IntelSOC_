@@ -39,12 +39,14 @@ def isolated(monkeypatch):
     monkeypatch.setattr(entry, "_configured_connection", factory)
     monkeypatch.setattr(entry, "_require_fresh_scope", check)
     monkeypatch.setattr(entry, "_require_redis", Mock())
-    monkeypatch.setattr(entry, "configure_disposable_linux_scan", compose)
+    monkeypatch.setattr(entry, "configure_disposable_scan", compose)
     return factory, connect, check, compose
 
 
-def test_creates_separate_scan_only_application(isolated):
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_creates_separate_scan_only_application(isolated, monkeypatch, platform):
     factory, connect, check, compose = isolated
+    monkeypatch.setenv("INTELSOC_ACCEPTANCE_PLATFORM", platform)
     original = dict(main_app.dependency_overrides)
     app = entry.create_app()
     assert app is not main_app
@@ -56,6 +58,7 @@ def test_creates_separate_scan_only_application(isolated):
     assert compose.call_args.args == (app,)
     assert compose.call_args.kwargs["connect"] is connect
     assert compose.call_args.kwargs["device_id"] == check.call_args.kwargs["device_id"]
+    assert compose.call_args.kwargs["platform"] == check.call_args.kwargs["platform"] == platform
 
 
 @pytest.mark.parametrize("name,value", [
@@ -65,6 +68,7 @@ def test_creates_separate_scan_only_application(isolated):
     ("INTELSOC_ACCEPTANCE_DEVICE_ID", "d4b0f148-9e0a-4e19-8397-07bd7dc298f4"),
     ("INTELSOC_ACCEPTANCE_DEVICE_ID", "bd4e32bb-274a-48c4-9379-ae430391cfc7"),
     ("INTELSOC_ACCEPTANCE_SIGNING_PIN", "0" * 64),
+    ("INTELSOC_ACCEPTANCE_PLATFORM", "unsupported"),
 ])
 def test_rejects_nonisolated_configuration_before_connecting(isolated, monkeypatch, name, value):
     factory, _, check, compose = isolated

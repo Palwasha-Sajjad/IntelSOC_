@@ -20,7 +20,9 @@ from app.endpoint_agent.transport import AgentReply, HEARTBEAT, HttpsTransport
 from app.main import app
 from app.response.action_protocol import TrustedActionKeys, _canonical_json, _encode_base64url, _wire_time, verify_action_envelope
 from app.response.execution_persistence import AttemptState, OutcomeCode
-from app.response.lab_scan_evidence import _observation, configure_disposable_linux_scan, configure_live_scan_pilot
+from app.response.lab_scan_evidence import (
+    _observation, configure_disposable_linux_scan, configure_disposable_scan, configure_live_scan_pilot,
+)
 from app.response.lab_scan_receipt import LINUX_PILOT_DEVICE, LIVE_RECEIPT_DOMAIN, PILOT_FIXTURE_DIGEST
 from test_endpoint_agent import run
 from test_endpoint_journal import Credentials
@@ -51,7 +53,7 @@ def disposable(communication, monkeypatch):
 
 
 def _install(config, r, monkeypatch):
-    configure_disposable_linux_scan(app, **config)
+    configure_disposable_scan(app, **config)
     dispatch = app.dependency_overrides[routes.get_poll_service]()
     service = app.dependency_overrides[routes.get_execution_service]()
     authentication = app.dependency_overrides[routes.get_agent_service]()
@@ -62,6 +64,48 @@ def _install(config, r, monkeypatch):
     monkeypatch.setattr(authentication, "_transaction", r.agent.service._transaction)
     monkeypatch.setitem(app.dependency_overrides, routes.get_agent_service, lambda: authentication)
     return service
+
+
+def test_disposable_windows_requires_timed_ack_and_independent_receipt(disposable, monkeypatch):
+    from app.response.defender_timing import TIMED_ACK_HEADER, parse_signed_acknowledgement
+    from app.response.lab_defender_receipt import WINDOWS_PILOT_FIXTURE_DIGEST, issue_defender_receipt
+    from test_response_lab_defender_evidence import FIXTURE, SID, defender_event
+
+    r, client, headers, observer, config = disposable
+    r.repo.device.return_value = replace(r.repo.device.return_value, platform="windows")
+    service = _install(config | {"platform": "windows"}, r, monkeypatch)
+    assert service.requires_defender_timing
+    delivery = client.post(POLL, json={}, headers=headers)
+    assert delivery.status_code == 200
+    attempt = delivery.json()["payload"]["attempt_id"]
+    action = config["action_id"]
+    body = {"attempt_id": attempt}
+    ack = action_path(action, "ack")
+    assert client.post(ack, json=body, headers=headers).status_code == 403
+    nonce = "b" * 32
+    response = client.post(ack, json=body | {"observer_timing_nonce": nonce}, headers=headers)
+    proof, signature = parse_signed_acknowledgement(response.headers[TIMED_ACK_HEADER], r.trusted_keys)
+    assert (proof.device_id, proof.credential_id, proof.nonce, proof.authorization_digest) == (
+        config["device_id"], config["credential_id"], nonce, sha256(delivery.content).hexdigest(),
+    )
+    result = body | {"outcome": "postcondition_verified", "observer_receipt": "unverified"}
+    response = client.post(action_path(action, "result"), json=result, headers=headers)
+    assert response.json() == body | {"state": "EXECUTING", "outcome_verified": False}
+    launched, observed = NOW + timedelta(seconds=1), NOW + timedelta(seconds=4)
+    scan_id = uuid4()
+    digest = WINDOWS_PILOT_FIXTURE_DIGEST
+    receipt = issue_defender_receipt(delivery.content, action_trust=r.trusted_keys, observer_key=observer,
+        action_id=action, device_id=config["device_id"], credential_id=config["credential_id"],
+        fixture=FIXTURE, fixture_digest=digest, fixture_digest_before=digest, fixture_digest_after=digest,
+        scanner_sid=SID, launched_at=launched, observed_at=observed, launch_record_id=10, returncode=0,
+        event_xml=(defender_event(1000, 11, launched, scan_id, target=FIXTURE),
+                   defender_event(1001, 12, observed, scan_id)),
+        acknowledgement=proof, acknowledgement_signature=signature,
+        server_started_earliest=launched, server_observed_latest=observed)
+    r.repo.now.return_value = observed
+    response = client.post(action_path(action, "result"), headers=headers,
+                           json=result | {"observer_receipt": receipt.decode("ascii")})
+    assert response.json() == body | {"state": "SUCCEEDED", "outcome_verified": True}
 
 
 @pytest.mark.parametrize("failure", ["wrong_pin", "untrusted_signer", "same_observer", "legacy_device", "legacy_composer",
