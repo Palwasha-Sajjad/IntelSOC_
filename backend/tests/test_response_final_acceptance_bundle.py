@@ -24,10 +24,18 @@ def test_acceptance_archive_integrity_and_disabled_entrypoint(tmp_path, platform
         for name in names:
             if name.endswith(".py"):
                 compile(archive.read(name), name, "exec")
+        scan_assets = {"launch-managed-linux.py", "intelsoc-linux-scan-pilot.service",
+                       "intelsoc-linux-scan-observer.service"}
         if platform == "linux":
             assert b"--managed-heartbeat" in archive.read("intelsoc-response-agent.service")
+            assert scan_assets <= names
+            for asset in scan_assets:
+                assert archive.read(asset) == (ASSETS / asset).read_bytes()
+            assert b"User=intelsoc-response\n" in archive.read("intelsoc-linux-scan-pilot.service")
+            assert b"User=intelsoc-scan-observer\n" in archive.read("intelsoc-linux-scan-observer.service")
         else:
             assert "launch-windows.py" in names
+            assert not scan_assets & names
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify(path, "0" * 64)
 
