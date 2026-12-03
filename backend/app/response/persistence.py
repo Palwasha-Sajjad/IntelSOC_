@@ -142,6 +142,15 @@ class ResponseRepository:
     def action_exists(self, action_id: UUID) -> bool:
         return self._one("SELECT 1 FROM public.response_actions WHERE action_id = %s", (action_id,)) is not None
 
+    def scan_findings(self, action_id: UUID) -> dict | None:
+        row = self._one("""
+            SELECT metadata->'scan_findings' AS findings FROM public.response_audit_logs
+            WHERE action_id=%s AND event_type IN ('ssh_execution_postcondition_verified', 'ssh_execution_execution_failed')
+              AND metadata ? 'scan_findings'
+            ORDER BY created_at DESC, audit_id DESC LIMIT 1
+            """, (action_id,))
+        return row["findings"] if row else None
+
     def active_operator_session(self, user_id: UUID, session_id: UUID, idle_seconds: int) -> bool:
         return self._one(
             """
@@ -450,7 +459,8 @@ class ResponseRepository:
         self, action: ResponseAction, actor: Actor, actor_id: UUID | None, event: str,
         previous: ExecutionState | None, now: datetime, *, reason: str | None = None,
         policy_revision: int | None = None, attempt_id: UUID | None = None, audit_id: UUID | None = None,
-        primary_completion: str | None = None,
+        primary_completion: str | None = None, scan_findings: dict | None = None,
+        scan_quiescence_method: str | None = None,
     ) -> None:
         metadata = {}
         if attempt_id is not None:
@@ -461,6 +471,10 @@ class ResponseRepository:
             metadata["policy_revision"] = policy_revision
         if primary_completion is not None:
             metadata["primary_completion"] = primary_completion
+        if scan_findings is not None:
+            metadata["scan_findings"] = scan_findings
+        if scan_quiescence_method is not None:
+            metadata["scan_quiescence_method"] = scan_quiescence_method
         self.cursor.execute(
             """
             INSERT INTO public.response_audit_logs

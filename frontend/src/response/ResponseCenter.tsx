@@ -42,6 +42,7 @@ function ActionDetail({user, session, id, close, inspect}: {
     queryFn: ({signal}) => responseApi.device(action!.device_id, signal),
     enabled: !!action && user.role === 'administrator',
   });
+  const findings = action?.scan_findings;
   const mutation = useMutation({
     mutationKey: [...scope, 'decision'],
     mutationFn: ({decision, reason}: {decision: Decision; reason: string}) => responseApi.decide(id, decision, reason),
@@ -102,6 +103,32 @@ function ActionDetail({user, session, id, close, inspect}: {
         }}/>
         {action.execution_state === 'APPROVED' && <p className="muted">Authorization recorded. Waiting for queueing.</p>}
         {advisory && <p className="muted">Delegated review is subject to server verification of policy, endpoint criticality and evidence.</p>}
+        {action.action_type === 'scan_endpoint' && <section aria-label="Scan findings">
+          <h4>Scan findings</h4>
+            {findings ? <>
+              <Fields row={{
+                endpoint: findings.endpoint,
+                antivirus: findings.antivirus,
+                scan_type: label(findings.scan_type),
+                scan_target: findings.target,
+                scan_started_at: dateText(findings.started_at),
+                scan_finished_at: dateText(findings.finished_at),
+                duration: findings.duration_ms + ' ms',
+                scan_completion: label(findings.completion_status),
+                threat_count: findings.threat_count ?? 'Unavailable',
+                remediation: 'Disabled for this scan',
+                evidence_source: findings.evidence_source === 'defender_operational'
+                  ? 'Defender Operational log' : 'Windows Security process audit',
+                scan_id: findings.scan_id,
+                event_records: findings.start_record_id + ' / ' + findings.terminal_record_id,
+              }}/>
+              {findings.threats && findings.threats.length > 0 && <Records
+                rows={findings.threats.map((threat, index) => ({
+                  ...threat, affected_paths: threat.affected_paths.join(', '), row_id: String(index),
+                }))}
+                columns={['name', 'severity', 'affected_paths']} id="row_id"/>}
+            </> : <p className="muted">Verified scan findings are unavailable.</p>}
+        </section>}
         {user.role === 'administrator' && <ExecutionHistory session={session} actionId={id} inspectOriginal={inspect}/>}
       </>}
     </Feedback>

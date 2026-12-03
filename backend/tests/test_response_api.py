@@ -635,6 +635,9 @@ def test_safe_error_and_router_inventory(api):
         ("PUT", "/ssh/devices/{device_id}"),
         ("POST", "/ssh/actions/{action_id}/assign"),
         ("POST", "/ssh/actions/{action_id}/jobs/{job_id}/quiescence-review"),
+        ("POST", "/ssh/actions/{action_id}/jobs/{job_id}/reverse-ip"),
+        ("POST", "/ssh/actions/{action_id}/jobs/{job_id}/reverse-domain"),
+        ("POST", "/ssh/actions/{action_id}/jobs/{job_id}/reverse-account"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reversal"),
         ("GET", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
         ("POST", "/actions/{action_id}/attempts/{attempt_id}/reviews"),
@@ -643,6 +646,28 @@ def test_safe_error_and_router_inventory(api):
         ("POST", "/actions/{action_id}/approve"), ("POST", "/actions/{action_id}/reject"),
         ("POST", "/actions/{action_id}/cancel"), ("GET", "/policies"), ("PATCH", "/policies"), ("GET", "/audit"),
     }
+
+
+def test_scan_findings_are_operator_scoped_and_preserve_unknown_threat_count(api):
+    created = api.create()
+    assert created.status_code == 200
+    action_id = created.json()["action_id"]
+    path = f"/actions/{action_id}"
+    api.repo.scan_findings.return_value = None
+    assert api.send("GET", path, token=None).status_code == 401
+    api.repo.scan_findings.assert_not_called()
+    assert api.send("GET", path).json()["scan_findings"] is None
+    api.repo.scan_findings.return_value = {
+        "endpoint": "LAPTOP-B", "target": r"C:\ProgramData\IntelSOC-SSH-Scan\fixture.txt", "fixture_sha256": "a" * 64,
+        "started_at": NOW.isoformat(), "finished_at": (NOW + timedelta(seconds=1)).isoformat(),
+        "duration_ms": 1000, "completion_status": "completed", "evidence_source": "windows_security",
+        "start_record_id": 100, "terminal_record_id": 101,
+    }
+    result = api.send("GET", path)
+    assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+    findings = result.json()["scan_findings"]
+    assert findings["completion_status"] == "completed"
+    assert findings["threat_count"] is None and findings["threats"] is None
 
 
 def test_ssh_configuration_api_reuses_session_origin_quota_and_admin_permissions(api, monkeypatch):

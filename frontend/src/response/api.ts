@@ -32,6 +32,23 @@ export type PolicySettings = {
 };
 export type Policy = {revision: number; recovery_required: boolean; settings: PolicySettings | null};
 export type AuditScope = 'actions' | 'policies';
+export type ScanFindings = {
+  endpoint: string;
+  antivirus: string;
+  scan_type: 'custom';
+  target: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  completion_status: 'completed' | 'stopped';
+  scan_id: string | null;
+  start_record_id: number;
+  terminal_record_id: number;
+  threat_count: number | null;
+  threats: {name: string; severity: string | null; affected_paths: string[]}[] | null;
+  remediation_status: 'disabled';
+  evidence_source: 'defender_operational' | 'windows_security';
+};
 export type AuditEvent = {
   audit_id: string;
   event_type: string;
@@ -95,7 +112,8 @@ function queryString(values: Record<string, string | number | undefined>) {
 export const responseApi = {
   actions: (params: Page & ActionFilters, signal?: AbortSignal) =>
     api<ResponseAction[]>(base + '/actions' + queryString(params), {signal}),
-  action: (id: string, signal?: AbortSignal) => api<ResponseAction>(actionPath(id), {signal}),
+  action: (id: string, signal?: AbortSignal) =>
+    api<ResponseAction & {scan_findings?: ScanFindings | null}>(actionPath(id), {signal}),
   attempts: (id: string, page: Page, signal?: AbortSignal) => api<ExecutionAttempt[]>(
     attemptsPath(id) + queryString({...page, include_adjudication: 'true', include_reversal: 'true'}), {signal}),
   evidenceReviews: (id: string, attemptId: string, page: Page, signal?: AbortSignal) => api<EvidenceReview[]>(

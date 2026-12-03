@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +15,10 @@ from app.response.domain import ActionType, ExecutionState
 from app.response.service import ResponseConflict, ResponseForbidden
 from app.response.ssh_execution import SSHExecutionService
 from app.response.ssh_transport import ProbeResult, ProbeStatus
+from app.response.ssh_windows_mitigation import (
+    WindowsAccountAcceptance, WindowsDomainAcceptance, WindowsFirewallInventory, WindowsHostsInventory,
+    WindowsIPAcceptance,
+)
 from app.response.ssh_windows_process import ProcessPhase, WindowsProcessFixture
 from app.workers.response_ssh_worker import SSHActionHandler, SSHResponseWorker, SSHVerifiedResult
 
@@ -21,6 +26,7 @@ from response_postgres_integration import agent_world, execution_world, verified
 from test_response_authorization import authenticated_principal
 from test_response_ssh_transport import _key
 from test_response_ssh_worker import fixture_config, fixture_identity
+from test_response_ssh_windows_mitigation import firewall_rows
 
 
 @pytest.fixture
@@ -290,3 +296,77 @@ def test_quiescence_review_leaves_unknown_and_releases_only_device_barrier(windo
             WHERE action_id=%s AND event_type='ssh_execution_quiescence_reviewed'""", (previous.action_id,)).fetchone() == (1,)
     with pytest.raises(ResponseConflict):
         p.worker.reconcile_process(p.reviewer, previous.action_id, job.job_id, "Review isolated evidence")
+
+
+@pytest.mark.parametrize("kind", ["firewall", "hosts", "account"])
+def test_windows_mitigation_lifecycle_binds_reversal_to_verified_original(windows_process, kind):
+    p = windows_process
+    if kind == "firewall":
+        scope = WindowsIPAcceptance(p.s.device.device_id, "10.91.0.9")
+        profile = {"ip_scope": scope}
+        primary, target = ActionType.BLOCK_IP, {"ip": scope.address}
+        reverse_method = "prepare_ip_reversal"
+    elif kind == "hosts":
+        scope = WindowsDomainAcceptance(p.s.device.device_id, "blocked.test")
+        profile = {"domain_scope": scope}
+        primary, target = ActionType.SINKHOLE_DOMAIN, {"domain": scope.domain, "profile": "hosts"}
+        reverse_method = "prepare_domain_reversal"
+    else:
+        account_sid = p.s.config.expected_sid.rsplit("-", 1)[0] + "-1953"
+        scope = WindowsAccountAcceptance(p.s.device.device_id, account_sid, "intelsoc-t-lock")
+        profile = {"account_scope": scope}
+        primary, target = ActionType.LOCK_USER, {"account_id": scope.sid, "restriction": "disabled"}
+        reverse_method = "prepare_account_reversal"
+    worker = SSHResponseWorker(p.s.ssh, p.s.tmp_path, transport=p.s.transport, **profile)
+    reverse = getattr(worker, reverse_method)
+    policy = p.s.response.get_policy(p.reviewer)
+    endpoints = policy.settings.protected_management_endpoints.model_copy(
+        update={"networks": ("192.168.1.0/24",), "domains": ("management.test",)},
+    )
+    settings = policy.settings.model_copy(update={"protected_management_endpoints": endpoints})
+    p.s.response.update_policy(p.reviewer, settings, expected_revision=policy.revision, reason="Isolated IP verification")
+    request = replace(p.s.request, idempotency_key=uuid4().hex, action_type=primary, parameters=target,
+                      duration_seconds=300)
+    action = p.s.response.queue(p.s.response.create_manual(request, p.reviewer, directly_authorized=True).action_id)
+    job = worker.enqueue(p.reviewer, action.action_id)
+    with pytest.raises(ResponseForbidden):
+        reverse(p.reviewer, action.action_id, job.job_id, "Test reversal")
+
+    counts = {"execute": 0}
+
+    def observe(_, request, **kwargs):
+        present = counts["execute"] == 1
+        if kind == "hosts":
+            return WindowsHostsInventory("owned" if present else "absent", "a" * 64)
+        rows = firewall_rows(request.plan.rules()) if present else []
+        raw = json.dumps(rows).encode("ascii")
+        return WindowsFirewallInventory(raw, raw)
+
+    def operate(_, request, **kwargs):
+        if request.phase is ProcessPhase.PREPARE:
+            return {"boot": 1, "counter": 2, "frequency": 10_000_000, "utc": 3}
+        assert request.owner_job_id == job.job_id
+        if request.phase is ProcessPhase.EXECUTE:
+            if kind == "hosts":
+                assert request.expected_unrelated == "a" * 64
+            counts["execute"] += 1
+            return {"status": "invoked"}
+        if kind == "hosts":
+            return dict(state="owned" if counts["execute"] == 1 else "absent",
+                        unrelated_sha256="a" * 64, baseline="a" * 64)
+        if kind == "account":
+            return {"status": "owned" if counts["execute"] == 1 else "open", "sid": scope.sid}
+        return {"status": "owned" if counts["execute"] == 1 else "absent"}
+
+    p.s.transport.windows_mitigation_inventory.side_effect = observe
+    p.s.transport.windows_ip_operation.side_effect = operate
+    assert worker.process_once(action_id=action.action_id).outcome_code == "postcondition_verified"
+    with pytest.raises(ResponseForbidden):
+        reverse(p.reviewer, action.action_id, uuid4(), "Test reversal")
+    reversal = reverse(p.reviewer, action.action_id, job.job_id, "Test reversal")
+    with pytest.raises(ResponseConflict):
+        reverse(p.reviewer, action.action_id, job.job_id, "Duplicate reversal")
+    assert worker.process_once(action_id=reversal.action_id).outcome_code == "postcondition_verified"
+    assert p.s.response.get_action(reversal.action_id, p.reviewer).original_action_id == action.action_id
+    if kind == "account":
+        p.s.transport.windows_mitigation_inventory.assert_not_called()

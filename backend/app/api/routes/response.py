@@ -13,12 +13,13 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, UUID4, ValidationError
 
 from app.api.response_schemas import (
-    ActionQuery, ActionView, AttemptHistoryQuery, AttemptView, AuditEvent, AuditPage, AuditQuery, CreateActionRequest, Page,
+    ActionDetailView, ActionQuery, ActionView, AttemptHistoryQuery, AttemptView, AuditEvent, AuditPage, AuditQuery,
+    CreateActionRequest, Page,
     ErrorResponse, EvidenceReviewRequest, EvidenceReviewView, PolicyReplacement, PolicyView, ReasonRequest,
     ReversalDeliveryView,
 )
 from app.response.authorization import OperatorPrincipal, require_response_operator
-from app.response.domain import Actor
+from app.response.domain import ActionType, Actor
 from app.response.service import (
     ActionRequest, IdempotencyConflict, ResponseAttemptNotFound, ResponseConflict, ResponseForbidden, ResponseNotFound,
     ResponseService, ResponseStorageError,
@@ -197,15 +198,42 @@ def review_disposable_ssh_job(
     return _invoke(_disposable_ssh_worker(service).reconcile_process, operator, action_id, job_id, body.reason)
 
 
+@router.post("/ssh/actions/{action_id}/jobs/{job_id}/reverse-ip", response_model=SSHJobView, status_code=201)
+def prepare_ssh_ip_reversal(
+    action_id: UUID, job_id: UUID, body: ReasonRequest, operator: MutationOperator,
+    service: Annotated[SSHExecutionService, Depends(get_ssh_execution_service)],
+):
+    return _invoke(_disposable_ssh_worker(service).prepare_ip_reversal, operator, action_id, job_id, body.reason)
+
+
+@router.post("/ssh/actions/{action_id}/jobs/{job_id}/reverse-domain", response_model=SSHJobView, status_code=201)
+def prepare_ssh_domain_reversal(
+    action_id: UUID, job_id: UUID, body: ReasonRequest, operator: MutationOperator,
+    service: Annotated[SSHExecutionService, Depends(get_ssh_execution_service)],
+):
+    return _invoke(_disposable_ssh_worker(service).prepare_domain_reversal, operator, action_id, job_id, body.reason)
+
+
+@router.post("/ssh/actions/{action_id}/jobs/{job_id}/reverse-account", response_model=SSHJobView, status_code=201)
+def prepare_ssh_account_reversal(
+    action_id: UUID, job_id: UUID, body: ReasonRequest, operator: MutationOperator,
+    service: Annotated[SSHExecutionService, Depends(get_ssh_execution_service)],
+):
+    return _invoke(_disposable_ssh_worker(service).prepare_account_reversal, operator, action_id, job_id, body.reason)
+
+
 @router.get("/actions", response_model=list[ActionView])
 def list_actions(query: Annotated[ActionQuery, Query()], operator: Operator, service: Service):
     actions = _invoke(service.list_actions, operator, **query.model_dump())
     return [ActionView.from_action(action) for action in actions]
 
 
-@router.get("/actions/{action_id}", response_model=ActionView)
+@router.get("/actions/{action_id}", response_model=ActionDetailView)
 def get_action(action_id: UUID, operator: Operator, service: Service):
-    return ActionView.from_action(_invoke(service.get_action, action_id, operator))
+    action, findings = _invoke(service.get_action_detail, action_id, operator)
+    detail = ActionDetailView(**ActionView.from_action(action).model_dump(), scan_findings=findings)
+    exclude = None if action.action_type is ActionType.SCAN_ENDPOINT else {"scan_findings"}
+    return JSONResponse(detail.model_dump(mode="json", exclude=exclude), headers=NO_STORE)
 
 
 @router.get("/actions/{action_id}/attempts", response_model=list[AttemptView], response_model_exclude_unset=True)

@@ -482,11 +482,20 @@ class ResponseService:
 
     def get_action(self, action_id: UUID | str, principal: OperatorPrincipal) -> ResponseAction:
         with self._transaction() as (_, repo):
-            self._operator(repo, principal)
-            action = repo.get(normalize_device_id(action_id))
-            if action is None:
-                raise ResponseNotFound("response action not found")
-            return action
+            return self._operator_action(repo, action_id, principal)
+
+    def get_action_detail(self, action_id: UUID, principal: OperatorPrincipal) -> tuple[ResponseAction, dict | None]:
+        with self._transaction() as (_, repo):
+            action = self._operator_action(repo, action_id, principal)
+            findings = repo.scan_findings(action_id) if action.action_type is ActionType.SCAN_ENDPOINT else None
+            return action, findings
+
+    def _operator_action(self, repo, action_id, principal):
+        self._operator(repo, principal)
+        action = repo.get(normalize_device_id(action_id))
+        if action is None:
+            raise ResponseNotFound("response action not found")
+        return action
 
     def list_actions(
         self, principal: OperatorPrincipal, *, limit: int = 50, offset: int = 0,

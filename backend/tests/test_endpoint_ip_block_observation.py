@@ -65,6 +65,28 @@ def test_windows_requires_two_exact_active_local_rules(expected):
         windows_ip_block_observed(b'{"name":"a","name":"b"}', expected)
 
 
+def test_windows_unrestricted_package_matches_native_inventory_in_both_stores(expected):
+    rules = _windows_rules(expected)
+    for row, rule in zip(rules, expected, strict=True):
+        row["package"] = ""
+        row["remote_address"] = [str(ip_network(rule.remote_address).network_address)]
+
+    assert windows_ip_block_observed(_wire(rules), expected)
+    assert len(windows_unblock_plan(expected, _wire(rules), _wire(rules))) == 2
+
+    for value in ("S-1-15-2-12345", None, " ", []):
+        restricted = _wire([rules[0], rules[1] | {"package": value}])
+        assert not windows_ip_block_observed(restricted, expected)
+        with pytest.raises(IPBlockRejected):
+            windows_unblock_plan(expected, _wire(rules), restricted)
+        with pytest.raises(IPBlockRejected):
+            windows_unblock_plan(expected, restricted, _wire(rules))
+    assert not windows_ip_block_observed(_wire([rules[0], rules[1] | {"program": ""}]), expected)
+    with pytest.raises(IPBlockRejected):
+        windows_ip_block_observed(_wire([rules[0], {key: value for key, value in rules[1].items()
+                                                   if key != "package"}]), expected)
+
+
 def test_linux_requires_exact_drop_on_active_input_and_output_hooks(expected):
     scope = {"family": "inet", "table": "intelsoc_response"}
     table = {"table": {"family": "inet", "name": "intelsoc_response"}}

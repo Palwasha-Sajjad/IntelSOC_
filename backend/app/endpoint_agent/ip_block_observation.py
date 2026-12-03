@@ -43,10 +43,11 @@ def windows_ip_block_observed(raw: bytes, expected: tuple[IPBlockRule, IPBlockRu
             name = names.get(row["name"].casefold())
             if name is None:
                 continue
+            # NetSecurity serializes an unrestricted package selector as an empty string on Windows.
             if (row["name"] != name or row["source"] != "Local" or row["profile"] != "Any" or row["primary_status"] != "OK"
                     or row["local_address"] != ["Any"] or type(row["remote_address"]) is not list
                     or len(row["remote_address"]) != 1 or row["protocol"] not in ("Any", 256)
-                    or row["program"] != "Any" or row["package"] != "Any" or row["service"] != "Any"
+                    or row["program"] != "Any" or row["package"] not in ("Any", "") or row["service"] != "Any"
                     or row["interface_alias"] != ["Any"] or row["interface_type"] != "Any"
                     or row["local_port"] != ["Any"] or row["remote_port"] != ["Any"]
                     or row["authentication"] != "NotRequired" or row["encryption"] != "NotRequired"
@@ -126,3 +127,36 @@ def linux_ip_block_observed(raw: bytes, expected: tuple[IPBlockRule, IPBlockRule
         return not observed if absent else verify_ip_block_rules(expected, tuple(observed))
     except (AttributeError, KeyError, OverflowError, RecursionError, TypeError, ValueError):
         raise IPBlockRejected("Linux firewall observation is unavailable or malformed") from None
+
+
+_WINDOWS_INVENTORY = r"""
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+function Read-OwnedRules([string] $store) {
+    $rules = @(NetSecurity\Get-NetFirewallRule -PolicyStore $store -TracePolicyStore |
+        Where-Object { $names -contains $_.Name } | Select-Object -First 9)
+    if ($rules.Count -gt 8) { throw 'ambiguous scoped rule inventory' }
+    foreach ($rule in $rules) {
+        $address = $rule | NetSecurity\Get-NetFirewallAddressFilter
+        $port = $rule | NetSecurity\Get-NetFirewallPortFilter
+        $application = $rule | NetSecurity\Get-NetFirewallApplicationFilter
+        $service = $rule | NetSecurity\Get-NetFirewallServiceFilter
+        $interface = $rule | NetSecurity\Get-NetFirewallInterfaceFilter
+        $interfaceType = $rule | NetSecurity\Get-NetFirewallInterfaceTypeFilter
+        $security = $rule | NetSecurity\Get-NetFirewallSecurityFilter
+        @{
+            name = [string]$rule.Name; source = [string]$rule.PolicyStoreSourceType
+            profile = [string]$rule.Profile; primary_status = [string]$rule.PrimaryStatus
+            direction = [string]$rule.Direction; enabled = [string]$rule.Enabled; action = [string]$rule.Action
+            local_address = @($address.LocalAddress); remote_address = @($address.RemoteAddress)
+            protocol = if ($port.Protocol -eq 256) { 256 } else { [string]$port.Protocol }
+            program = [string]$application.Program; package = [string]$application.Package; service = [string]$service.Service
+            interface_alias = @($interface.InterfaceAlias); interface_type = [string]$interfaceType.InterfaceType
+            local_port = @($port.LocalPort); remote_port = @($port.RemotePort)
+            authentication = [string]$security.Authentication; encryption = [string]$security.Encryption
+            local_user = [string]$security.LocalUser; remote_user = [string]$security.RemoteUser
+            remote_machine = [string]$security.RemoteMachine
+        }
+    }
+}
+ConvertTo-Json -InputObject @{active = @(Read-OwnedRules 'ActiveStore'); persistent = @(Read-OwnedRules 'PersistentStore')} -Compress -Depth 4
+"""

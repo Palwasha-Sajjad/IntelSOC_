@@ -21,7 +21,7 @@ from .ip_block import admit_ip_block, owned_ip_block_rules
 from .ip_block_effect import IPFirewallSnapshot, _authorized_ip_unblock
 from .ip_block_ledger import NativeIPLedger, NativeIPLedgerError
 from .ip_block_native import _validated_pair, linux_block_plan, windows_block_plan
-from .ip_block_observation import _TABLE, _document
+from .ip_block_observation import _TABLE, _WINDOWS_INVENTORY, _document
 from .journal import ClaimedInstruction, JournalEntry
 from .lab_defender_observer import _system_directory
 from .native_scan import _protected_path
@@ -305,38 +305,6 @@ def read_native_ip_inventory(pair, timing: Callable[[], TimeBounds | None]) -> I
     except (OSError, TypeError, ValueError):
         raise NativeIPChangeError("inventory_unavailable") from None
 
-
-_WINDOWS_INVENTORY = r"""
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-function Read-OwnedRules([string] $store) {
-    $rules = @(NetSecurity\Get-NetFirewallRule -PolicyStore $store -TracePolicyStore |
-        Where-Object { $names -contains $_.Name } | Select-Object -First 9)
-    if ($rules.Count -gt 8) { throw 'ambiguous scoped rule inventory' }
-    foreach ($rule in $rules) {
-        $address = $rule | NetSecurity\Get-NetFirewallAddressFilter
-        $port = $rule | NetSecurity\Get-NetFirewallPortFilter
-        $application = $rule | NetSecurity\Get-NetFirewallApplicationFilter
-        $service = $rule | NetSecurity\Get-NetFirewallServiceFilter
-        $interface = $rule | NetSecurity\Get-NetFirewallInterfaceFilter
-        $interfaceType = $rule | NetSecurity\Get-NetFirewallInterfaceTypeFilter
-        $security = $rule | NetSecurity\Get-NetFirewallSecurityFilter
-        @{
-            name = [string]$rule.Name; source = [string]$rule.PolicyStoreSourceType
-            profile = [string]$rule.Profile; primary_status = [string]$rule.PrimaryStatus
-            direction = [string]$rule.Direction; enabled = [string]$rule.Enabled; action = [string]$rule.Action
-            local_address = @($address.LocalAddress); remote_address = @($address.RemoteAddress)
-            protocol = if ($port.Protocol -eq 256) { 256 } else { [string]$port.Protocol }
-            program = [string]$application.Program; package = [string]$application.Package; service = [string]$service.Service
-            interface_alias = @($interface.InterfaceAlias); interface_type = [string]$interfaceType.InterfaceType
-            local_port = @($port.LocalPort); remote_port = @($port.RemotePort)
-            authentication = [string]$security.Authentication; encryption = [string]$security.Encryption
-            local_user = [string]$security.LocalUser; remote_user = [string]$security.RemoteUser
-            remote_machine = [string]$security.RemoteMachine
-        }
-    }
-}
-ConvertTo-Json -InputObject @{active = @(Read-OwnedRules 'ActiveStore'); persistent = @(Read-OwnedRules 'PersistentStore')} -Compress -Depth 4
-"""
 
 
 def _submit_owned_rules(platform: str, plan: bytes | tuple[str, str], timeout: float):

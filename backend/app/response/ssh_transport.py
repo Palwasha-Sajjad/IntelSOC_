@@ -10,15 +10,21 @@ from hashlib import sha256
 from hmac import compare_digest
 from ipaddress import ip_address
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
 
 
 _OUTPUT_LIMIT = 4096
+# Windows IP CIM operations can emit roughly 6 KiB of CLIXML progress even
+# with local PowerShell output suppressed. This allowance is stderr-only.
+_IP_STDERR_LIMIT = 8192
+_CLIXML_NAMESPACE = "{http://schemas.microsoft.com/powershell/2004/04}"
 _KEY_LIMIT = 4096
 _ED25519_PREFIX = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 _WINDOWS_PROBE = (
@@ -177,25 +183,26 @@ class _Capture:
     limited: bool
 
 
-def _execute(arguments: list[str], timeout: float, payload: bytes | None = None) -> _Capture:
+def _execute(arguments: list[str], timeout: float, payload: bytes | None = None, *,
+             stderr_limit: int = _OUTPUT_LIMIT) -> _Capture:
     stdin = subprocess.PIPE if payload is not None else subprocess.DEVNULL
     with subprocess.Popen(arguments, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           shell=False, close_fds=True) as child, ThreadPoolExecutor(max_workers=3) as readers:
-        def read_bounded(stream):
-            data = stream.read(_OUTPUT_LIMIT + 1)
-            if len(data) > _OUTPUT_LIMIT:
+        def read_bounded(stream, limit):
+            data = stream.read(limit + 1)
+            if len(data) > limit:
                 child.kill()
             return data
 
-        stdout = readers.submit(read_bounded, child.stdout)
-        stderr = readers.submit(read_bounded, child.stderr)
+        stdout = readers.submit(read_bounded, child.stdout, _OUTPUT_LIMIT)
+        stderr = readers.submit(read_bounded, child.stderr, stderr_limit)
         if payload is not None:
             def send():
                 try:
                     with child.stdin:
                         child.stdin.write(payload)
-                except BrokenPipeError:
-                    pass
+                except OSError as error:
+                    return error
 
             sent = readers.submit(send)
         timed_out = False
@@ -209,9 +216,27 @@ def _execute(arguments: list[str], timeout: float, payload: bytes | None = None)
             child.kill()
             raise
         out, err = stdout.result(), stderr.result()
+        limited = len(out) > _OUTPUT_LIMIT or len(err) > stderr_limit
         if payload is not None:
-            sent.result()
-        return _Capture(child.returncode, out, err, timed_out, max(len(out), len(err)) > _OUTPUT_LIMIT)
+            send_error = sent.result()
+            if send_error is not None and child.returncode == 0 and not timed_out and not limited:
+                raise send_error
+        return _Capture(child.returncode, out, err, timed_out, limited)
+
+
+def _clixml_progress_only(stderr: bytes) -> bool:
+    header, separator, body = stderr.partition(b"\n")
+    if not separator or header.rstrip(b"\r") != b"#< CLIXML" or b"<!" in body:
+        return False
+    try:
+        root = ElementTree.fromstring(body.decode("utf-8"))
+    except (ElementTree.ParseError, UnicodeError):
+        return False
+    ns = _CLIXML_NAMESPACE
+    return (root.tag == ns + "Objs" and len(root) > 0 and not (root.text or "").strip()
+            and all(record.tag == ns + "Obj" and record.get("S") == "progress"
+                    and not (record.tail or "").strip()
+                    and record.find(f"{ns}MS/{ns}PR[@N='Record']") is not None for record in root))
 
 
 def _ssh_failure(stderr: bytes) -> ProbeStatus:
@@ -243,7 +268,8 @@ def _identity(stdout: bytes) -> WindowsIdentity:
 class SSHTransport:
     """Run a fixed probe using public identity selection through the local SSH agent."""
 
-    def _capture(self, target, budget_seconds, *, operation_payload=None):
+    def _capture(self, target, budget_seconds, *, operation_payload=None, operation_command=None,
+                 allow_ip_progress=False):
         timeout = target.probe_timeout if budget_seconds is None else min(target.probe_timeout, budget_seconds)
         if timeout <= 0:
             return ProbeResult(ProbeStatus.PROBE_TIMEOUT)
@@ -265,15 +291,26 @@ class SSHTransport:
                         capture = _execute(arguments, timeout)
                     else:
                         arguments.remove("-n")
-                        arguments[-1] = _windows_process_command()
-                        capture = _execute(arguments, timeout, operation_payload)
+                        arguments[-1] = operation_command
+                        if allow_ip_progress:
+                            capture = _execute(arguments, timeout, operation_payload, stderr_limit=_IP_STDERR_LIMIT)
+                        else:
+                            capture = _execute(arguments, timeout, operation_payload)
                 except OSError:
                     return ProbeResult(ProbeStatus.CLIENT_UNAVAILABLE)
         except (OSError, ValueError):
             return ProbeResult(ProbeStatus.INVALID_CONFIGURATION)
         if capture.timed_out:
             return ProbeResult(ProbeStatus.PROBE_TIMEOUT, capture.exit_code)
+        stderr_limit = _IP_STDERR_LIMIT if allow_ip_progress else _OUTPUT_LIMIT
         if capture.limited:
+            streams = [name for name, data, limit in (("stdout", capture.stdout, _OUTPUT_LIMIT),
+                                                       ("stderr", capture.stderr, stderr_limit))
+                       if len(data) > limit]
+            logging.getLogger(__name__).warning("SSH output limit exceeded streams=%s", ",".join(streams))
+            return ProbeResult(ProbeStatus.OUTPUT_LIMIT, capture.exit_code)
+        if allow_ip_progress and len(capture.stderr) > _OUTPUT_LIMIT and not _clixml_progress_only(capture.stderr):
+            logging.getLogger(__name__).warning("SSH output limit exceeded streams=stderr reason=not_progress_only")
             return ProbeResult(ProbeStatus.OUTPUT_LIMIT, capture.exit_code)
         if capture.exit_code == 255:
             return ProbeResult(_ssh_failure(capture.stderr), capture.exit_code)
@@ -301,22 +338,96 @@ class SSHTransport:
 
         if type(operation) is not ProcessOperation:
             raise ValueError("invalid Windows process operation")
-        capture = self._capture(target, budget_seconds, operation_payload=operation.payload(target))
+        capture = self._capture(target, budget_seconds, operation_payload=operation.payload(target),
+                                operation_command=_windows_process_command())
         if isinstance(capture, ProbeResult):
             raise OSError(capture.status.value)
         return decode_reply(capture.stdout, operation.phase)
+
+    def windows_scan(self, target: WindowsSSHTarget, operation, *, budget_seconds: float):
+        from app.response.ssh_windows_scan import WindowsScanOperation, fixed_script
+
+        if type(operation) is not WindowsScanOperation:
+            raise ValueError("invalid Windows Defender scan request")
+        script = fixed_script()
+        payload = _frame_windows_script(operation.payload(target), script)
+        capture = self._capture(target, budget_seconds, operation_payload=payload,
+                                operation_command=_windows_fixed_command(script, framed=True))
+        if isinstance(capture, ProbeResult):
+            raise OSError(capture.status.value)
+        return operation.decode(capture.stdout, hostname=target.expected_hostname)
+
+    def windows_mitigation_inventory(self, target: WindowsSSHTarget, request, *, budget_seconds: float):
+        from app.response.ssh_windows_mitigation import WindowsMitigationInventoryRequest, fixed_inventory_script
+
+        if type(request) is not WindowsMitigationInventoryRequest:
+            raise ValueError("invalid Windows mitigation inventory request")
+        script = fixed_inventory_script()
+        framed = request.plan.is_ip
+        payload = request.payload(target)
+        if framed:
+            payload = _frame_windows_script(payload, script)
+        capture = self._capture(target, budget_seconds, operation_payload=payload,
+                                operation_command=_windows_fixed_command(script, framed=framed), allow_ip_progress=framed)
+        if isinstance(capture, ProbeResult):
+            raise OSError(capture.status.value)
+        return request.decode(capture.stdout)
+
+    def windows_ip_operation(self, target: WindowsSSHTarget, request, *, budget_seconds: float):
+        from app.response.ssh_windows_mitigation import (
+            DomainObservationError, MitigationExecutionError, WindowsAccountOperation, WindowsDomainOperation,
+            WindowsIPOperation, fixed_account_script,
+        )
+
+        scripts = {
+            WindowsIPOperation: lambda: request.script(),
+            WindowsDomainOperation: lambda: request.script(),
+            WindowsAccountOperation: fixed_account_script,
+        }
+        if type(request) not in scripts:
+            raise ValueError("invalid Windows mitigation operation request")
+        script = scripts[type(request)]()
+        payload = request.payload(target)
+        is_ip = type(request) is WindowsIPOperation
+        framed = is_ip or type(request) is WindowsAccountOperation
+        if framed:
+            # Windows OpenSSH may keep the remote stdin pipe open. The operation
+            # can start as soon as it has one complete, hash-checked frame.
+            payload = _frame_windows_script(payload, script)
+        capture = self._capture(target, budget_seconds, operation_payload=payload,
+                                operation_command=_windows_fixed_command(script, framed=framed),
+                                allow_ip_progress=is_ip)
+        if isinstance(capture, ProbeResult):
+            if type(request) in (WindowsIPOperation, WindowsDomainOperation) and request.phase.value == "execute":
+                raise MitigationExecutionError("ssh_" + capture.status.value)
+            if type(request) is WindowsDomainOperation and request.phase.value == "observe":
+                raise DomainObservationError("ssh_" + capture.status.value)
+            raise OSError(capture.status.value)
+        return request.decode(capture.stdout)
 
 
 def _windows_process_command() -> str:
     from app.response.ssh_windows_process import fixed_script
 
-    digest = sha256(fixed_script()).hexdigest()
+    return _windows_fixed_command(fixed_script())
+
+
+def _frame_windows_script(payload: bytes, script: bytes) -> bytes:
+    request_line, _, _ = payload.partition(b"\n")
+    return request_line + b"\n" + base64.b64encode(script) + b"\n"
+
+
+def _windows_fixed_command(script: bytes, *, framed: bool = False) -> str:
+    digest = sha256(script).hexdigest()
+    read_body = ("$frame=[Console]::In.ReadLine();"
+                 "$body=[Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($frame));"
+                 if framed else "$body=[Console]::In.ReadToEnd();")
     loader = (
         "$ErrorActionPreference='Stop';"
         "$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules');"
         "$request=[Console]::In.ReadLine();"
         "if($request -cnotmatch '^[A-Za-z0-9+/]{1,4094}={0,2}$'){throw 'request'};"
-        "$body=[Console]::In.ReadToEnd();"
+        + read_body +
         "$hash=[Security.Cryptography.SHA256]::Create();"
         "try{$actual=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-','')}"
         "finally{$hash.Dispose()};"

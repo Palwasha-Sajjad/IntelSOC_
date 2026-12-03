@@ -14,6 +14,7 @@ from app.response.domain import ActionType, Actor, AuthorizationMode, EvidenceDi
 from app.response.execution_persistence import AttemptState
 from app.response.persistence import ResponseAction
 from app.response.policy import PolicySettings
+from app.response.scan_findings import ScanFindings
 
 
 class ResponseRequest(BaseModel):
@@ -119,6 +120,10 @@ class ActionView(BaseModel):
             return cls(**fields, parameters={})
         parameters = PARAMETER_MODELS[action.action_type].model_validate(action.parameters)
         return cls(**fields, parameters=parameters.model_dump())
+
+
+class ActionDetailView(ActionView):
+    scan_findings: ScanFindings | None = None
 
 
 class HistoricalOutcomeView(BaseModel):
