@@ -7,6 +7,25 @@ outside all management and recovery networks. Configure those protected
 networks in the isolated response policy. Enable the IP profile only in the
 isolated backend and worker PowerShell sessions.
 
+## Controlled Tailscale demonstration
+
+Use the pinned SSH profile and the isolated PostgreSQL listener at
+`127.0.0.1:25433` for `intelsoc_response_acceptance`. Keep automatic response
+disabled. Use a manual request and obtain a recorded administrator approval.
+Verify the exact address independently from the disposable peer's console
+before setting `INTELSOC_SSH_TEST_BLOCK_IP`. Confirm it belongs to the approved
+peer and is separate from the current Tailscale underlay and relay path, SSH,
+DNS, telemetry, and recovery connectivity. Keep the endpoint's independent
+local console available. If the peer or path cannot be established, pause.
+
+Retain the exact protected overlay, management, DNS, and recovery addresses
+and management and telemetry domains in the isolated policy. Administrator
+approval cannot override target protection. Keep the native expiry mechanism
+ready. Before any planned network change, reverse active blocks and verify
+that their owned rules are absent from ActiveStore and PersistentStore.
+These controls reduce risk. An unexpected Tailscale underlay or relay change
+while a full block is active can still interrupt management.
+
 ## Prepare expiry on AYESHA-PC-290
 
 On Pareezyy, get the public source digest and transfer the script.

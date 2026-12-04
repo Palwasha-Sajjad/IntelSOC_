@@ -111,13 +111,16 @@ def test_ssh_inventory_has_fixed_script_and_emits_no_hosts_contents(plans, tmp_p
     request = WindowsMitigationInventoryRequest(plan, config.expected_sid)
 
     def invoke(args, timeout, payload):
-        encoded, script = payload.split(b"\n", 1)
+        encoded, frame, tail = payload.split(b"\n")
+        assert tail == b""
+        script = base64.b64decode(frame, validate=True)
         data = json.loads(base64.b64decode(encoded))
         assert data == {"machine": config.expected_hostname,
                         "account": f"{config.expected_hostname}\\{config.username}",
                         "sid": config.expected_sid, "domain": "blocked.test", "owner": plan.owner.hex}
         loader = base64.b64decode(args[-1].rsplit(" ", 1)[1]).decode("utf-16-le")
         assert "StrictHostKeyChecking=yes" in args and sha256(script).hexdigest() in loader
+        assert "In.ReadToEnd" not in loader
         assert b"Unregister" not in script and b"New-NetFirewallRule" not in script
         assert timeout == 4
         return _Capture(0, json.dumps({"state": "absent", "unrelated_sha256": "b" * 64}).encode(), b"", False, False)
@@ -126,6 +129,39 @@ def test_ssh_inventory_has_fixed_script_and_emits_no_hosts_contents(plans, tmp_p
     assert SSHTransport().windows_mitigation_inventory(target, request, budget_seconds=4).state == "absent"
     with pytest.raises(ValueError):
         request.decode(b'{"state":"absent"}')
+
+
+@pytest.mark.parametrize("phase", list(ProcessPhase))
+@pytest.mark.parametrize("reverse", [False, True])
+def test_domain_phases_send_hash_checked_frames(plans, tmp_path, monkeypatch, phase, reverse):
+    plan = plans("sinkhole_domain", {"domain": "blocked.test", "profile": "hosts"}, reverse=reverse)
+    config = fixture_config()
+    key = tmp_path / "client.pub"
+    key.write_bytes(_key(b"b")[0])
+    target = config.target(key)
+    job = uuid4()
+    timing = {"timing": ProcessTiming(1, 2, 10_000_000, 3), "cutoff": 5, "expected_unrelated": "b" * 64}
+    operation = WindowsDomainOperation(plan, job, uuid4() if reverse else job, config.expected_sid,
+                                       phase, **(timing if phase is ProcessPhase.EXECUTE else {}))
+    reply = {
+        ProcessPhase.PREPARE: {"boot": 1, "counter": 2, "frequency": 10_000_000, "utc": 3},
+        ProcessPhase.EXECUTE: {"status": "invoked"},
+        ProcessPhase.OBSERVE: {"state": "absent" if reverse else "owned",
+                               "unrelated_sha256": "b" * 64, "baseline": "b" * 64},
+    }[phase]
+
+    def capture(arguments, timeout, payload):
+        request, frame, tail = payload.split(b"\n")
+        expected_request, script = operation.payload(target).split(b"\n", 1)
+        assert request == expected_request and tail == b""
+        assert base64.b64decode(frame, validate=True) == script
+        loader = base64.b64decode(arguments[-1].split()[-1]).decode("utf-16-le")
+        assert "In.ReadToEnd" not in loader and sha256(script).hexdigest() in loader
+        assert "StrictHostKeyChecking=yes" in arguments and timeout == 4
+        return _Capture(0, json.dumps(reply).encode(), b"", False, False)
+
+    monkeypatch.setattr("app.response.ssh_transport._execute", capture)
+    assert SSHTransport().windows_ip_operation(target, operation, budget_seconds=4) == reply
 
 
 def test_domain_write_binds_readback_digest_and_classifies_pre_write_conflict(plans, tmp_path):
@@ -164,7 +200,8 @@ def test_domain_observer_uses_remaining_budget_and_reports_sanitized_failure(pla
     monkeypatch.setattr("app.workers.response_ssh_worker.monotonic", lambda: 100.0)
     def invoke(_, target, budget, **kwargs):
         assert min(target.probe_timeout, budget) == 22
-        assert b"observation_error" in kwargs["operation_payload"]
+        frame = kwargs["operation_payload"].split(b"\n")[1]
+        assert b"observation_error" in base64.b64decode(frame, validate=True)
         return _Capture(0, b'{"observation_error":"expiry_task_mismatch"}', b"private diagnostics", False, False)
 
     monkeypatch.setattr(SSHTransport, "_capture", invoke)
@@ -471,3 +508,123 @@ Invoke-SSHIPAddress
     else:
         with pytest.raises(m.IPObservationError, match=f"^{expected}$"):
             request.decode(result.stdout)
+
+
+
+@pytest.mark.parametrize("entry,reader,suffix", [
+    ("Invoke-SSHIPAddress", "Read-IPRecord", ".claim"),
+    ("Invoke-SSHDomain", "Get-DomainRecord", ".json"),
+    ("Invoke-SSHAccount", "Read-AccountRecord", ".json"),
+])
+@pytest.mark.parametrize("case", ["missing", "present", "expired", "wrong_phase"])
+def test_reversal_recovery_native_guard(tmp_path, entry, reader, suffix, case):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    from app.response.ssh_transport import _windows_fixed_command
+    from app.response.ssh_windows_mitigation import _reversal_recovery_observer
+
+    if os.name != "nt":
+        pytest.skip("Windows PowerShell is required")
+    exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not exe.is_file():
+        pytest.skip("Windows PowerShell is unavailable")
+    original, denied = uuid4(), uuid4()
+    if case == "present":
+        (tmp_path / (denied.hex + suffix)).touch()
+    directory = str(tmp_path).replace("'", "''")
+    expires = "0" if case == "expired" else "[DateTime]::MaxValue.Ticks"
+    phase = "execute" if case == "wrong_phase" else "observe"
+    script = f"""
+$directory='{directory}'
+function {reader}($id) {{ @{{expires=[long]({expires})}} }}
+function {entry} {{
+    $q = @{{phase='{phase}'; reverse=$false; job='{original.hex}'; token='{original.hex}'; denied_reversal='{denied.hex}'}}
+    [void]({reader} $q.job)
+    [Console]::Out.WriteLine('owned')
+}}
+{entry}
+""".encode()
+    body = _reversal_recovery_observer(script, entry.encode(), reader.encode(), suffix.encode())
+    loader = _windows_fixed_command(body, framed=True).split()[-1]
+    result = subprocess.run([str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", loader],
+                            input=b"e30=\n" + base64.b64encode(body) + b"\n", capture_output=True, timeout=15)
+    if case == "missing":
+        assert result.returncode == 0 and result.stdout.strip() == b"owned"
+    else:
+        assert result.returncode != 0 and not result.stdout
+
+
+
+@pytest.mark.parametrize("case", ["absent", "existing", "record", "task", "rule", "task_error"])
+def test_missing_primary_ip_review_native_guard(tmp_path, monkeypatch, plans, case):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    from app.response import ssh_windows_mitigation as mitigation
+    from app.response.ssh_transport import _windows_fixed_command
+
+    if os.name != "nt":
+        pytest.skip("Windows PowerShell is required")
+    exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not exe.is_file():
+        pytest.skip("Windows PowerShell is unavailable")
+    job = uuid4()
+    plan = plans("block_ip", {"ip": "10.91.0.9"})
+    if case == "existing":
+        (tmp_path / f"{job.hex}.claim").touch()
+    if case == "record":
+        (tmp_path / f"{plan.owner.hex}.json").touch()
+    test_dir = str(tmp_path).replace("'", "''")
+    task = {
+        "task": f"@{{TaskName='IntelSOC-SSH-IP-{plan.owner.hex}'}}",
+        "task_error": "throw 'unavailable'",
+    }.get(case, "")
+    owned = "@{a=1}" if case == "rule" else "@{}"
+    script = f"""
+$directory='{test_dir}'
+New-Module -Name ScheduledTasks -ScriptBlock {{
+    function Get-ScheduledTask {{ [CmdletBinding()]param() {task} }}
+}} | Import-Module
+function Assert-IPStorage($path,$unused) {{ $null=Get-Item -LiteralPath $path -ErrorAction Stop }}
+function Read-IPOwnedRules {{ {owned} }}
+function Invoke-SSHIPAddress {{
+    $q=@{{phase='observe'; reverse=$false; missing_primary_review=$true; job='{job.hex}';
+          token='{job.hex}'; owner='{plan.owner.hex}'; ip='10.91.0.9'}}
+    Assert-IPStorage (Join-Path $directory "$($q.job).claim") $false
+    [Console]::Out.WriteLine('{{"status":"absent"}}')
+}}
+Invoke-SSHIPAddress
+""".encode()
+    monkeypatch.setattr(mitigation, "fixed_ip_script", lambda: script)
+    operation = mitigation.WindowsIPOperation(plan, job, job, fixture_config().expected_sid,
+                                              ProcessPhase.OBSERVE, review_missing_primary=True)
+    body = operation.script()
+    loader = _windows_fixed_command(body, framed=True).split()[-1]
+    result = subprocess.run([str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", loader],
+                            input=b"e30=\n" + base64.b64encode(body) + b"\n", capture_output=True, timeout=15,
+                            check=True)
+    if case in {"absent", "existing"}:
+        if case == "absent":
+            assert json.loads(result.stdout) == {"quiescence": "no_record_no_owned_state"}
+        assert operation.decode(result.stdout) == {"status": "absent"}
+    else:
+        with pytest.raises(mitigation.IPObservationError):
+            operation.decode(result.stdout)
+
+
+def test_missing_primary_ip_reply_is_scoped_to_review(plans):
+    from app.response.ssh_windows_mitigation import WindowsIPOperation
+
+    job = uuid4()
+    sid = fixture_config().expected_sid
+    plan = plans("block_ip", {"ip": "10.91.0.9"})
+    operation = WindowsIPOperation(plan, job, job, sid, ProcessPhase.OBSERVE)
+    with pytest.raises(ValueError):
+        operation.decode(b'{"quiescence":"no_record_no_owned_state"}')
+    with pytest.raises(ValueError):
+        WindowsIPOperation(plan, job, job, sid, ProcessPhase.PREPARE, review_missing_primary=True)
+    with pytest.raises(ValueError):
+        replace(operation, plan=plans("block_ip", {"ip": "10.91.0.9"}, reverse=True), review_missing_primary=True)

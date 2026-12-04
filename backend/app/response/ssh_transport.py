@@ -334,12 +334,14 @@ class SSHTransport:
 
     def windows_process(self, target: WindowsSSHTarget, operation, *, budget_seconds: float) -> dict:
         """Only the fixed disposable-process operation can cross this boundary."""
-        from app.response.ssh_windows_process import ProcessOperation, decode_reply
+        from app.response.ssh_windows_process import ProcessOperation, decode_reply, fixed_script
 
         if type(operation) is not ProcessOperation:
             raise ValueError("invalid Windows process operation")
-        capture = self._capture(target, budget_seconds, operation_payload=operation.payload(target),
-                                operation_command=_windows_process_command())
+        script = fixed_script()
+        payload = _frame_windows_script(operation.payload(target), script)
+        capture = self._capture(target, budget_seconds, operation_payload=payload,
+                                operation_command=_windows_fixed_command(script, framed=True))
         if isinstance(capture, ProbeResult):
             raise OSError(capture.status.value)
         return decode_reply(capture.stdout, operation.phase)
@@ -363,12 +365,10 @@ class SSHTransport:
         if type(request) is not WindowsMitigationInventoryRequest:
             raise ValueError("invalid Windows mitigation inventory request")
         script = fixed_inventory_script()
-        framed = request.plan.is_ip
-        payload = request.payload(target)
-        if framed:
-            payload = _frame_windows_script(payload, script)
+        payload = _frame_windows_script(request.payload(target), script)
         capture = self._capture(target, budget_seconds, operation_payload=payload,
-                                operation_command=_windows_fixed_command(script, framed=framed), allow_ip_progress=framed)
+                                operation_command=_windows_fixed_command(script, framed=True),
+                                allow_ip_progress=request.plan.is_ip)
         if isinstance(capture, ProbeResult):
             raise OSError(capture.status.value)
         return request.decode(capture.stdout)
@@ -376,27 +376,21 @@ class SSHTransport:
     def windows_ip_operation(self, target: WindowsSSHTarget, request, *, budget_seconds: float):
         from app.response.ssh_windows_mitigation import (
             DomainObservationError, MitigationExecutionError, WindowsAccountOperation, WindowsDomainOperation,
-            WindowsIPOperation, fixed_account_script,
+            WindowsIPOperation,
         )
 
         scripts = {
             WindowsIPOperation: lambda: request.script(),
             WindowsDomainOperation: lambda: request.script(),
-            WindowsAccountOperation: fixed_account_script,
+            WindowsAccountOperation: lambda: request.script(),
         }
         if type(request) not in scripts:
             raise ValueError("invalid Windows mitigation operation request")
         script = scripts[type(request)]()
-        payload = request.payload(target)
-        is_ip = type(request) is WindowsIPOperation
-        framed = is_ip or type(request) is WindowsAccountOperation
-        if framed:
-            # Windows OpenSSH may keep the remote stdin pipe open. The operation
-            # can start as soon as it has one complete, hash-checked frame.
-            payload = _frame_windows_script(payload, script)
+        payload = _frame_windows_script(request.payload(target), script)
         capture = self._capture(target, budget_seconds, operation_payload=payload,
-                                operation_command=_windows_fixed_command(script, framed=framed),
-                                allow_ip_progress=is_ip)
+                                operation_command=_windows_fixed_command(script, framed=True),
+                                allow_ip_progress=type(request) is WindowsIPOperation)
         if isinstance(capture, ProbeResult):
             if type(request) in (WindowsIPOperation, WindowsDomainOperation) and request.phase.value == "execute":
                 raise MitigationExecutionError("ssh_" + capture.status.value)
@@ -404,12 +398,6 @@ class SSHTransport:
                 raise DomainObservationError("ssh_" + capture.status.value)
             raise OSError(capture.status.value)
         return request.decode(capture.stdout)
-
-
-def _windows_process_command() -> str:
-    from app.response.ssh_windows_process import fixed_script
-
-    return _windows_fixed_command(fixed_script())
 
 
 def _frame_windows_script(payload: bytes, script: bytes) -> bytes:

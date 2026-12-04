@@ -1,7 +1,7 @@
 """Server-side persistence and authorization for approved, single-use SSH jobs."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from hmac import compare_digest
@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 from app.response.domain import (
     ROLLBACK_TYPES, ActionSpec, ActionType, Actor, AuthorizationMode, ExecutionState, ProtectedTargets,
-    normalize_device_id, transition_execution, validate_action,
+    canonical_ip, normalize_device_id, transition_execution, validate_action,
 )
 from app.response.persistence import ActionInsert, ResponseAction, ResponseRepository
 from app.response.scan_findings import ScanFindings
@@ -33,6 +33,8 @@ from app.services.auth_session_service import SESSION_IDLE_SECONDS
 
 
 CLAIM_LIMIT = timedelta(seconds=120)
+# These ranges identify the management transport. They are not mitigation target exclusions.
+_TAILSCALE_NETWORKS = tuple(ip_network(value) for value in ("100.64.0.0/10", "fd7a:115c:a1e0::/48"))
 DEFINITIVE_OUTCOMES = {
     ExecutionState.SUCCEEDED: "postcondition_verified",
     ExecutionState.NO_OP: "already_satisfied",
@@ -230,7 +232,35 @@ class SSHExecutionService(ResponseService):
                 raise ResponseNotFound("SSH configuration not found")
             return device
 
-    def _authority(self, repo, action, device, policy, expected_state, scope=None):
+    @staticmethod
+    def _require_ip_management_path(repo, configured, policy, spec, scope, approval):
+        endpoints = (policy.settings.protected_management_endpoints, policy.settings.protected_recovery_endpoints)
+        host = configured.configuration.host
+        names = (host, *(name for endpoint in endpoints for name in endpoint.domains))
+        networks = tuple(ip_network(value) for endpoint in endpoints for value in endpoint.networks)
+        try:
+            networks += (ip_network(canonical_ip(host)),)
+        except ValueError:
+            pass  # A configured DNS name is checked below.
+        portable = (any(name.lower().rstrip(".").endswith(".ts.net") for name in names)
+                    or any(network.version == overlay.version and network.subnet_of(overlay)
+                           for network in networks for overlay in _TAILSCALE_NETWORKS))
+        if not portable:
+            return
+        if (type(scope) is WindowsIPAcceptance and spec.mode is AuthorizationMode.MANUAL
+                and approval["actor_type"] == "administrator"):
+            info = repo.cursor.connection.info
+            if (info.host == info.hostaddr == "127.0.0.1" and info.port == 25433
+                    and info.dbname == "intelsoc_response_acceptance"):
+                scope.require_action(spec)
+                return
+        # Portable full blocks rely on the isolated operator verifying a disposable
+        # peer outside the current path. A route snapshot cannot cover future changes.
+        logging.getLogger(__name__).warning("SSH block_ip device=%s reason=portable_acceptance_required",
+                                           configured.device_id)
+        raise ResponseForbidden("portable IP blocking requires isolated manual administrator acceptance")
+
+    def _authority(self, repo, action, device, policy, expected_state, scope=None, *, configured):
         if (action.execution_state is not expected_state or action.authorization_mode is AuthorizationMode.AUTOMATIC
                 or (action.action_type in ROLLBACK_TYPES.values() and (
                     (action.action_type, type(scope)) not in {
@@ -251,6 +281,8 @@ class SSHExecutionService(ResponseService):
                 raise ResponseForbidden("SSH reversal target changed")
         else:
             spec = self._validate_execution_authority(repo, action, approval, device, policy)
+        if spec.action_type is ActionType.BLOCK_IP:
+            self._require_ip_management_path(repo, configured, policy, spec, scope, approval)
         now = repo.now()
         self._require_current_deadline(action, ExecutionState.EXECUTING, now)
         self._require_approval_time(action, approval, now)
@@ -285,16 +317,56 @@ class SSHExecutionService(ResponseService):
             raise ResponseForbidden("original SSH target changed")
         return WindowsMitigationPlan(original.action_id, prior, spec, protected, management), job.job_id
 
-    def prepare_ip_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str, scope) -> SSHJob:
-        return self._prepare_reversal(principal, original_id, job_id, reason, scope, ActionType.BLOCK_IP)
+    def prepare_ip_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str, scope, observe=None) -> SSHJob:
+        return self._prepare_reversal(principal, original_id, job_id, reason, scope, ActionType.BLOCK_IP, observe)
 
-    def prepare_domain_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str, scope) -> SSHJob:
-        return self._prepare_reversal(principal, original_id, job_id, reason, scope, ActionType.SINKHOLE_DOMAIN)
+    def prepare_domain_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str, scope, observe=None) -> SSHJob:
+        return self._prepare_reversal(principal, original_id, job_id, reason, scope, ActionType.SINKHOLE_DOMAIN, observe)
 
-    def prepare_account_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str, scope) -> SSHJob:
-        return self._prepare_reversal(principal, original_id, job_id, reason, scope, ActionType.LOCK_USER)
+    def prepare_account_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str, scope, observe=None) -> SSHJob:
+        return self._prepare_reversal(principal, original_id, job_id, reason, scope, ActionType.LOCK_USER, observe)
 
-    def _prepare_reversal(self, principal, original_id, job_id, reason, scope, primary) -> SSHJob:
+    def _reversal_context(self, repo, principal, original_id, job_id, scope, primary):
+        actor = self._require_reviewer(repo, principal)
+        policy = self._current_policy(repo)
+        original = self._reviewable_action(repo, original_id)
+        device = self._windows_device(repo, original.device_id, exclusive=True)
+        config = repo.configuration(original.device_id)
+        reversal_type = ROLLBACK_TYPES[primary]
+        if (original.action_type is not primary or config is None or not config.configuration.enabled
+                or "administrator" not in policy.settings.rollback_roles(reversal_type)
+                or device.criticality not in policy.settings.allowed_device_criticalities):
+            raise ResponseForbidden("SSH reversal is denied")
+        reversal = validate_action(original.device_id, reversal_type, AuthorizationMode.MANUAL, original.parameters)
+        plan, owner = self._mitigation_plan(repo, original, reversal, policy, config, scope)
+        if owner != job_id:
+            raise ResponseForbidden("SSH reversal does not match the verified job")
+        if repo.has_unresolved_device_work(original.device_id):
+            raise ResponseConflict("SSH device work is unresolved")
+        rows = repo.cursor.execute("""
+            SELECT a.execution_state AS action_state, a.action_type, a.authorization_mode, a.target_key,
+                   NOT EXISTS (SELECT 1 FROM public.response_execution_attempts WHERE action_id=a.action_id) AS ssh_only,
+                   j.*
+            FROM public.response_actions a LEFT JOIN public.response_ssh_jobs j USING (action_id)
+            WHERE a.original_action_id=%s
+            ORDER BY j.claimed_at, j.job_id
+            """, (original_id,)).fetchall()
+        now = repo.now()
+        prior = []
+        for row in rows:
+            if (row["action_state"] != ExecutionState.FAILED.value or row["action_type"] != reversal_type.value
+                    or row["authorization_mode"] != AuthorizationMode.MANUAL.value or row["target_key"] != reversal.target_key
+                    or not row["ssh_only"] or row["device_id"] != original.device_id
+                    or row["state"] != "DENIED" or row["outcome_code"] != "preflight_denied"
+                    or row["evidence_id"] is not None or row["config_revision"] != config.revision
+                    or row["execution_scope_digest"] != scope.digest or row["claim_expires_at"] is None
+                    or row["claim_expires_at"] > now):
+                raise ResponseConflict("Existing SSH reversal is not eligible for recovery")
+            prior.append(SSHJob.from_row(row))
+        claim = SSHClaim(repo.ssh_job(original_id), config, plan.original, replace(plan, requested=plan.original))
+        return actor, policy, reversal, claim, tuple(prior)
+
+    def _prepare_reversal(self, principal, original_id, job_id, reason, scope, primary, observe) -> SSHJob:
         expected_scope = {
             ActionType.BLOCK_IP: WindowsIPAcceptance,
             ActionType.SINKHOLE_DOMAIN: WindowsDomainAcceptance,
@@ -304,37 +376,48 @@ class SSHExecutionService(ResponseService):
             raise ResponseForbidden("SSH reversal is unavailable")
         note = _reason(reason)
         with self._transaction() as (_, repo):
-            actor = self._require_reviewer(repo, principal)
-            policy = self._current_policy(repo)
-            original = self._reviewable_action(repo, original_id)
-            device = self._windows_device(repo, original.device_id, exclusive=True)
-            config = repo.configuration(original.device_id)
-            reversal_type = ROLLBACK_TYPES[primary]
-            if (original.action_type is not primary or config is None or not config.configuration.enabled
-                    or "administrator" not in policy.settings.rollback_roles(reversal_type)
-                    or device.criticality not in policy.settings.allowed_device_criticalities):
-                raise ResponseForbidden("SSH reversal is denied")
-            reversal = validate_action(original.device_id, reversal_type, AuthorizationMode.MANUAL, original.parameters)
-            _, owner = self._mitigation_plan(repo, original, reversal, policy, config, scope)
-            if owner != job_id:
-                raise ResponseForbidden("SSH reversal does not match the verified job")
-            if repo.has_unresolved_device_work(original.device_id) or repo._one(
-                "SELECT 1 FROM public.response_actions WHERE original_action_id=%s", (original_id,),
-            ) is not None:
-                raise ResponseConflict("SSH reversal already exists or device work is unresolved")
-            now = repo.now()
-            digest = sha256(f"{original_id}:{job_id}".encode("ascii")).hexdigest()
-            action = repo.insert_action(ActionInsert(reversal, actor, None, None, ExecutionState.APPROVED, note, False,
-                f"ssh-reversal:{original_id}", str(job_id), digest, now, now + timedelta(minutes=5), {},
-                policy.snapshot(), original_action_id=original_id))
-            repo.insert_decision(action.action_id, True, actor, note, now, actor=Actor.ADMINISTRATOR,
-                                 policy_revision=policy.revision)
-            repo.append_audit(action, Actor.ADMINISTRATOR, actor, "approved", None, now, policy_revision=policy.revision)
-            queued = repo.update_state(action, ExecutionState.QUEUED, now)
-            job = repo.enqueue(queued.action_id, config, actor, now, scope.digest)
-            repo.append_audit(queued, Actor.ADMINISTRATOR, actor, "ssh_execution_queued", action.execution_state,
-                              now, attempt_id=job.job_id)
-            return job
+            context = self._reversal_context(repo, principal, original_id, job_id, scope, primary)
+            _, _, _, claim, prior = context
+            if not prior:
+                return self._queue_reversal(repo, context, original_id, note)
+        # Earlier attempts already passed the same marker check before the next one was queued.
+        # The expired cutoff and the native writer lock exclude a delayed write by the latest attempt.
+        if observe is None:
+            raise ResponseConflict("Independent SSH reversal recovery evidence is unavailable")
+        try:
+            verified = observe(claim, prior[-1].job_id)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            verified = False
+        checked = monotonic()
+        if verified is not True:
+            raise ResponseConflict("Independent SSH reversal recovery evidence is unavailable")
+        with self._transaction() as (_, repo):
+            current = self._reversal_context(repo, principal, original_id, job_id, scope, primary)
+            if current != context or monotonic() - checked >= 15:
+                raise ResponseConflict("SSH reversal recovery evidence expired or changed")
+            return self._queue_reversal(repo, current, original_id, note)
+
+    @staticmethod
+    def _queue_reversal(repo, context, original_id, note):
+        actor, policy, reversal, claim, prior = context
+        previous_job = prior[-1].job_id if prior else None
+        key = previous_job or claim.job.job_id
+        now = repo.now()
+        digest = sha256(f"{original_id}:{key}".encode("ascii")).hexdigest()
+        action = repo.insert_action(ActionInsert(reversal, actor, None, None, ExecutionState.APPROVED, note, False,
+            f"ssh-reversal:{original_id}", str(key), digest, now, now + timedelta(minutes=5), {},
+            policy.snapshot(), original_action_id=original_id))
+        repo.insert_decision(action.action_id, True, actor, note, now, actor=Actor.ADMINISTRATOR,
+                             policy_revision=policy.revision)
+        repo.append_audit(action, Actor.ADMINISTRATOR, actor, "approved", None, now, policy_revision=policy.revision)
+        if previous_job is not None:
+            repo.append_audit(action, Actor.ADMINISTRATOR, actor, "ssh_reversal_recovery_approved", None, now,
+                              policy_revision=policy.revision, attempt_id=previous_job, reason=note)
+        queued = repo.update_state(action, ExecutionState.QUEUED, now)
+        job = repo.enqueue(queued.action_id, claim.device, actor, now, claim.job.execution_scope_digest)
+        repo.append_audit(queued, Actor.ADMINISTRATOR, actor, "ssh_execution_queued", action.execution_state,
+                          now, attempt_id=job.job_id)
+        return job
 
     def _enqueue(self, principal, action_id: UUID, supported: frozenset[ActionType], *, scope=None) -> SSHJob:
         with self._transaction() as (_, repo):
@@ -347,7 +430,8 @@ class SSHExecutionService(ResponseService):
             configured = repo.configuration(action.device_id)
             if configured is None or not configured.configuration.enabled:
                 raise ResponseForbidden("SSH execution is not enabled for the device")
-            spec, now = self._authority(repo, action, device, policy, ExecutionState.QUEUED, scope)
+            spec, now = self._authority(repo, action, device, policy, ExecutionState.QUEUED, scope,
+                                        configured=configured)
             if scope is not None:
                 scope.require_action(spec)
             self._mitigation_plan(repo, action, spec, policy, configured, scope)
@@ -389,7 +473,8 @@ class SSHExecutionService(ResponseService):
                         or job.execution_scope_digest != (scope.digest if scope else None)
                         or configured.revision != job.config_revision or repo.has_legacy_history(action.action_id)):
                     raise ResponseConflict("the SSH assignment is no longer eligible")
-                spec, now = self._authority(repo, action, device, policy, ExecutionState.QUEUED, scope)
+                spec, now = self._authority(repo, action, device, policy, ExecutionState.QUEUED, scope,
+                                            configured=configured)
                 if scope is not None:
                     scope.require_action(spec)
                 plan, original_job = self._mitigation_plan(repo, action, spec, policy, configured, scope)
@@ -421,7 +506,10 @@ class SSHExecutionService(ResponseService):
                 return False
             try:
                 device = self._windows_device(repo, action.device_id, exclusive=False)
-                spec, now = self._authority(repo, action, device, policy, ExecutionState.EXECUTING, scope)
+                if claim.spec.action_type is ActionType.BLOCK_IP and repo.configuration(action.device_id) != claim.device:
+                    return False
+                spec, now = self._authority(repo, action, device, policy, ExecutionState.EXECUTING, scope,
+                                            configured=claim.device)
                 if spec.action_type is ActionType.SCAN_ENDPOINT and scope is not None:
                     scope.require_action(spec)
                     if spec != claim.spec or claim.job.execution_scope_digest != scope.digest:

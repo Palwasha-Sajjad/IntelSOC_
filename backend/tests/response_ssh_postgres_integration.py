@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -299,7 +299,8 @@ def test_quiescence_review_leaves_unknown_and_releases_only_device_barrier(windo
 
 
 @pytest.mark.parametrize("kind", ["firewall", "hosts", "account"])
-def test_windows_mitigation_lifecycle_binds_reversal_to_verified_original(windows_process, kind):
+@pytest.mark.parametrize("outcome", ["success", "denied", "unknown"])
+def test_windows_mitigation_lifecycle_binds_reversal_to_verified_original(windows_process, kind, outcome):
     p = windows_process
     if kind == "firewall":
         scope = WindowsIPAcceptance(p.s.device.device_id, "10.91.0.9")
@@ -333,6 +334,7 @@ def test_windows_mitigation_lifecycle_binds_reversal_to_verified_original(window
         reverse(p.reviewer, action.action_id, job.job_id, "Test reversal")
 
     counts = {"execute": 0}
+    recovery_proof = Mock(return_value=True)
 
     def observe(_, request, **kwargs):
         present = counts["execute"] == 1
@@ -351,6 +353,10 @@ def test_windows_mitigation_lifecycle_binds_reversal_to_verified_original(window
                 assert request.expected_unrelated == "a" * 64
             counts["execute"] += 1
             return {"status": "invoked"}
+        if request.denied_reversal is not None:
+            assert request.phase is ProcessPhase.OBSERVE and request.job_id == job.job_id and not request.plan.reversal
+            if not recovery_proof(request.denied_reversal):
+                raise OSError("missing ownership or prior reversal marker found")
         if kind == "hosts":
             return dict(state="owned" if counts["execute"] == 1 else "absent",
                         unrelated_sha256="a" * 64, baseline="a" * 64)
@@ -366,7 +372,112 @@ def test_windows_mitigation_lifecycle_binds_reversal_to_verified_original(window
     reversal = reverse(p.reviewer, action.action_id, job.job_id, "Test reversal")
     with pytest.raises(ResponseConflict):
         reverse(p.reviewer, action.action_id, job.job_id, "Duplicate reversal")
+    if outcome == "unknown":
+        def uncertain(endpoint, request, **kwargs):
+            if request.phase is ProcessPhase.EXECUTE:
+                raise OSError("uncertain")
+            return operate(endpoint, request, **kwargs)
+
+        with patch.object(p.s.transport, "windows_ip_operation", side_effect=uncertain):
+            assert worker.process_once(action_id=reversal.action_id).state == "UNKNOWN"
+        with pytest.raises(ResponseConflict):
+            reverse(p.reviewer, action.action_id, job.job_id, "Reject uncertain reversal")
+        recovery_proof.assert_not_called()
+        return
+
+    if outcome == "denied":
+        denied = reversal
+        with patch.object(worker, "probe", return_value=ProbeResult(ProbeStatus.PROBE_TIMEOUT)):
+            assert worker.process_once(action_id=denied.action_id).outcome_code == "preflight_denied"
+        with pytest.raises(ResponseConflict):
+            reverse(p.reviewer, action.action_id, job.job_id, "Original claim window still open")
+        recovery_proof.assert_not_called()
+        with p.s.connect() as conn:
+            conn.execute("""UPDATE public.response_ssh_jobs
+                SET queued_at=clock_timestamp()-interval '3 seconds', claimed_at=clock_timestamp()-interval '2 seconds',
+                    claim_expires_at=clock_timestamp()-interval '1 second', finished_at=clock_timestamp()-interval '1.5 seconds'
+                WHERE job_id=%s""", (denied.job_id,))
+        with pytest.raises(ResponseForbidden):
+            reverse(p.s.analyst, action.action_id, job.job_id, "Analyst cannot recover a reversal")
+        recovery_proof.return_value = False
+        with pytest.raises(ResponseConflict):
+            reverse(p.reviewer, action.action_id, job.job_id, "Unavailable evidence")
+        recovery_proof.assert_called_once_with(denied.job_id)
+        recovery_proof.reset_mock()
+        gate = Barrier(2, timeout=10)
+
+        def await_other(request_id):
+            assert request_id == denied.job_id
+            gate.wait()
+            return True
+
+        recovery_proof.side_effect = await_other
+
+        def attempt():
+            try:
+                return reverse(p.reviewer, action.action_id, job.job_id, "Recover with fresh evidence")
+            except ResponseConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: attempt(), range(2)))
+        reversal, = [result for result in results if result is not None]
+        assert recovery_proof.call_count == 2 and counts["execute"] == 1
+        assert reversal.job_id != denied.job_id and reversal.action_id != denied.action_id
+        with p.s.connect() as conn:
+            assert conn.execute("SELECT state, outcome_code FROM public.response_ssh_jobs WHERE job_id=%s",
+                                (denied.job_id,)).fetchone() == ("DENIED", "preflight_denied")
+            assert conn.execute("""SELECT metadata->>'attempt_id' FROM public.response_audit_logs
+                WHERE action_id=%s AND event_type='ssh_reversal_recovery_approved'""",
+                                (reversal.action_id,)).fetchone() == (str(denied.job_id),)
     assert worker.process_once(action_id=reversal.action_id).outcome_code == "postcondition_verified"
+    with pytest.raises(ResponseConflict):
+        reverse(p.reviewer, action.action_id, job.job_id, "Reject after successful reversal")
     assert p.s.response.get_action(reversal.action_id, p.reviewer).original_action_id == action.action_id
     if kind == "account":
         p.s.transport.windows_mitigation_inventory.assert_not_called()
+
+
+
+def test_missing_primary_ip_quiescence_preserves_unknown(windows_process):
+    p = windows_process
+    scope = WindowsIPAcceptance(p.s.device.device_id, "10.91.0.9")
+    worker = SSHResponseWorker(p.s.ssh, p.s.tmp_path, transport=p.s.transport, ip_scope=scope)
+    policy = p.s.response.get_policy(p.reviewer)
+    endpoints = policy.settings.protected_management_endpoints.model_copy(
+        update={"networks": ("192.168.1.0/24",), "domains": ("management.test",)},
+    )
+    p.s.response.update_policy(
+        p.reviewer, policy.settings.model_copy(update={"protected_management_endpoints": endpoints}),
+        expected_revision=policy.revision, reason="Isolated primary IP recovery",
+    )
+    request = replace(p.s.request, idempotency_key=uuid4().hex, action_type=ActionType.BLOCK_IP,
+                      parameters={"ip": scope.address}, duration_seconds=300)
+    action = p.s.response.queue(p.s.response.create_manual(request, p.reviewer, directly_authorized=True).action_id)
+    job = worker.enqueue(p.reviewer, action.action_id)
+    claim = p.s.ssh._claim(frozenset({ActionType.BLOCK_IP}), uuid4(), action_id=action.action_id, scope=scope)
+    p.s.ssh._finish(claim, ExecutionState.UNKNOWN, "executor_unavailable")
+
+    def observe(_, operation, **kwargs):
+        assert operation.phase is ProcessPhase.OBSERVE and operation.review_missing_primary
+        assert operation.job_id == operation.owner_job_id == job.job_id and operation.plan.owner == action.action_id
+        return operation.decode(b'{"quiescence":"no_record_no_owned_state"}')
+
+    p.s.transport.windows_ip_operation.side_effect = observe
+    with pytest.raises(ResponseConflict):
+        worker.reconcile_process(p.reviewer, action.action_id, job.job_id, "Pending original cutoff")
+    p.s.transport.windows_ip_operation.assert_not_called()
+    with p.s.connect() as conn:
+        conn.execute("""UPDATE public.response_ssh_jobs
+            SET queued_at=clock_timestamp()-interval '4 seconds', claimed_at=clock_timestamp()-interval '3 seconds',
+                claim_expires_at=clock_timestamp()-interval '1 second', finished_at=clock_timestamp()-interval '2 seconds'
+            WHERE job_id=%s""", (job.job_id,))
+    rows = json.dumps(firewall_rows(claim.plan.rules())).encode()
+    p.s.transport.windows_mitigation_inventory.return_value = WindowsFirewallInventory(rows, b"[]")
+    with pytest.raises(ResponseConflict):
+        worker.reconcile_process(p.reviewer, action.action_id, job.job_id, "ActiveStore still has owned rules")
+    p.s.transport.windows_mitigation_inventory.return_value = WindowsFirewallInventory(b"[]", b"[]")
+    reconciled = worker.reconcile_process(p.reviewer, action.action_id, job.job_id, "Both stores independently absent")
+    assert reconciled.state == "UNKNOWN" and reconciled.outcome_code == "executor_unavailable"
+    assert reconciled.reconciled_at is not None and reconciled.evidence_id is None
+    assert p.s.response.get_action(action.action_id, p.reviewer).execution_state is ExecutionState.UNKNOWN

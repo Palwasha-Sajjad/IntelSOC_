@@ -138,7 +138,11 @@ def test_ip_quiescence_denies_missing_evidence_with_sanitized_stage(tmp_path, ca
     operation.side_effect = failure
 
     assert not worker._ip_quiescent(claim)
-    assert caplog.messages == [f"SSH IP quiescence job={claim.job.job_id} stage={stage} reason={reason}"]
+    expected = [f"SSH IP quiescence job={claim.job.job_id} stage={stage} reason={reason}"]
+    if failure.args == ("probe_timeout",):
+        expected.insert(0, f"SSH verification job={claim.job.job_id} stage=ip_claim reason=retry_probe_timeout")
+        assert operation.call_count == 2
+    assert caplog.messages == expected
     if stage == "claim":
         transport.windows_mitigation_inventory.assert_not_called()
 
@@ -314,6 +318,128 @@ def test_ip_prepare_reserves_execution_and_verification_time(tmp_path, monkeypat
         else:
             worker._execute_ip(claim, 120.)
             assert transport.windows_ip_operation.call_count == 2
+
+
+@pytest.mark.parametrize("handler", ["account", "domain"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("failure", "stage", "reason"), [
+    ("bad_reply", "endpoint_prepare", "invalid_reply"),
+    ("authentication", "endpoint_prepare", "authentication_failed"),
+    ("storage", "authorization_before_execute", "storage_unavailable"),
+    ("authorization", "authorization_before_execute", "authorization_denied"),
+    ("cutoff", "timing_cutoff", "cutoff_unavailable"),
+    ("precondition", "execute_precondition", "precondition_rejected"),
+])
+def test_mitigation_preflight_logs_distinct_failures(tmp_path, monkeypatch, caplog, handler, reverse,
+                                                   failure, stage, reason):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.workers import response_ssh_worker as runtime
+
+    service = Mock()
+    service._may_start.return_value = failure != "authorization"
+    worker = SSHResponseWorker(service, tmp_path)
+    claim = SimpleNamespace(job=SimpleNamespace(job_id=uuid4()), plan=SimpleNamespace(reversal=reverse))
+    worker._ip_inventory = Mock(return_value=runtime.WindowsHostsInventory(
+        "owned" if reverse else "absent", "a" * 64,
+    ))
+    normal = {"boot": 1, "counter": 2, "frequency": 10_000_000, "utc": 3}
+    worker._ip_operation = Mock(return_value=normal)
+    cutoff = Mock(return_value=5)
+    monkeypatch.setattr(runtime.ProcessTiming, "cutoff", cutoff)
+    if failure == "bad_reply":
+        worker._ip_operation.return_value = {"private fixture detail": 1}
+    elif failure == "authentication":
+        worker._ip_operation.side_effect = OSError("authentication_failed")
+    elif failure == "storage":
+        service._may_start.side_effect = runtime.ResponseStorageError("private database detail")
+    elif failure == "cutoff":
+        cutoff.side_effect = TimeoutError("private timing detail")
+    elif failure == "precondition":
+        worker._ip_operation.side_effect = [normal, {"status": "precondition_failed"}]
+
+    with pytest.raises(runtime.ProcessPreparationDenied):
+        getattr(worker, "_execute_" + handler)(claim, runtime.monotonic() + 120)
+    phases = [call.args[2] for call in worker._ip_operation.call_args_list]
+    expected = [runtime.ProcessPhase.PREPARE]
+    if failure == "precondition":
+        expected.append(runtime.ProcessPhase.EXECUTE)
+    assert phases == expected
+    assert caplog.messages == [f"SSH preflight job={claim.job.job_id} stage={stage} reason={reason}"]
+
+
+@pytest.mark.parametrize(("action", "stage", "first_delay", "retry_deadline", "retry"), [
+    ("account", "endpoint_prepare", 30, 60, True),
+    ("account", "endpoint_prepare", 46, 60, False),
+    ("domain", "inventory", 15, 45, True),
+    ("domain", "inventory", 31, 45, False),
+    ("ip", "inventory", 30, 45, True),
+    ("ip", "inventory", 31, 45, False),
+    ("ip", "endpoint_prepare", 30, 75, True),
+    ("ip", "endpoint_prepare", 61, 75, False),
+    ("scan", "endpoint_prepare", 15, 97, True),
+    ("scan", "endpoint_prepare", 83, 97, False),
+])
+def test_preparation_retry_respects_remaining_work(tmp_path, monkeypatch, caplog, action, stage,
+                                                  first_delay, retry_deadline, retry):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from app.workers import response_ssh_worker as runtime
+
+    now = 0
+    monkeypatch.setattr(runtime, "monotonic", lambda: now)
+    monkeypatch.setattr(runtime.ProcessTiming, "cutoff", Mock(return_value=5))
+    service = Mock()
+    service._may_start.return_value = True
+    worker = SSHResponseWorker(service, tmp_path)
+    plan = Mock(reversal=False)
+    claim = SimpleNamespace(job=SimpleNamespace(job_id=uuid4()), plan=plan)
+    begins = []
+    effects = []
+    timing = runtime.ProcessTiming(1, 2, 10_000_000, 3)
+
+    def slow_first(read_stage, deadline):
+        nonlocal now
+        if stage != read_stage:
+            return
+        begins.append(deadline)
+        if len(begins) == 1:
+            now = first_delay
+            raise OSError("connection_timeout")
+
+    def inventory(current, limit):
+        slow_first("inventory", limit)
+        return runtime.WindowsHostsInventory("absent", "a" * 64)
+
+    def operate(current, limit, phase, **kwargs):
+        if phase is runtime.ProcessPhase.PREPARE:
+            slow_first("endpoint_prepare", limit)
+            return {"boot": 1, "counter": 2, "frequency": 10_000_000, "utc": 3}
+        effects.append(limit)
+        return {"status": "invoked"}
+
+    def scan(phase, current, limit, **kwargs):
+        if phase is runtime.ProcessPhase.PREPARE:
+            slow_first("endpoint_prepare", limit)
+            return timing
+        effects.append(limit)
+        return 0
+
+    worker._ip_inventory = inventory
+    worker._ip_operation = operate
+    worker._scan_operation = scan
+    first_limit = 75 if action == "ip" and stage == "endpoint_prepare" else 120
+    if retry:
+        getattr(worker, "_execute_" + action)(claim, 120)
+        assert begins == [first_limit, retry_deadline]
+        assert effects == [90 if action == "ip" else 120]
+        assert caplog.messages == [f"SSH preflight job={claim.job.job_id} stage={stage} reason=retry_connection_timeout"]
+    else:
+        with pytest.raises(runtime.ProcessPreparationDenied):
+            getattr(worker, "_execute_" + action)(claim, 120)
+        assert begins == [first_limit]
+        assert not effects
+        service._may_start.assert_not_called()
 
 
 @pytest.mark.parametrize("owned", [False, True])

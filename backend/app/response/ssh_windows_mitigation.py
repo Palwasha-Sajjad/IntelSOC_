@@ -1,7 +1,7 @@
 """Ownership and independent inventory for Windows SSH IP and domain mitigations."""
 
 import base64
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from ipaddress import IPv4Network
 import json
@@ -145,6 +145,45 @@ try { Invoke-SSHIPAddress *> $null } catch {
 """
 
 
+
+def fixed_ip_primary_review(script: bytes) -> bytes:
+    return fixed_ip_observer(script).replace(
+        b"    try { & $originalAssertIPStorage",
+        br"""
+    if ($q.missing_primary_review -eq $true -and $path -ceq (Join-Path $directory "$($q.job).claim")) {
+        if ($q.phase -cne 'observe' -or $q.reverse -or $q.job -cne $q.token) { throw 'primary review scope' }
+        # The native observer already holds the writer lock. The server only
+        # requests this review after the original execution cutoff has elapsed.
+        $markerMissing = $false
+        try { Get-Item -LiteralPath $path -Force -ErrorAction Stop | Out-Null }
+        catch [System.Management.Automation.ItemNotFoundException] { $markerMissing = $true }
+        if ($markerMissing) {
+            $recordPath = Join-Path $directory "$($q.owner).json"
+            $recordMissing = $false
+            try { Get-Item -LiteralPath $recordPath -Force -ErrorAction Stop | Out-Null }
+            catch [System.Management.Automation.ItemNotFoundException] { $recordMissing = $true }
+            if (-not $recordMissing -or (Read-IPOwnedRules $q.owner $q.ip $q.token).Count) {
+                throw 'primary ownership remains'
+            }
+            $taskName = "IntelSOC-SSH-IP-$($q.owner)"
+            if (@(ScheduledTasks\Get-ScheduledTask -ErrorAction Stop | Where-Object TaskName -eq $taskName).Count) {
+                throw 'primary expiry task remains'
+            }
+            throw 'missing primary quiescent'
+        }
+    }
+""" + b"    try { & $originalAssertIPStorage", 1,
+    ).replace(
+        b"try { Invoke-SSHIPAddress *> $null } catch {\n",
+        br"""try { Invoke-SSHIPAddress *> $null } catch {
+    if ($_.Exception.Message -ceq 'missing primary quiescent') {
+        [Console]::Out.WriteLine('{"quiescence":"no_record_no_owned_state"}')
+        return
+    }
+""", 1,
+    )
+
+
 def fixed_domain_observer() -> bytes:
     # Apply diagnostics to the streamed observer without replacing the installed
     # expiry script or invalidating the pin for an existing unresolved job.
@@ -194,6 +233,28 @@ def account_script() -> bytes:
 
 def fixed_account_script() -> bytes:
     return account_script() + b"\n. {\n" + ip_script() + b"\n}\nInvoke-SSHAccount\n"
+
+
+def _reversal_recovery_observer(script: bytes, entry: bytes, reader: bytes, suffix: bytes) -> bytes:
+    # Reuse the primary observer on the original job. Its record reader runs
+    # inside the same writer lock as the reversal's cutoff and marker creation.
+    return script.removesuffix(entry + b"\n") + br"""
+$readOriginalRecord = ${function:RECORD_READER}
+function RECORD_READER($id) {
+    if ($q.phase -cne 'observe' -or $q.reverse -or $q.job -cne $q.token -or
+        $q.denied_reversal -cnotmatch '^[0-9a-f]{32}$' -or $q.denied_reversal -ceq $q.job) {
+        throw 'reversal recovery scope'
+    }
+    $record = & $readOriginalRecord $id
+    if ($record.expires -isnot [long] -or [DateTime]::UtcNow.Ticks -ge $record.expires) {
+        throw 'original ownership expired'
+    }
+    $path = Join-Path $directory "$($q.denied_reversal)MARKER_SUFFIX"
+    try { Get-Item -LiteralPath $path -Force -ErrorAction Stop | Out-Null }
+    catch [System.Management.Automation.ItemNotFoundException] { return $record }
+    throw 'denied reversal marker exists'
+}
+""".replace(b"RECORD_READER", reader).replace(b"MARKER_SUFFIX", suffix) + entry + b" *> $null\n"
 
 
 @dataclass(frozen=True)
@@ -456,6 +517,7 @@ class WindowsMitigationOperation:
     phase: ProcessPhase
     timing: ProcessTiming | None = None
     cutoff: int | None = None
+    denied_reversal: UUID | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if (type(self.plan) is not WindowsMitigationPlan or type(self.job_id) is not UUID or not self.job_id.int
@@ -464,6 +526,11 @@ class WindowsMitigationOperation:
                 or not _SID.fullmatch(self.expected_sid)
                 or (not self.plan.reversal and self.owner_job_id != self.job_id)):
             raise ValueError("invalid Windows mitigation operation")
+        if self.denied_reversal is not None and (
+            type(self.denied_reversal) is not UUID or not self.denied_reversal.int
+            or self.denied_reversal == self.job_id or self.plan.reversal or self.phase is not ProcessPhase.OBSERVE
+        ):
+            raise ValueError("reversal recovery requires a distinct denied job and a primary observation")
         if self.phase is ProcessPhase.EXECUTE:
             if (type(self.timing) is not ProcessTiming or type(self.cutoff) is not int
                     or not self.timing.counter < self.cutoff < 2**63
@@ -479,6 +546,8 @@ class WindowsMitigationOperation:
             owner=self.plan.owner.hex, token=self.owner_job_id.hex,
             reverse=self.plan.reversal, duration=self.plan.original.duration_seconds,
         )
+        if self.denied_reversal is not None:
+            payload['denied_reversal'] = self.denied_reversal.hex
         if self.timing is not None:
             payload.update(asdict(self.timing), cutoff=self.cutoff)
         return payload
@@ -498,27 +567,38 @@ class WindowsMitigationOperation:
 @dataclass(frozen=True)
 class WindowsIPOperation(WindowsMitigationOperation):
     review_missing_reversal: bool = False
+    review_missing_primary: bool = False
 
     def __post_init__(self):
         super().__post_init__()
-        if not self.plan.is_ip or type(self.review_missing_reversal) is not bool:
+        if (not self.plan.is_ip or type(self.review_missing_reversal) is not bool
+                or type(self.review_missing_primary) is not bool):
             raise ValueError("invalid Windows IP operation")
         if self.review_missing_reversal and (
             not self.plan.reversal or self.phase is not ProcessPhase.OBSERVE or self.job_id == self.owner_job_id
         ):
             raise ValueError("missing reversal review requires a distinct reversal observation")
+        if self.review_missing_primary and (self.plan.reversal or self.phase is not ProcessPhase.OBSERVE
+                                            or self.denied_reversal is not None):
+            raise ValueError("missing primary review requires a primary quiescence observation")
 
     def payload(self, target) -> bytes:
         payload = self._binding(target)
         if self.review_missing_reversal:
             payload.update(job=self.owner_job_id.hex, missing_reversal_job=self.job_id.hex)
+        if self.review_missing_primary:
+            payload["missing_primary_review"] = True
         payload.update(ip=self.plan.original.parameters.ip, script=sha256(ip_script()).hexdigest())
         return base64.b64encode(json.dumps(payload).encode("ascii")) + b"\n" + self.script()
 
     def script(self) -> bytes:
         script = fixed_ip_script()
+        if self.denied_reversal is not None:
+            return _reversal_recovery_observer(script, b"Invoke-SSHIPAddress", b"Read-IPRecord", b".claim")
         if self.phase is ProcessPhase.EXECUTE:
             return fixed_mitigation_executor(script, b"Invoke-SSHIPAddress", quiet=True)
+        if self.review_missing_primary:
+            return fixed_ip_primary_review(script)
         if self.phase in (ProcessPhase.OBSERVE, ProcessPhase.PREPARE):
             return fixed_ip_observer(script)
         return script
@@ -528,6 +608,8 @@ class WindowsIPOperation(WindowsMitigationOperation):
             _raise_execution_error(json.loads(raw, object_pairs_hook=_unique_object))
         if self.phase in (ProcessPhase.OBSERVE, ProcessPhase.PREPARE):
             result = json.loads(raw, object_pairs_hook=_unique_object)
+            if self.review_missing_primary and result == {"quiescence": "no_record_no_owned_state"}:
+                return {"status": "absent"}
             if (type(result) is dict and result.keys() == {"observation_error"}
                     and type(result["observation_error"]) is str
                     and result["observation_error"] in _IP_OBSERVATION_ERRORS):
@@ -561,6 +643,8 @@ class WindowsDomainOperation(WindowsMitigationOperation):
         return base64.b64encode(json.dumps(payload).encode("ascii")) + b"\n" + self.script()
 
     def script(self) -> bytes:
+        if self.denied_reversal is not None:
+            return _reversal_recovery_observer(fixed_domain_script(), b"Invoke-SSHDomain", b"Get-DomainRecord", b".json")
         if self.phase is ProcessPhase.OBSERVE:
             return fixed_domain_observer()
         script = fixed_domain_script()
@@ -605,7 +689,13 @@ class WindowsAccountOperation(WindowsMitigationOperation):
         payload = self._binding(target)
         payload.update(targetSid=self.scope.sid, name=self.scope.name, helper=sha256(ip_script()).hexdigest(),
                        script=sha256(account_script()).hexdigest())
-        return base64.b64encode(json.dumps(payload).encode("ascii")) + b"\n" + fixed_account_script()
+        return base64.b64encode(json.dumps(payload).encode("ascii")) + b"\n" + self.script()
+
+    def script(self) -> bytes:
+        script = fixed_account_script()
+        if self.denied_reversal is not None:
+            return _reversal_recovery_observer(script, b"Invoke-SSHAccount", b"Read-AccountRecord", b".json")
+        return script
 
     def decode(self, raw: bytes) -> dict:
         if self.phase is ProcessPhase.PREPARE:

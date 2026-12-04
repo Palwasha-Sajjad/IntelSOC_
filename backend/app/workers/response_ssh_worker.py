@@ -30,6 +30,9 @@ from app.response.ssh_windows_scan import RESTART_REVIEW_ERRORS, WindowsDefender
 from app.workers.response_worker import WorkerConnectionConfigurationError, _configured_connection
 
 
+_PROCESS_OPERATION_TIMEOUT = 15
+_MITIGATION_OPERATION_TIMEOUT = 30
+_SCAN_VERIFY_RESERVE = 8
 _IP_READ_TIMEOUT = 30
 _IP_REVIEW_BUDGET = 2 * _IP_READ_TIMEOUT
 _IP_PREPARE_TIMEOUT = 30
@@ -65,6 +68,40 @@ def _log_preflight(claim, stage, reason):
     logging.getLogger(__name__).warning("SSH preflight job=%s stage=%s reason=%s", claim.job.job_id, stage, reason)
 
 
+def _log_verification(claim, stage, reason):
+    logging.getLogger(__name__).warning("SSH verification job=%s stage=%s reason=%s",
+                                       claim.job.job_id, stage, reason)
+
+
+def _observation_failure(error):
+    if isinstance(error, TimeoutError):
+        return "observation_deadline"
+    if isinstance(error, (ValueError, TypeError, KeyError, RecursionError)):
+        return "invalid_evidence"
+    if isinstance(error, OSError):
+        return next((status.value for status in ProbeStatus
+                     if error.args == (status.value,) or (
+                         isinstance(error, DomainObservationError) and error.args == ("ssh_" + status.value,)
+                     )), "transport_unavailable")
+    return "unexpected_error"
+
+
+def _read_postcondition(claim, deadline, stage, observe):
+    """Retry one transient transport timeout on a read-only call within its original deadline."""
+    if monotonic() >= deadline:
+        raise TimeoutError
+    try:
+        return observe()
+    except OSError as error:
+        reason = _observation_failure(error)
+        if reason not in (ProbeStatus.PROBE_TIMEOUT.value, ProbeStatus.CONNECTION_TIMEOUT.value):
+            raise
+        if monotonic() >= deadline:
+            raise TimeoutError from None
+        _log_verification(claim, stage, "retry_" + reason)
+    return observe()
+
+
 def _scan_review_error(error):
     if isinstance(error, TimeoutError):
         return "observation_deadline"
@@ -94,12 +131,29 @@ def _preflight_stage(claim, stage):
     except OSError as error:
         status = next((item for item in ProbeStatus if error.args == (item.value,)), None)
         reason = status.value if status is not None else "transport_unavailable"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, KeyError, RecursionError):
         reason = "invalid_reply" if stage in ("inventory", "endpoint_prepare") else "precondition_rejected"
     else:
         return
     _log_preflight(claim, stage, reason)
     raise ProcessPreparationDenied from None
+
+
+def _prepare_read(claim, stage, deadline, read, *, retry_before=None):
+    """Retry only a transport timeout, within the time reserved for preparation."""
+    with _preflight_stage(claim, stage):
+        if monotonic() >= deadline:
+            raise TimeoutError
+        try:
+            return read(deadline)
+        except OSError as error:
+            status = next((item for item in (ProbeStatus.PROBE_TIMEOUT, ProbeStatus.CONNECTION_TIMEOUT)
+                           if error.args == (item.value,)), None)
+            retry_deadline = deadline if retry_before is None else min(deadline, retry_before)
+            if status is None or retry_deadline - monotonic() < _PROCESS_OPERATION_TIMEOUT:
+                raise
+            _log_preflight(claim, stage, "retry_" + status.value)
+        return read(retry_deadline)
 
 
 @dataclass(frozen=True)
@@ -221,24 +275,33 @@ class SSHResponseWorker:
 
     def _process_operation(self, phase, claim, deadline, **timing):
         configuration = claim.device.configuration
-        target = configuration.target(self._read_identity_path(claim.device))
+        target = replace(configuration.target(self._read_identity_path(claim.device)),
+                         probe_timeout=_PROCESS_OPERATION_TIMEOUT)
         operation = ProcessOperation(phase, claim.job.job_id, self._process_fixture, claim.spec,
                                      configuration.expected_sid, **timing)
         return self._transport.windows_process(target, operation, budget_seconds=deadline - monotonic())
 
     def _execute_process(self, claim: SSHClaim, deadline: float) -> None:
-        try:
-            result = self._process_operation(ProcessPhase.PREPARE, claim, deadline)
-            timing = ProcessTiming(**result)
+        # Preserve one operation window each for execution and independent observation.
+        execute_deadline = deadline - _PROCESS_OPERATION_TIMEOUT
+        prepare_deadline = execute_deadline - _PROCESS_OPERATION_TIMEOUT
+        timing = _prepare_read(
+            claim, "endpoint_prepare", prepare_deadline,
+            lambda limit: ProcessTiming(**self._process_operation(ProcessPhase.PREPARE, claim, limit)),
+        )
+        with _preflight_stage(claim, "authorization_before_execute"):
             if not self._service._may_start(claim):
-                raise TimeoutError("SSH execution authority changed")
-            cutoff = timing.cutoff(deadline)
-        except (OSError, TypeError, ValueError, ResponseStorageError):
-            raise ProcessPreparationDenied from None
-        self._process_operation(ProcessPhase.EXECUTE, claim, deadline, timing=timing, cutoff=cutoff)
+                raise ProcessPreparationDenied
+        with _preflight_stage(claim, "timing_cutoff"):
+            cutoff = timing.cutoff(execute_deadline)
+        self._process_operation(ProcessPhase.EXECUTE, claim, execute_deadline, timing=timing, cutoff=cutoff)
+
+    def _observe_process(self, claim, deadline):
+        return _read_postcondition(claim, deadline, "process_observe",
+                                   lambda: self._process_operation(ProcessPhase.OBSERVE, claim, deadline))
 
     def _verify_process(self, claim: SSHClaim, deadline: float) -> SSHVerifiedResult | None:
-        result = self._process_operation(ProcessPhase.OBSERVE, claim, deadline)
+        result = self._observe_process(claim, deadline)
         if result["status"] == "absent":
             job = claim.job
             return SSHVerifiedResult(job.job_id, job.action_id, job.device_id, ExecutionState.SUCCEEDED, uuid4())
@@ -265,29 +328,46 @@ class SSHResponseWorker:
             raise ResponseForbidden("Windows SSH reconciliation is unavailable")
         return self._service.reconcile_quiescent_process(
             principal, action_id, job_id, reason, self._process_fixture,
-            lambda claim: self._process_operation(ProcessPhase.OBSERVE, claim, monotonic() + 15)["status"] == "absent",
+            lambda claim: self._observe_process(claim, monotonic() + _PROCESS_OPERATION_TIMEOUT)["status"] == "absent",
         )
 
     def prepare_ip_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str) -> SSHJob:
-        return self._service.prepare_ip_reversal(principal, original_id, job_id, reason, self._ip_scope)
+        return self._service.prepare_ip_reversal(
+            principal, original_id, job_id, reason, self._ip_scope, self._observe_reversal_recovery,
+        )
 
     def prepare_domain_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str) -> SSHJob:
-        return self._service.prepare_domain_reversal(principal, original_id, job_id, reason, self._domain_scope)
+        return self._service.prepare_domain_reversal(
+            principal, original_id, job_id, reason, self._domain_scope, self._observe_reversal_recovery,
+        )
 
     def prepare_account_reversal(self, principal, original_id: UUID, job_id: UUID, reason: str) -> SSHJob:
-        return self._service.prepare_account_reversal(principal, original_id, job_id, reason, self._account_scope)
+        return self._service.prepare_account_reversal(
+            principal, original_id, job_id, reason, self._account_scope, self._observe_reversal_recovery,
+        )
+
+    def _observe_reversal_recovery(self, claim, denied_job_id):
+        deadline = monotonic() + (_IP_REVIEW_BUDGET if claim.plan.is_ip else _MITIGATION_OPERATION_TIMEOUT)
+        options = {"denied_reversal": denied_job_id}
+        if claim.plan.is_ip:
+            verified = self._check_ip_postcondition(claim, deadline, review=False, **options)
+        elif claim.plan.is_account:
+            verified = self._verify_account(claim, deadline, **options) is not None
+        else:
+            verified = self._verify_domain(claim, deadline, **options) is not None
+        return verified and monotonic() < deadline
 
     def _ip_operation(self, claim, deadline, phase, **timing):
         config = claim.device.configuration
         target = config.target(self._read_identity_path(claim.device))
         if claim.plan.is_account:
             operation = WindowsAccountOperation
-            target = replace(target, probe_timeout=30)
+            target = replace(target, probe_timeout=_MITIGATION_OPERATION_TIMEOUT)
             timing["scope"] = self._account_scope
         else:
             operation = WindowsIPOperation if claim.plan.is_ip else WindowsDomainOperation
             if phase is ProcessPhase.EXECUTE or (phase is ProcessPhase.OBSERVE and operation is WindowsDomainOperation):
-                target = replace(target, probe_timeout=30)
+                target = replace(target, probe_timeout=_MITIGATION_OPERATION_TIMEOUT)
             elif phase is ProcessPhase.OBSERVE:
                 target = replace(target, probe_timeout=_IP_READ_TIMEOUT)
             elif phase is ProcessPhase.PREPARE and operation is WindowsIPOperation:
@@ -305,17 +385,17 @@ class SSHResponseWorker:
         return self._transport.windows_mitigation_inventory(target, request, budget_seconds=deadline - monotonic())
 
     def _execute_ip(self, claim, deadline):
-        with _preflight_stage(claim, "inventory"):
-            inventory = self._ip_inventory(claim, deadline)
-        with _preflight_stage(claim, "inventory_policy"):
-            claim.plan.firewall_commands(inventory)
         # Stop effect-capable work early enough for independent read-back.
         execute_deadline = deadline - _IP_VERIFY_RESERVE
         prepare_deadline = execute_deadline - _IP_EXECUTE_RESERVE
-        with _preflight_stage(claim, "endpoint_prepare"):
-            if monotonic() >= prepare_deadline:
-                raise TimeoutError
-            timing = ProcessTiming(**self._ip_operation(claim, prepare_deadline, ProcessPhase.PREPARE))
+        inventory = _prepare_read(claim, "inventory", deadline, lambda limit: self._ip_inventory(claim, limit),
+                                  retry_before=prepare_deadline - _IP_PREPARE_TIMEOUT)
+        with _preflight_stage(claim, "inventory_policy"):
+            claim.plan.firewall_commands(inventory)
+        timing = _prepare_read(
+            claim, "endpoint_prepare", prepare_deadline,
+            lambda limit: ProcessTiming(**self._ip_operation(claim, limit, ProcessPhase.PREPARE)),
+        )
         with _preflight_stage(claim, "authorization_before_execute"):
             if not self._service._may_start(claim, self._scope):
                 raise ProcessPreparationDenied
@@ -325,13 +405,17 @@ class SSHResponseWorker:
             cutoff = timing.cutoff(execute_deadline)
         self._ip_operation(claim, execute_deadline, ProcessPhase.EXECUTE, timing=timing, cutoff=cutoff)
 
-    def _check_ip_postcondition(self, claim, deadline, *, review: bool) -> bool:
+    def _check_ip_postcondition(self, claim, deadline, *, review: bool, **options) -> bool:
         purpose = "quiescence" if review else "verification"
         stage = "claim"
         expected = "absent" if review or claim.plan.reversal else "owned"
         try:
             try:
-                observed = self._ip_operation(claim, deadline, ProcessPhase.OBSERVE)["status"]
+                if review and not claim.plan.reversal:
+                    options["review_missing_primary"] = True
+                observed = _read_postcondition(
+                    claim, deadline, "ip_claim", lambda: self._ip_operation(claim, deadline, ProcessPhase.OBSERVE, **options),
+                )["status"]
             except IPObservationError as error:
                 if not (review and claim.plan.reversal and error.args == ("claim_marker",)):
                     raise
@@ -342,7 +426,8 @@ class SSHResponseWorker:
                 reason = "owned_state_mismatch"
             else:
                 stage = "inventory"
-                inventory = self._ip_inventory(claim, deadline)
+                inventory = _read_postcondition(claim, deadline, "ip_inventory",
+                                                lambda: self._ip_inventory(claim, deadline))
                 matched = (windows_ip_block_absent(inventory.active, inventory.persistent, claim.plan.rules())
                            if review else claim.plan.firewall_postcondition(inventory))
                 if monotonic() >= deadline:
@@ -377,23 +462,31 @@ class SSHResponseWorker:
         return self._check_ip_postcondition(claim, monotonic() + _IP_REVIEW_BUDGET, review=True)
 
     def _execute_domain(self, claim, deadline):
-        try:
-            before = self._ip_inventory(claim, deadline)
+        # Preserve the existing operation caps for execution and independent verification after a retry.
+        retry_before = deadline - 2 * _MITIGATION_OPERATION_TIMEOUT
+        before = _prepare_read(claim, "inventory", deadline, lambda limit: self._ip_inventory(claim, limit),
+                               retry_before=retry_before - _PROCESS_OPERATION_TIMEOUT)
+        with _preflight_stage(claim, "inventory_policy"):
             if before.state != ("owned" if claim.plan.reversal else "absent"):
                 raise ValueError("independent hosts inventory conflicts with requested change")
-            timing = ProcessTiming(**self._ip_operation(claim, deadline, ProcessPhase.PREPARE))
+        timing = _prepare_read(
+            claim, "endpoint_prepare", deadline,
+            lambda limit: ProcessTiming(**self._ip_operation(claim, limit, ProcessPhase.PREPARE)),
+            retry_before=retry_before,
+        )
+        with _preflight_stage(claim, "authorization_before_execute"):
             if not self._service._may_start(claim, self._scope):
-                raise TimeoutError("SSH execution authority changed")
+                raise ProcessPreparationDenied
+        with _preflight_stage(claim, "timing_cutoff"):
             cutoff = timing.cutoff(deadline)
-        except (OSError, TypeError, ValueError, ResponseStorageError):
-            raise ProcessPreparationDenied from None
         result = self._ip_operation(claim, deadline, ProcessPhase.EXECUTE, timing=timing, cutoff=cutoff,
                                     expected_unrelated=before.unrelated_sha256)
         if result["status"] == "precondition_failed":
+            _log_preflight(claim, "execute_precondition", "precondition_rejected")
             raise ProcessPreparationDenied
 
-    def _verify_domain(self, claim, deadline):
-        result = self._observe_domain(claim, deadline)
+    def _verify_domain(self, claim, deadline, **options):
+        result = self._observe_domain(claim, deadline, **options)
         before = WindowsHostsInventory("owned" if claim.plan.reversal else "absent", result["baseline"])
         after = WindowsHostsInventory(result["state"], result["unrelated_sha256"])
         if claim.plan.domain_postcondition(before, after):
@@ -405,7 +498,10 @@ class SSHResponseWorker:
 
     def _observe_domain(self, claim, deadline, **options):
         try:
-            return self._ip_operation(claim, deadline, ProcessPhase.OBSERVE, **options)
+            return _read_postcondition(
+                claim, deadline, "domain_observe",
+                lambda: self._ip_operation(claim, deadline, ProcessPhase.OBSERVE, **options),
+            )
         except DomainObservationError as error:
             logging.getLogger(__name__).warning("SSH domain observation job=%s reason=%s", claim.job.job_id, error)
             raise
@@ -418,19 +514,25 @@ class SSHResponseWorker:
         return result.get("state") == "absent" or result == {"quiescence": "no_record_no_owned_state"}
 
     def _execute_account(self, claim, deadline):
-        try:
-            timing = ProcessTiming(**self._ip_operation(claim, deadline, ProcessPhase.PREPARE))
+        timing = _prepare_read(
+            claim, "endpoint_prepare", deadline,
+            lambda limit: ProcessTiming(**self._ip_operation(claim, limit, ProcessPhase.PREPARE)),
+            retry_before=deadline - 2 * _MITIGATION_OPERATION_TIMEOUT,
+        )
+        with _preflight_stage(claim, "authorization_before_execute"):
             if not self._service._may_start(claim, self._scope):
-                raise TimeoutError("SSH execution authority changed")
+                raise ProcessPreparationDenied
+        with _preflight_stage(claim, "timing_cutoff"):
             cutoff = timing.cutoff(deadline)
-        except (OSError, TypeError, ValueError, ResponseStorageError):
-            raise ProcessPreparationDenied from None
         result = self._ip_operation(claim, deadline, ProcessPhase.EXECUTE, timing=timing, cutoff=cutoff)
         if result["status"] == "precondition_failed":
+            _log_preflight(claim, "execute_precondition", "precondition_rejected")
             raise ProcessPreparationDenied
 
-    def _verify_account(self, claim, deadline):
-        result = self._ip_operation(claim, deadline, ProcessPhase.OBSERVE)
+    def _verify_account(self, claim, deadline, **options):
+        result = _read_postcondition(
+            claim, deadline, "account_observe", lambda: self._ip_operation(claim, deadline, ProcessPhase.OBSERVE, **options),
+        )
         if (result["sid"] == claim.spec.parameters.account_id
                 and result["status"] == ("open" if claim.plan.reversal else "owned")):
             job = claim.job
@@ -455,14 +557,17 @@ class SSHResponseWorker:
         return self._transport.windows_scan(target, request, budget_seconds=deadline - monotonic())
 
     def _execute_scan(self, claim, deadline):
-        with _preflight_stage(claim, "endpoint_prepare"):
-            timing = self._scan_operation(ProcessPhase.PREPARE, claim, deadline)
+        timing = _prepare_read(
+            claim, "endpoint_prepare", deadline,
+            lambda limit: self._scan_operation(ProcessPhase.PREPARE, claim, limit),
+            retry_before=deadline - _SCAN_VERIFY_RESERVE - _PROCESS_OPERATION_TIMEOUT,
+        )
         with _preflight_stage(claim, "authorization_before_execute"):
             if not self._service._may_start(claim, self._scan_scope):
                 raise ProcessPreparationDenied
         with _preflight_stage(claim, "timing_cutoff"):
             # Reserve time for the independent event query and database completion.
-            cutoff = timing.cutoff(deadline - 8)
+            cutoff = timing.cutoff(deadline - _SCAN_VERIFY_RESERVE)
         exit_code = self._scan_operation(ProcessPhase.EXECUTE, claim, deadline, timing=timing, cutoff=cutoff)
         if exit_code != 0:
             logging.getLogger(__name__).warning("SSH Defender job=%s stage=execute exit_code=%s",
@@ -474,7 +579,10 @@ class SSHResponseWorker:
         observation_deadline = deadline - 3
         interval = 1
         while monotonic() < observation_deadline:
-            observation = self._scan_operation(ProcessPhase.OBSERVE, claim, observation_deadline, security_fallback=True)
+            observation = _read_postcondition(
+                claim, observation_deadline, "scan_events",
+                lambda: self._scan_operation(ProcessPhase.OBSERVE, claim, observation_deadline, security_fallback=True),
+            )
             if observation is not None:
                 job = claim.job
                 state = ExecutionState.SUCCEEDED if observation.completed else ExecutionState.FAILED
@@ -591,13 +699,20 @@ class SSHResponseWorker:
             return self._service._finish(claim, ExecutionState.UNKNOWN, "claim_expired")
         try:
             proof = handler.verify(claim, deadline)
-        except Exception:
+        except Exception as error:
+            if monotonic() >= deadline:
+                _log_verification(claim, "observe", "claim_deadline_elapsed")
+                return self._service._finish(claim, ExecutionState.UNKNOWN, "claim_expired")
+            _log_verification(claim, "observe", _observation_failure(error))
             return self._service._finish(claim, ExecutionState.UNKNOWN, "verification_unavailable")
         if monotonic() >= deadline:
+            _log_verification(claim, "evidence", "claim_deadline_elapsed")
             return self._service._finish(claim, ExecutionState.UNKNOWN, "claim_expired")
         if proof is None:
+            _log_verification(claim, "postcondition", "not_verified")
             return self._service._finish(claim, ExecutionState.UNKNOWN, "verification_unavailable")
         if type(proof) is not SSHVerifiedResult or not proof.matches(claim):
+            _log_verification(claim, "evidence", "claim_binding_mismatch")
             return self._service._finish(claim, ExecutionState.UNKNOWN, "verification_rejected")
         metadata = {"scan_findings": proof.scan_findings} if proof.scan_findings is not None else {}
         return self._service._finish(claim, proof.state, DEFINITIVE_OUTCOMES[proof.state], proof.evidence_id, **metadata)
